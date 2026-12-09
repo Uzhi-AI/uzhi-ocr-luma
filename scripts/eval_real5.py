@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Reproducible 5-scenario Real5-OmniDocBench evaluation script for Uzhi-OCR Luma 3.1 via vLLM.
+
+Sequentially evaluates all five Real5 physical degradation scenarios (``Scanning``, ``Skew``,
+``Illumination``, ``Warping``, ``Screen-Photography``) through ``scripts/eval_omnidocbench.py``
+(which routes every page through ``UzhiOCRLumaClient``'s unified 1.5-Stage Zero-LoRA pipeline)
+and writes a unified ``real5_eval_summary.json``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+DEFAULT_SCENARIOS: tuple[str, ...] = (
+    "Scanning",
+    "Skew",
+    "Illumination",
+    "Warping",
+    "Screen-Photography",
+)
+
+
+def resolve_scenario_images_dir(dataset_root: Path, scenario: str) -> Path | None:
+    """Locate the image directory for a Real5 scenario under common HF/local folder layouts."""
+    candidates = (
+        dataset_root / scenario / "images",
+        dataset_root / scenario,
+        dataset_root / f"Real5-OmniDocBench-{scenario}" / "images",
+        dataset_root / f"Real5-OmniDocBench-{scenario}",
+    )
+    for cand in candidates:
+        if cand.is_dir() and any(p.is_file() for p in cand.iterdir()):
+            return cand
+    return None
+
+
+def resolve_scenario_gt_json(dataset_root: Path, scenario: str) -> Path | None:
+    """Locate an optional scenario GT JSON file if present alongside the dataset."""
+    candidates = (
+        dataset_root / f"Real5-OmniDocBench-{scenario}_gt_ready.json",
+        dataset_root / f"Real5-OmniDocBench-{scenario}_gt.json",
+        dataset_root / scenario / f"{scenario}.json",
+        dataset_root / f"{scenario}_gt.json",
+    )
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dataset-root", required=True, type=Path, help="Root folder of Real5-OmniDocBench scenarios")
+    parser.add_argument("--output", required=True, type=Path, help="Output directory (creates <scenario>/predictions/*.md)")
+    parser.add_argument("--vllm-url", default="http://127.0.0.1:8096/v1", type=str)
+    parser.add_argument("--vllm-model", default="uzhi-ocr-luma-3.1", type=str)
+    parser.add_argument("--api-key", default=None, type=str)
+    parser.add_argument(
+        "--scenarios",
+        nargs="+",
+        default=list(DEFAULT_SCENARIOS),
+        help="Scenarios to run (default: all 5 Real5 scenarios)",
+    )
+    parser.add_argument("--concurrency", type=int, default=8)
+    parser.add_argument("--max-tokens", type=int, default=None)
+    parser.add_argument("--timeout-sec", type=float, default=None)
+    parser.add_argument(
+        "--pipeline-mode",
+        type=str,
+        choices=["adaptive_1p5", "pure_1pass", "1pass"],
+        default="adaptive_1p5",
+    )
+    parser.add_argument(
+        "--layout-backend",
+        type=str,
+        choices=["uzhi_layout_v1", "pp_doclayout_v4"],
+        default="pp_doclayout_v4",
+    )
+    parser.add_argument("--uzhi-layout-v1-onnx", type=str, default=None)
+    parser.add_argument("--uzhi-layout-v1-url", type=str, default=None)
+    parser.add_argument("--ppdoclayout-v4-onnx", type=str, default=None)
+    parser.add_argument("--ppdoclayout-v4-url", type=str, default=None)
+    parser.add_argument("--uvdoc-onnx", type=str, default=None, help="Local UVDoc ONNX path (auto-enables physics-gated UVDoc)")
+    parser.add_argument("--disable-uvdoc-dewarp", action="store_true", help="Disable UVDoc even if --uvdoc-onnx is provided")
+    parser.add_argument("--no-prose-rejoin-v2", action="store_true")
+    parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--keep-bbox-imgs", action="store_true")
+    parser.add_argument(
+        "--allow-degraded-env",
+        action="store_true",
+        help="Explicitly allow running adaptive_1p5 without required runtime dependencies (pdflatex, sidecar, onnxruntime, cv2)",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    eval_script = Path(__file__).resolve().parent / "eval_omnidocbench.py"
+    args.output.mkdir(parents=True, exist_ok=True)
+
+    t0 = time.monotonic()
+    per_scenario: dict[str, Any] = {}
+    any_error = False
+
+    for scenario in args.scenarios:
+        img_dir = resolve_scenario_images_dir(args.dataset_root, scenario)
+        if img_dir is None:
+            per_scenario[scenario] = {"error": f"Scenario image directory not found under {args.dataset_root}"}
+            any_error = True
+            continue
+        sc_out = args.output / scenario
+        cmd: list[str] = [
+            sys.executable,
+            str(eval_script),
+            "--vllm-url",
+            args.vllm_url,
+            "--vllm-model",
+            args.vllm_model,
+            "--images",
+            str(img_dir),
+            "--output",
+            str(sc_out),
+            "--pipeline-mode",
+            args.pipeline_mode,
+            "--layout-backend",
+            args.layout_backend,
+            "--concurrency",
+            str(max(1, int(args.concurrency))),
+        ]
+        gt_json = resolve_scenario_gt_json(args.dataset_root, scenario)
+        if gt_json is not None:
+            cmd.extend(["--gt-json", str(gt_json)])
+        if args.api_key is not None:
+            cmd.extend(["--api-key", args.api_key])
+        if args.max_tokens is not None:
+            cmd.extend(["--max-tokens", str(args.max_tokens)])
+        if args.timeout_sec is not None:
+            cmd.extend(["--timeout-sec", str(args.timeout_sec)])
+        if args.uzhi_layout_v1_onnx:
+            cmd.extend(["--uzhi-layout-v1-onnx", args.uzhi_layout_v1_onnx])
+        if args.uzhi_layout_v1_url:
+            cmd.extend(["--uzhi-layout-v1-url", args.uzhi_layout_v1_url])
+        if args.ppdoclayout_v4_onnx:
+            cmd.extend(["--ppdoclayout-v4-onnx", args.ppdoclayout_v4_onnx])
+        if args.ppdoclayout_v4_url:
+            cmd.extend(["--ppdoclayout-v4-url", args.ppdoclayout_v4_url])
+        if args.uvdoc_onnx and not args.disable_uvdoc_dewarp:
+            cmd.extend(["--enable-uvdoc-dewarp", "--uvdoc-onnx", args.uvdoc_onnx])
+        if args.no_prose_rejoin_v2:
+            cmd.append("--no-prose-rejoin-v2")
+        if args.overwrite:
+            cmd.append("--overwrite")
+        if getattr(args, "keep_bbox_imgs", False):
+            cmd.append("--keep-bbox-imgs")
+        if getattr(args, "allow_degraded_env", False):
+            cmd.append("--allow-degraded-env")
+
+        print(f"[Real5 Eval] Running scenario={scenario} images={img_dir}", flush=True)
+        proc = subprocess.run(cmd, check=False)
+        if proc.returncode == 2:
+            return 2
+        sum_file = sc_out / "eval_summary.json"
+        if sum_file.is_file():
+            per_scenario[scenario] = json.loads(sum_file.read_text(encoding="utf-8"))
+        else:
+            per_scenario[scenario] = {"returncode": proc.returncode}
+        if proc.returncode != 0:
+            any_error = True
+
+    overall = {
+        "benchmark": "Real5-OmniDocBench",
+        "model_name": args.vllm_model,
+        "pipeline_mode": args.pipeline_mode,
+        "layout_backend": args.layout_backend,
+        "uvdoc_enabled": bool(args.uvdoc_onnx and not args.disable_uvdoc_dewarp),
+        "scenarios": per_scenario,
+        "total_elapsed_sec": round(time.monotonic() - t0, 2),
+    }
+    (args.output / "real5_eval_summary.json").write_text(
+        json.dumps(overall, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    print(json.dumps(overall, ensure_ascii=False, indent=2))
+    return 1 if any_error else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

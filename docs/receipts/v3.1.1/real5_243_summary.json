@@ -1,0 +1,59 @@
+{
+  "release": "Uzhi-OCR Luma 3.1 (v3.1.1)",
+  "date": "2026-12-08",
+  "benchmark": "Real5-OmniDocBench (243 pages, 5 physical degradations, Official Visual CDM)",
+  "architecture": "0.85B BF16 Single-Weight 1.5-Stage Adaptive Hybrid (Zero-LoRA)",
+  "vllm_image": "vllm/vllm-openai:v0.17.1",
+  "zero_lora": true,
+  "model_safetensors_bytes": 1706030496,
+  "model_safetensors_sha256": "242b99ffaca4e246569014e3f27c891f80773bc0fc30a8227b0d12282f6b7759",
+  "macro_page_macro_pct": 94.6538,
+  "macro_micro_all_pct": 93.5574,
+  "per_subset": {
+    "Scanning": {
+      "page_macro_pct": 94.7821,
+      "micro_all_pct": 93.345,
+      "text_acc_pct": 98.1317,
+      "formula_cdm_pct": 98.1385,
+      "table_teds_pct": 88.0761,
+      "table_struct_pct": 91.7207,
+      "reading_order_edit": 0.238815
+    },
+    "Skew": {
+      "page_macro_pct": 94.3163,
+      "micro_all_pct": 93.4825,
+      "text_acc_pct": 98.1983,
+      "formula_cdm_pct": 99.1351,
+      "table_teds_pct": 85.6156,
+      "table_struct_pct": 90.0588,
+      "reading_order_edit": 0.246613
+    },
+    "Illumination": {
+      "page_macro_pct": 95.0211,
+      "micro_all_pct": 94.2348,
+      "text_acc_pct": 98.1784,
+      "formula_cdm_pct": 98.775,
+      "table_teds_pct": 88.1098,
+      "table_struct_pct": 91.6014,
+      "reading_order_edit": 0.235383
+    },
+    "Warping": {
+      "page_macro_pct": 94.5092,
+      "micro_all_pct": 93.0162,
+      "text_acc_pct": 97.8901,
+      "formula_cdm_pct": 98.8714,
+      "table_teds_pct": 86.766,
+      "table_struct_pct": 90.6757,
+      "reading_order_edit": 0.230468
+    },
+    "Screen-Photography": {
+      "page_macro_pct": 94.6405,
+      "micro_all_pct": 93.7085,
+      "text_acc_pct": 98.3881,
+      "formula_cdm_pct": 98.6295,
+      "table_teds_pct": 86.9039,
+      "table_struct_pct": 90.616,
+      "reading_order_edit": 0.234998
+    }
+  }
+}

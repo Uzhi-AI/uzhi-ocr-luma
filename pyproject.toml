@@ -1,0 +1,66 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "uzhi-ocr-luma"
+version = "3.1.2"
+description = "Uzhi-OCR-Luma-3.1 (KingdomAI / 优智科技): Ultra-Compact 0.85B Apache-2.0 Single-Model 1.5-Stage Document Parsing VLM & Serving SDK"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+authors = [
+    { name = "KingdomAI (优智科技)" },
+]
+requires-python = ">=3.10"
+keywords = ["uzhi-ocr", "uzhi-ocr-luma", "ocr", "document-parsing", "vlm", "pdf-to-markdown", "vllm", "apache-2.0"]
+dependencies = [
+    "httpx>=0.27.0",
+    "numpy>=1.24.0",
+    "onnxruntime>=1.17.0",
+    "opencv-python-headless>=4.8.0",
+    "Pillow>=10.0.0",
+    "pypdfium2>=4.30.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/Uzhi-AI/uzhi-ocr-luma"
+Repository = "https://github.com/Uzhi-AI/uzhi-ocr-luma"
+HuggingFace = "https://huggingface.co/Uzhi-AI/Uzhi-OCR-Luma-3.1"
+ModelScope = "https://modelscope.cn/models/Uzhi-AI/Uzhi-OCR-Luma-3.1"
+
+[project.optional-dependencies]
+serve = [
+    "fastapi>=0.111.0",
+    "uvicorn[standard]>=0.30.0",
+    "python-multipart>=0.0.9",
+]
+hybrid = [
+    "onnxruntime>=1.17.0",
+    "opencv-python-headless>=4.8.0",
+]
+all = [
+    "uzhi-ocr-luma[serve,hybrid]",
+]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.6.0",
+]
+
+[project.scripts]
+uzhi-ocr-luma = "uzhi_ocr_luma.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["uzhi_ocr_luma*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "B", "I", "W"]
+ignore = ["E501"]
