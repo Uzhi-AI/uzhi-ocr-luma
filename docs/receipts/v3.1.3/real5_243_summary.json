@@ -1,0 +1,68 @@
+{
+  "release": "Uzhi-OCR-Luma-3.1 (v3.1.3)",
+  "date": "2026-12-09",
+  "commit": "00b6513",
+  "benchmark": "Real5-OmniDocBench (243 pages, 5 physical degradations, Official Visual CDM, 100% Cold-Start)",
+  "entrypoint": "scripts/eval_real5.py",
+  "architecture": "0.85B BF16 Single-Model 1.5-Stage Adaptive Hybrid",
+  "vllm_image": "vllm/vllm-openai:v0.17.1",
+  "vllm_batch_invariant": true,
+  "attention_backend": "FLASH_ATTN",
+  "model_safetensors_bytes": 1706030496,
+  "model_safetensors_sha256": "7331a900872c7b0a0a2f7c6f709b29c48f96abd12433f37b3572596d29492efb",
+  "macro_5sc": {
+    "overall_pct": 93.856,
+    "text_pct": 97.7399,
+    "formula_cdm_pct": 98.3013,
+    "table_teds_pct": 85.5268,
+    "table_struct_pct": 89.7716,
+    "reading_order_edit": 0.259548
+  },
+  "per_scenario": {
+    "Scanning": {
+      "overall_pct": 93.8702,
+      "text_pct": 98.0364,
+      "formula_cdm_pct": 97.2344,
+      "table_teds_pct": 86.3397,
+      "table_struct_pct": 90.2087,
+      "reading_order_edit": 0.248735,
+      "timeouts": 0
+    },
+    "Skew": {
+      "overall_pct": 93.033,
+      "text_pct": 97.828,
+      "formula_cdm_pct": 99.1039,
+      "table_teds_pct": 82.1671,
+      "table_struct_pct": 87.0785,
+      "reading_order_edit": 0.284624,
+      "timeouts": 0
+    },
+    "Illumination": {
+      "overall_pct": 94.7206,
+      "text_pct": 97.6757,
+      "formula_cdm_pct": 98.715,
+      "table_teds_pct": 87.771,
+      "table_struct_pct": 91.9044,
+      "reading_order_edit": 0.24434,
+      "timeouts": 0
+    },
+    "Warping": {
+      "overall_pct": 93.9432,
+      "text_pct": 97.4221,
+      "formula_cdm_pct": 98.9598,
+      "table_teds_pct": 85.4477,
+      "table_struct_pct": 90.1677,
+      "reading_order_edit": 0.25258,
+      "timeouts": 0
+    },
+    "Screen-Photography": {
+      "overall_pct": 93.7131,
+      "text_pct": 97.7372,
+      "formula_cdm_pct": 97.4933,
+      "table_teds_pct": 85.9087,
+      "table_struct_pct": 89.4985,
+      "reading_order_edit": 0.267463,
+      "timeouts": 0
+    }
+  }
+}

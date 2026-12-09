@@ -1,0 +1,25 @@
+{
+  "release": "Uzhi-OCR Luma 3.1 (v3.1.1)",
+  "date": "2026-12-08",
+  "benchmark": "OmniDocBench v1.6 Full-1,651 (Official Visual CDM Page-Macro)",
+  "architecture": "0.85B BF16 Single-Weight 1.5-Stage Adaptive Hybrid (Zero-LoRA)",
+  "zero_lora": true,
+  "model_safetensors_bytes": 1706030496,
+  "model_safetensors_sha256": "242b99ffaca4e246569014e3f27c891f80773bc0fc30a8227b0d12282f6b7759",
+  "pages_evaluated": 1651,
+  "metrics": {
+    "overall_pct": 97.5469,
+    "text_pct": 97.6994,
+    "text_edit": 0.023006,
+    "formula_cdm_pct": 98.7901,
+    "table_teds_pct": 96.1511,
+    "table_struct_pct": 98.2092,
+    "reading_order_edit": 0.111382
+  },
+  "timeouts": {
+    "page_timeouts": 0,
+    "cdm_timeouts": 0,
+    "teds_timeouts": 0,
+    "quick_match_timeouts": 1
+  }
+}
