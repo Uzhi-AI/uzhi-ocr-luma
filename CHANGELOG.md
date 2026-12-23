@@ -2,6 +2,16 @@
 
 All notable changes to **Uzhi-OCR-Luma** (by **KingdomAI / 优智科技**) are documented in this file.
 
+## [3.1.3.1] - 2026-12-23
+
+### Added (Patch Release on `v3.1.3` — Same Weights `7331a900…`, Pure-CPU Idempotent Export Canonicalization)
+- **Zero weight changes**: pairs directly with existing `Uzhi-OCR-Luma-3.1 v3.1.3` weights (`model.safetensors` SHA-256 `7331a900872c7b0a0a2f7c6f709b29c48f96abd12433f37b3572596d29492efb`).
+- **New `uzhi_ocr_luma.export_canon` (`apply_export_canonicalization`, default `ON` in `adaptive_1p5`, opt-out via `UZHI_OCR_LUMA_ENABLE_EXPORT_CANONICALIZATION=0` or `--disable-export-canon`)**:
+  - Four conservative, zero-dependency, 100% idempotent export rules: ruled LaTeX label grids → `<table border="1">`, repeated standalone checkmarks in single CJK HTML tables → `√/×`, standalone top-level `\begin{aligned}` derivations → separate `$$ ... $$` equations (preserving `\substack`; leaving `align*`/`align`, nested envs, `\tag`/`\label`, multi-column `&`, and non-relation rows untouched), and operator-bearing pure-ASCII arithmetic unwrap to plain text. Net-negative `any_marks` and `align*` are excluded.
+  - Verified on full `6,775`-page Real5-OmniDocBench (`uvdoc=ON`): Official `v1.5` (`59b103c4`) **`94.2280 → 95.0067` (`+0.7787`)**, `v1.6.0` control (same `v1.5` GT) **`96.7259 → 96.8268` (`+0.1008`)**, net-positive on `5/5` scenes on both scorers.
+- **Evaluation scripts & docs (`scripts/eval_omnidocbench.py`, `scripts/eval_real5.py`, `docs/evaluation.md`)**:
+  - Added `--disable-export-canon`, forwarded `--workers` in `eval_real5.py`, emitted `export_canon=ON|OFF` in `runtime_readiness()` / summaries, warned explicitly when Real5 runs with `uvdoc=OFF`, and documented the complete `v1.5` (`59b103c4`) + `uvdoc=ON` reproduction command and dual-scorer receipt.
+
 ## [3.1.3] - 2026-12-09
 
 ### Added & Improved (Updated 0.85B Weights, Scoped LaTeX & Table Determinism, High-Throughput Tooling)

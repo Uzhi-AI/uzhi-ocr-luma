@@ -339,6 +339,7 @@ class UzhiOCRLumaClient:
 
         status_line = (
             f"sidecar={sidecar_state} | uvdoc={'ACTIVE' if dewarper is not None else 'OFF'} | "
+            f"export_canon={'ON' if self.config.enable_export_canonicalization else 'OFF'} | "
             f"onnxruntime={'OK' if onnxruntime_ok else 'MISSING'} | "
             f"cv2={'OK' if cv2_ok else 'MISSING'} | "
             f"pdflatex={'OK' if pdflatex_ok else 'MISSING'}"
@@ -350,6 +351,7 @@ class UzhiOCRLumaClient:
             "sidecar_state": sidecar_state,
             "sidecar_error": sidecar_error,
             "uvdoc_active": dewarper is not None,
+            "export_canonicalization": bool(self.config.enable_export_canonicalization),
             "onnxruntime": onnxruntime_ok,
             "cv2": cv2_ok,
             "pdflatex": pdflatex_ok,
@@ -421,6 +423,7 @@ class UzhiOCRLumaClient:
             enable_table_header_row_recovery=bool(self.config.enable_table_header_row_recovery),
             enable_table_compact_grid_recovery=bool(self.config.enable_table_compact_grid_recovery),
             enable_text_precision_rescue=bool(self.config.enable_text_precision_rescue),
+            enable_export_canonicalization=bool(self.config.enable_export_canonicalization),
         )
 
         async def _vlm_fn(

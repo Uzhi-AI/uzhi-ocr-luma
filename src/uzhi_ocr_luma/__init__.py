@@ -6,6 +6,7 @@ from typing import Any
 
 from uzhi_ocr_luma.client import DEFAULT_PROMPTS, UzhiOCRLumaClient
 from uzhi_ocr_luma.config import UzhiOCRLumaConfig
+from uzhi_ocr_luma.export_canon import apply_export_canonicalization
 from uzhi_ocr_luma.formula_mbr_consensus import (
     DEFAULT_FORMULA_MBR_CONFIG,
     FormulaMbrConfig,
@@ -89,7 +90,7 @@ from uzhi_ocr_luma.zero_lora_v150_weapons import (
     verify_v150_markdown_locks,
 )
 
-__version__ = "3.1.3"
+__version__ = "3.1.3.1"
 
 _LAZY_HYBRID_EXPORTS: dict[str, tuple[str, str]] = {
     "AdaptiveHybrid1p5Engine": ("uzhi_ocr_luma.adaptive_hybrid_1p5", "AdaptiveHybrid1p5Engine"),
@@ -204,6 +205,7 @@ __all__ = [
     "DEFAULT_PROMPTS",
     "UzhiOCRLumaClient",
     "UzhiOCRLumaConfig",
+    "apply_export_canonicalization",
     "TABLE_CROP_PROMPT",
     "DEFAULT_KNOCKOUT_V5_STAGES",
     "DEFAULT_V134_STAGES",

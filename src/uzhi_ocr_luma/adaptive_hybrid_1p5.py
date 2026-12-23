@@ -47,6 +47,7 @@ try:
 except ImportError:  # pragma: no cover - optional dependency
     cv2 = None  # type: ignore[assignment]
 
+from uzhi_ocr_luma.export_canon import apply_export_canonicalization
 from uzhi_ocr_luma.formula_mbr_consensus import (
     DEFAULT_FORMULA_MBR_CONFIG,
     apply_multiview_formula_mbr_to_markdown,
@@ -318,6 +319,7 @@ class AdaptiveHybridConfig:
     enable_v150_p4_rot90_rescue: bool = True
     enable_v150_formula_visual_rescue: bool = True
     v150_max_formulas_per_page: int = 12
+    enable_export_canonicalization: bool = True
     # General physical table gates & guarded text precision rescue (enabled by default in adaptive_1p5)
     enable_table_visual_uncollapse: bool = True
     enable_table_header_row_recovery: bool = True
@@ -4234,6 +4236,17 @@ class AdaptiveHybrid1p5Engine:
                                 "blocks_removed": n_removed,
                             }
                         )
+            if cfg.enable_export_canonicalization:
+                ec_md, ec_counts = apply_export_canonicalization(cur_md)
+                if ec_md != cur_md:
+                    cur_md = ec_md
+                    events.append(
+                        {
+                            "pillar": "export_canonicalization",
+                            "accepted": True,
+                            "rules": ec_counts,
+                        }
+                    )
             vlm_calls += refine_calls
             if refine_calls > 0:
                 refine_vlm_ms = round((time.perf_counter() - t_ref0) * 1000.0, 2)

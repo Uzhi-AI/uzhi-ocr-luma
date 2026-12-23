@@ -68,6 +68,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Scenarios to run (default: all 5 Real5 scenarios)",
     )
     parser.add_argument("--concurrency", type=int, default=8)
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Number of parallel OS worker processes forwarded to scripts/eval_omnidocbench.py (default: 1)",
+    )
     parser.add_argument("--max-tokens", type=int, default=None)
     parser.add_argument("--timeout-sec", type=float, default=None)
     parser.add_argument(
@@ -89,6 +95,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--uvdoc-onnx", type=str, default=None, help="Local UVDoc ONNX path (auto-enables physics-gated UVDoc)")
     parser.add_argument("--disable-uvdoc-dewarp", action="store_true", help="Disable UVDoc even if --uvdoc-onnx is provided")
     parser.add_argument("--no-prose-rejoin-v2", action="store_true")
+    parser.add_argument(
+        "--disable-export-canon",
+        action="store_true",
+        help="Disable final pure-CPU export canonicalization (enabled by default)",
+    )
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--keep-bbox-imgs", action="store_true")
     parser.add_argument(
@@ -105,6 +116,22 @@ def main(argv: list[str] | None = None) -> int:
     args.output.mkdir(parents=True, exist_ok=True)
 
     t0 = time.monotonic()
+    uvdoc_on = bool(args.uvdoc_onnx and not args.disable_uvdoc_dewarp)
+    export_canon_on = not bool(getattr(args, "disable_export_canon", False))
+    print(
+        f"[Real5 Eval] pipeline_mode={args.pipeline_mode} layout_backend={args.layout_backend} "
+        f"uvdoc={'ACTIVE' if uvdoc_on else 'OFF'} export_canon={'ON' if export_canon_on else 'OFF'} "
+        f"workers={max(1, int(args.workers))} concurrency={max(1, int(args.concurrency))}",
+        flush=True,
+    )
+    if args.pipeline_mode == "adaptive_1p5" and not uvdoc_on:
+        print(
+            "[Real5 Eval WARNING] uvdoc=OFF (no --uvdoc-onnx supplied or --disable-uvdoc-dewarp set). "
+            "Pass --uvdoc-onnx /models/uvdoc/inference.onnx to enable physics-gated 3D unwarping "
+            "used in full Real5-OmniDocBench reproduction (~+0.08 pp over uvdoc=OFF).",
+            file=sys.stderr,
+            flush=True,
+        )
     per_scenario: dict[str, Any] = {}
     any_error = False
 
@@ -132,6 +159,8 @@ def main(argv: list[str] | None = None) -> int:
             args.layout_backend,
             "--concurrency",
             str(max(1, int(args.concurrency))),
+            "--workers",
+            str(max(1, int(args.workers))),
         ]
         gt_json = resolve_scenario_gt_json(args.dataset_root, scenario)
         if gt_json is not None:
@@ -154,6 +183,8 @@ def main(argv: list[str] | None = None) -> int:
             cmd.extend(["--enable-uvdoc-dewarp", "--uvdoc-onnx", args.uvdoc_onnx])
         if args.no_prose_rejoin_v2:
             cmd.append("--no-prose-rejoin-v2")
+        if not export_canon_on:
+            cmd.append("--disable-export-canon")
         if args.overwrite:
             cmd.append("--overwrite")
         if getattr(args, "keep_bbox_imgs", False):
@@ -178,7 +209,10 @@ def main(argv: list[str] | None = None) -> int:
         "model_name": args.vllm_model,
         "pipeline_mode": args.pipeline_mode,
         "layout_backend": args.layout_backend,
-        "uvdoc_enabled": bool(args.uvdoc_onnx and not args.disable_uvdoc_dewarp),
+        "workers": max(1, int(args.workers)),
+        "concurrency": max(1, int(args.concurrency)),
+        "uvdoc_enabled": uvdoc_on,
+        "export_canonicalization": export_canon_on,
         "scenarios": per_scenario,
         "total_elapsed_sec": round(time.monotonic() - t0, 2),
     }

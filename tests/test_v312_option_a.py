@@ -124,7 +124,7 @@ def _make_crisp_digital_pdf_image(w: int = 1600, h: int = 2100) -> tuple[Image.I
 
 
 def test_v312_version_and_default_config_flags(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert __version__ == "3.1.3"
+    assert __version__ == "3.1.3.1"
     for key in (
         "UZHI_OCR_LUMA_PIPELINE_MODE",
         "UZHI_OCR_LUMA_ENABLE_TABLE_VISUAL_UNCOLLAPSE",

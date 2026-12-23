@@ -122,6 +122,9 @@ class UzhiOCRLumaConfig:
     enable_text_precision_rescue: bool = field(
         default_factory=lambda: _env_bool("ENABLE_TEXT_PRECISION_RESCUE", True)
     )
+    enable_export_canonicalization: bool = field(
+        default_factory=lambda: _env_bool("ENABLE_EXPORT_CANONICALIZATION", True)
+    )
     strict_runtime_deps: bool = field(
         default_factory=lambda: _env_bool("STRICT_RUNTIME_DEPS", True)
     )

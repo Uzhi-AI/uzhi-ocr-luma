@@ -139,6 +139,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable Stage-4D deterministic 2-col de-interleave, blurry-scan (Q1a/Q1b) & XY-Cut (Q2) rescue",
     )
+    parser.add_argument(
+        "--disable-export-canon",
+        action="store_true",
+        help=(
+            "Disable final pure-CPU export canonicalization (ruled label grids to HTML, repeated CJK "
+            "table checkmarks to √/×, top-level aligned derivations to standalone $$, and operator-bearing "
+            "pure-ASCII arithmetic unwrap). Enabled by default."
+        ),
+    )
 
     g_rejoin = parser.add_mutually_exclusive_group()
     g_rejoin.add_argument(
@@ -209,6 +218,8 @@ def resolve_eval_config(args: argparse.Namespace) -> UzhiOCRLumaConfig:
         cfg.enable_zero_lora_v150_weapons = bool(args.enable_zero_lora_v150)
     if args.disable_text_precision_rescue:
         cfg.enable_text_precision_rescue = False
+    if bool(getattr(args, "disable_export_canon", False)):
+        cfg.enable_export_canonicalization = False
     if args.prose_rejoin_v2 is not None:
         cfg.enable_prose_rejoin_v2 = bool(args.prose_rejoin_v2)
     return cfg
@@ -335,6 +346,7 @@ async def _run_eval(args: argparse.Namespace) -> int:
         "zero_lora_v150_weapons": v150_on,
         "prose_rejoin_v2": rejoin_on,
         "strip_bbox_imgs": bool(cfg.strip_bbox_imgs),
+        "export_canonicalization": bool(cfg.enable_export_canonicalization),
         "layout_backend": cfg.layout_backend,
         "runtime_readiness": readiness,
         "model_name": cfg.model_name,
@@ -410,6 +422,8 @@ def _build_worker_cmd(
         cmd.append("--disable-zero-lora-v150")
     if args.disable_text_precision_rescue:
         cmd.append("--disable-text-precision-rescue")
+    if bool(getattr(args, "disable_export_canon", False)):
+        cmd.append("--disable-export-canon")
     if args.prose_rejoin_v2 is True:
         cmd.append("--enable-prose-rejoin-v2")
     elif args.prose_rejoin_v2 is False:
@@ -501,6 +515,7 @@ def _run_multiprocess_eval(args: argparse.Namespace) -> int:
         "zero_lora_v150_weapons": cfg.effective_zero_lora_v150_weapons(),
         "prose_rejoin_v2": cfg.effective_prose_rejoin_v2(),
         "strip_bbox_imgs": bool(cfg.strip_bbox_imgs),
+        "export_canonicalization": bool(cfg.enable_export_canonicalization),
         "layout_backend": cfg.layout_backend,
         "runtime_readiness": readiness,
         "model_name": cfg.model_name,

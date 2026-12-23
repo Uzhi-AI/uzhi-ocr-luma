@@ -92,23 +92,52 @@ Score `./runs/uzhi_ocr_luma_v313_full1651/predictions/` using the unmodified off
 
 ---
 
-## 3. Real5-OmniDocBench (243 Pages, 5 Physical Degradations)
+## 3. Real5-OmniDocBench (Full 6,775 Pages, 5 Physical Degradations)
 
-Run all five scenarios (`Scanning`, `Skew`, `Illumination`, `Warping`, `Screen-Photography`) with a single command via `scripts/eval_real5.py` (passes `--uvdoc-onnx` to enable physics-gated 3D unwarping with automatic pre-layout geometry checks):
+### 3.1 Exact Inference Command (`scripts/eval_real5.py`)
+
+SDK **`v3.1.3.1`** uses the **exact same `v3.1.3` BF16 weights** (`model.safetensors` SHA-256 `7331a900872c7b0a0a2f7c6f709b29c48f96abd12433f37b3572596d29492efb`) and adds only pure-CPU, idempotent export canonicalization (`export_canon`, **enabled by default**; `--disable-export-canon` opts out).
 
 ```bash
 python3 scripts/eval_real5.py \
   --dataset-root /path/to/Real5-OmniDocBench \
-  --output ./runs/uzhi_ocr_luma_v313_real5 \
+  --output ./runs/uzhi_ocr_luma_v3131_real5 \
   --vllm-url http://127.0.0.1:8096/v1 \
   --vllm-model uzhi-ocr-luma-3.1 \
+  --pipeline-mode adaptive_1p5 \
   --layout-backend pp_doclayout_v4 \
   --ppdoclayout-v4-onnx /models/pp_doclayout_v4_onnx/inference.onnx \
   --uvdoc-onnx /models/uvdoc/inference.onnx \
+  --workers 2 \
   --concurrency 8
 ```
 
-Score each scenario's `predictions/` directory with the official OmniDocBench Visual CDM evaluator and compute the 5-scenario Page-Macro average.
+> **Important Flags Note (`uvdoc` & `export_canon`)**
+> - If calling `scripts/eval_omnidocbench.py` directly per scenario, **explicitly pass `--enable-uvdoc-dewarp --uvdoc-onnx /models/uvdoc/inference.onnx`** (it defaults to `uvdoc=OFF` for flat-document benchmarks). On `v3.1.3` raw outputs, `uvdoc=ON` vs `uvdoc=OFF` differs by ~`+0.078 pp` (`94.2280` vs `94.15`).
+> - Confirm startup preflight prints: `sidecar=ACTIVE(pp_doclayout_v4) | uvdoc=ACTIVE | export_canon=ON | onnxruntime=OK | cv2=OK | pdflatex=OK`.
+> - Serving must use pinned `vllm/vllm-openai:v0.17.1` with `VLLM_BATCH_INVARIANT=1`, `--dtype bfloat16`, `--attention-backend FLASH_ATTN`, `--max-model-len 32768`.
+
+### 3.2 Official Scoring Protocol (OmniDocBench `v1.5` Evaluator)
+
+Real5-OmniDocBench official leaderboard scores **strictly require** the unmodified **OmniDocBench `v1.5` evaluator**:
+- **Evaluator commit**: `59b103c4b47d3a01fada83491585d6512a40c0bc` (`configs/end2end.yaml`, `match_method: quick_match`, `CDM` enabled)
+- **Ground Truth**: `OmniDocBench.json` (`v1.5`, SHA-256 `90a4cf4628321cf53191bd20e0109b5935032feedc8c6e502a3fa46a9181a51c`)
+- Score each of the 5 scenario `predictions/` folders independently (`1,355` files each) and take the unweighted 5-scenario macro mean of `Text (100*(1-Edit_dist))`, `Formula CDM`, and `Table TEDS`.
+
+### 3.3 Verified Dual-Scorer Receipt (`v3.1.3` Weights + `v3.1.3.1` `export_canon`)
+
+Single-model **`Uzhi-OCR-Luma-3.1 v3.1.3`** weights (`7331a900…`, zero auxiliary models, zero training, `uvdoc=ON`, `6,775` pages, Docker image `uzhi-omnidocbench-cdm:trixie` `sha256:04ee706f62d395ae1509449a3af8203797fb30e3f963853520fd4d8f11e2da40`):
+
+| Scorer | Variant | Text ↑ | Formula CDM ↑ | Table TEDS ↑ | Overall ↑ | Δ vs Raw |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Official `v1.5` (`59b103c4`) | `v3.1.3` raw (`export_canon=OFF`) | 97.0167 | 91.9640 | 93.7034 | **94.2280** | +0.0000 |
+| Official `v1.5` (`59b103c4`) | `+ grid + marks` | 97.0167 | 91.9640 | 94.2949 | **94.4252** | +0.1972 |
+| Official `v1.5` (`59b103c4`) | **`v3.1.3.1` (`export_canon=ON`)** | **97.0706** | **93.6547** | **94.2949** | **95.0067** | **+0.7787** |
+| `v1.6.0` Control (same `v1.5` GT) | `v3.1.3` raw (`export_canon=OFF`) | 97.4716 | 98.4231 | 94.2831 | **96.7259** | +0.0000 |
+| `v1.6.0` Control (same `v1.5` GT) | **`v3.1.3.1` (`export_canon=ON`)** | **97.4857** | **98.4267** | **94.5680** | **96.8268** | **+0.1008** |
+
+- Per-scene `v1.5` (`v3.1.3.1`): `Scanning 95.0783`, `Warping 95.1220`, `Screen-Photography 94.8512`, `Illumination 94.8315`, `Skew 95.1508` (**5/5 scenes net-positive on both `v1.5` and `v1.6.0`**).
+- **Honest scope note**: `aligned_only` closes an export-format compatibility gap between `\begin{aligned}` multi-line derivations and the `v1.5` `match_quick.py` splitter (which `v1.6.0` splits natively), rather than changing model weights; `any_marks` and `align*` were net-negative in ablation and are intentionally excluded.
 
 ---
 

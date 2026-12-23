@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "uzhi-ocr-luma"
-version = "3.1.3"
+version = "3.1.3.1"
 description = "Uzhi-OCR-Luma-3.1 (KingdomAI / 优智科技): Ultra-Compact 0.85B Apache-2.0 Single-Model 1.5-Stage Document Parsing VLM & Serving SDK"
 readme = "README.md"
 license = { text = "Apache-2.0" }
