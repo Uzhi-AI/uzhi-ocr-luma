@@ -175,6 +175,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable Stage-5 ProseRejoin v2 (preserve raw line breaks when needed by downstream consumers)",
     )
 
+    p_parse.add_argument(
+        "--enable-stream-loop-abort",
+        action="store_true",
+        help="Enable early streaming repetition-loop abort (_StreamLoopGuard) in pure_1pass mode",
+    )
     p_parse.add_argument("--recursive", action="store_true", help="Recursively discover files when input is a directory")
     p_parse.add_argument("--skip-existing", action="store_true", help="Skip already generated non-empty .md files in batch directory mode")
     p_parse.add_argument("--md-only", action="store_true", help="Write only .md files (omit per-file *_pages.json)")
@@ -265,6 +270,8 @@ def build_config_from_args(args: argparse.Namespace) -> UzhiOCRLumaConfig:
         cfg.enable_text_precision_rescue = False
     if args.prose_rejoin_v2 is not None:
         cfg.enable_prose_rejoin_v2 = bool(args.prose_rejoin_v2)
+    if args.enable_stream_loop_abort:
+        cfg.enable_stream_loop_abort = True
     if bool(getattr(args, "allow_degraded_env", False)):
         cfg.strict_runtime_deps = False
     return cfg

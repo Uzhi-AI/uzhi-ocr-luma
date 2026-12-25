@@ -93,6 +93,7 @@ curl -X POST http://127.0.0.1:18091/parse \
 | `UZHI_OCR_LUMA_ENABLE_PROSE_REJOIN_V2` | `true` | Cross-column & float paragraph restoration (`false` preserves raw line breaks). |
 | `UZHI_OCR_LUMA_ENABLE_TEXT_PRECISION_RESCUE` | `true` | Deterministic 2-column de-interleaving, blurry-scan optical rescue & XY-Cut RO rescue. |
 | `UZHI_OCR_LUMA_ENABLE_UVDOC_DEWARP` | `false` | Optional physics-gated 3D curved-surface unwarping (requires `UVDOC_ONNX_PATH`). |
+| `UZHI_OCR_LUMA_ENABLE_STREAM_LOOP_ABORT` | `false` | Enable early SSE repetition-loop abort (`_StreamLoopGuard`) & clean prefix trimming in `pure_1pass` mode (recommended `true` for noisy screen captures or video keyframes). |
 | `UZHI_OCR_LUMA_CONCURRENCY` | `16` | Maximum concurrent VLM / file workers. |
 
 ---

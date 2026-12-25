@@ -8,6 +8,7 @@ import collections
 import importlib.util
 import io
 import json
+import re
 import shutil
 import threading
 import time
@@ -110,6 +111,167 @@ def load_document_images(raw_bytes: bytes, *, is_pdf: bool, dpi: int = 200) -> l
     return images
 
 
+_TABLE_OPEN_RE = re.compile(r"<table(?:\s|>|$)", re.IGNORECASE)
+_TABLE_CLOSE_RE = re.compile(r"</table\s*>", re.IGNORECASE)
+_TABLE_CELL_TAG_RE = re.compile(r"<(?:td|tr|th)(?:\s|>|$)", re.IGNORECASE)
+
+
+def _detect_inline_alpha_loop(text: str, *, min_repeats: int = 12, max_unit: int = 24) -> str | None:
+    """Return a trailing repeating unit (1..max_unit) containing an alphabetic/CJK char repeated >= min_repeats times.
+
+    Non-alphabetic runs (TOC dot leaders ``......``, underlines ``______``, rules ``------``,
+    digits/account numbers ``000000000000``, indentation spaces) are explicitly excluded.
+    """
+    n = len(text)
+    if n < min_repeats:
+        return None
+    max_p = min(max_unit, n // min_repeats)
+    for p in range(1, max_p + 1):
+        unit = text[n - p :]
+        if not any(ch.isalpha() for ch in unit):
+            continue
+        start = n - p * min_repeats
+        if text[start:n] == unit * min_repeats:
+            return unit
+    return None
+
+
+class _StreamLoopGuard:
+    """Detect degenerate non-table repetition loops during pure_1pass VLM streaming to abort early."""
+
+    def __init__(self, *, max_line_repeats: int = 8, min_inline_repeats: int = 12) -> None:
+        self._max_line_repeats = max(3, int(max_line_repeats))
+        self._min_inline_repeats = max(6, int(min_inline_repeats))
+        self._buf = ""
+        self._buf_checked_len = 0
+        self._line_start_offset = 0
+        self._in_table = 0
+        self._last_line: str | None = None
+        self._repeat_run = 0
+        self.aborted = False
+        self.loop_line: str | None = None
+        self.inline_unit: str | None = None
+        self._inline_line_offset: int | None = None
+
+    def _is_table_line(self, line: str) -> bool:
+        if self._in_table > 0 or "|" in line:
+            return True
+        if "<" in line and (
+            _TABLE_OPEN_RE.search(line)
+            or _TABLE_CLOSE_RE.search(line)
+            or _TABLE_CELL_TAG_RE.search(line)
+        ):
+            return True
+        return False
+
+    def _update_table_depth(self, line: str) -> None:
+        if "<" not in line:
+            return
+        opens = len(_TABLE_OPEN_RE.findall(line))
+        closes = len(_TABLE_CLOSE_RE.findall(line))
+        if opens or closes:
+            self._in_table = max(0, self._in_table + opens - closes)
+
+    def feed(self, delta: str) -> bool:
+        if not delta or self.aborted:
+            return self.aborted
+        self._buf += delta
+        while "\n" in self._buf:
+            ln, rest = self._buf.split("\n", 1)
+            line_offset = self._line_start_offset
+            self._line_start_offset += len(ln) + 1
+            self._buf = rest
+            self._buf_checked_len = 0
+            in_tbl = self._is_table_line(ln)
+            self._update_table_depth(ln)
+            s = ln.strip()
+            if not s:
+                continue
+            if not in_tbl:
+                if s == self._last_line:
+                    self._repeat_run += 1
+                    if self._repeat_run >= self._max_line_repeats:
+                        self.aborted = True
+                        self.loop_line = s
+                        return True
+                else:
+                    self._last_line = s
+                    self._repeat_run = 1
+                unit = _detect_inline_alpha_loop(s, min_repeats=self._min_inline_repeats)
+                if unit is not None:
+                    self.aborted = True
+                    self.inline_unit = unit
+                    self._inline_line_offset = line_offset
+                    return True
+            else:
+                self._last_line = None
+                self._repeat_run = 0
+        # Bounded O(1) tail scan for unbounded single-line inline loops without newlines outside tables
+        buf_len = len(self._buf)
+        if (
+            self._in_table == 0
+            and buf_len >= self._min_inline_repeats
+            and (buf_len - self._buf_checked_len) >= 16
+        ):
+            self._buf_checked_len = buf_len
+            if "|" not in self._buf and not (
+                "<" in self._buf
+                and (
+                    _TABLE_OPEN_RE.search(self._buf)
+                    or _TABLE_CLOSE_RE.search(self._buf)
+                    or _TABLE_CELL_TAG_RE.search(self._buf)
+                )
+            ):
+                tail_win = self._buf[-384:] if buf_len > 384 else self._buf
+                unit = _detect_inline_alpha_loop(tail_win, min_repeats=self._min_inline_repeats)
+                if unit is not None:
+                    self.aborted = True
+                    self.inline_unit = unit
+                    self._inline_line_offset = self._line_start_offset
+                    return True
+        return False
+
+    def trim(self, text: str) -> str:
+        """Trim ONLY the trailing repetition tail that triggered abort; never mutates earlier content."""
+        if not self.aborted:
+            return text
+        if self.loop_line is not None:
+            lines = text.splitlines()
+            idx = len(lines) - 1
+            seen_target = 0
+            while idx >= 0:
+                s = lines[idx].strip()
+                if not s:
+                    idx -= 1
+                elif s == self.loop_line:
+                    seen_target += 1
+                    idx -= 1
+                else:
+                    break
+            if seen_target > 1:
+                prefix_lines = lines[: idx + 1]
+                # Preserve exact blank separator lines between prefix and the single retained copy
+                first_target = idx + 1
+                while first_target < len(lines) and not lines[first_target].strip():
+                    prefix_lines.append(lines[first_target])
+                    first_target += 1
+                if first_target < len(lines):
+                    prefix_lines.append(lines[first_target])
+                return "\n".join(prefix_lines)
+            return text
+        if self.inline_unit is not None:
+            u = self.inline_unit
+            off = max(0, min(len(text), self._inline_line_offset or 0))
+            prefix = text[:off]
+            tail = text[off:]
+            # Collapse only trailing >= min_inline_repeats run of u inside the offending tail line
+            pat = re.escape(u)
+            m = re.search(rf"(?:{pat}){{{self._min_inline_repeats},}}", tail)
+            if m is not None:
+                return prefix + tail[: m.start()] + u
+        return text
+
+
 class UzhiOCRLumaClient:
     """Async & sync document parsing client for Uzhi-OCR Luma 3.1 (Pure 1-Pass default + opt-in 1.5-Stage)."""
 
@@ -161,6 +323,7 @@ class UzhiOCRLumaClient:
         resize_long_edge: bool = True,
         temperature: float | None = None,
         top_p: float | None = None,
+        allow_stream_loop_abort: bool = False,
     ) -> str:
         rgb = _to_rgb(image)
         prepared = _resize_long_edge(rgb, self.config.max_image_edge) if resize_long_edge else rgb
@@ -187,10 +350,84 @@ class UzhiOCRLumaClient:
             payload["seed"] = 0
         headers = {"Authorization": f"Bearer {self.config.api_key}"} if self.config.api_key else {}
         retryable_statuses = {429, 502, 503, 504}
+        use_stream = bool(allow_stream_loop_abort and self.config.enable_stream_loop_abort)
+        if use_stream:
+            payload["stream"] = True
         async with sem:
             last_exc: Exception | None = None
             for attempt in range(3):
                 try:
+                    if use_stream:
+                        guard = _StreamLoopGuard()
+                        chunks: list[str] = []
+                        finish_reason = ""
+                        retry_after_close = False
+                        non_sse_data: dict[str, Any] | None = None
+                        async with http.stream(
+                            "POST", f"{self._next_url()}/chat/completions", json=payload, headers=headers
+                        ) as resp:
+                            if resp.status_code in retryable_statuses and attempt < 2:
+                                retry_after_close = True
+                            elif resp.status_code >= 400:
+                                await resp.aread()
+                                resp.raise_for_status()
+                            else:
+                                ctype = (resp.headers.get("content-type") or "").lower()
+                                if "text/event-stream" not in ctype:
+                                    await resp.aread()
+                                    try:
+                                        parsed = resp.json()
+                                    except (ValueError, json.JSONDecodeError) as exc:
+                                        raise httpx.RemoteProtocolError(
+                                            f"Invalid non-SSE JSON response from VLM: {exc}"
+                                        ) from exc
+                                    if not isinstance(parsed, dict):
+                                        raise httpx.RemoteProtocolError("Non-object JSON response from VLM")
+                                    non_sse_data = parsed
+                                else:
+                                    async for raw_line in resp.aiter_lines():
+                                        if not raw_line.startswith("data:"):
+                                            continue
+                                        data_str = raw_line[5:].strip()
+                                        if not data_str:
+                                            continue
+                                        if data_str == "[DONE]":
+                                            break
+                                        try:
+                                            obj = json.loads(data_str)
+                                        except json.JSONDecodeError as exc:
+                                            raise httpx.RemoteProtocolError(
+                                                f"Malformed SSE JSON chunk: {exc}"
+                                            ) from exc
+                                        if not isinstance(obj, dict):
+                                            raise httpx.RemoteProtocolError("Non-object SSE JSON chunk")
+                                        if obj.get("error") is not None:
+                                            raise RuntimeError(f"VLM stream error: {obj['error']}")
+                                        choices = obj.get("choices") or []
+                                        if not choices or not isinstance(choices[0], dict):
+                                            continue
+                                        ch0 = choices[0]
+                                        if ch0.get("finish_reason"):
+                                            finish_reason = str(ch0["finish_reason"]).strip().lower()
+                                        delta_obj = ch0.get("delta") or {}
+                                        delta = delta_obj.get("content") if isinstance(delta_obj, dict) else None
+                                        if delta:
+                                            chunks.append(str(delta))
+                                            if guard.feed(str(delta)):
+                                                finish_reason = "loop_abort"
+                                                break
+                        if retry_after_close:
+                            await asyncio.sleep(0.5 * (3**attempt))
+                            continue
+                        if non_sse_data is not None:
+                            if non_sse_data.get("error") is not None:
+                                raise RuntimeError(f"VLM error: {non_sse_data['error']}")
+                            choice = non_sse_data["choices"][0]
+                            text = str(choice["message"]["content"] or "").strip()
+                            finish_reason = str(choice.get("finish_reason") or "").strip().lower()
+                            return _VLMText(text, finish_reason=finish_reason)
+                        text = guard.trim("".join(chunks)).strip()
+                        return _VLMText(text, finish_reason=finish_reason)
                     resp = await http.post(f"{self._next_url()}/chat/completions", json=payload, headers=headers)
                     if resp.status_code in retryable_statuses and attempt < 2:
                         await asyncio.sleep(0.5 * (3**attempt))
@@ -508,7 +745,21 @@ class UzhiOCRLumaClient:
                 "md_content": "\n\n---\n\n".join(pages_md),
             }
 
-        pages = await asyncio.gather(*(self._call_page_async(http, sem, img, resolved_prompt) for img in images))
+        if self.config.enable_stream_loop_abort:
+            pages = await asyncio.gather(
+                *(
+                    self._call_page_async(
+                        http,
+                        sem,
+                        img,
+                        resolved_prompt,
+                        allow_stream_loop_abort=True,
+                    )
+                    for img in images
+                )
+            )
+        else:
+            pages = await asyncio.gather(*(self._call_page_async(http, sem, img, resolved_prompt) for img in images))
         if self.config.strip_bbox_imgs:
             from uzhi_ocr_luma.adaptive_hybrid_1p5 import strip_bbox_img_tags
 

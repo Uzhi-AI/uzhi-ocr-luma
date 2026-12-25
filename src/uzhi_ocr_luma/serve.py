@@ -32,6 +32,7 @@ def create_app(client: UzhiOCRLumaClient | None = None) -> FastAPI:
             "version": __version__,
             "model": active_client.config.model_name,
             "pipeline_mode": active_client.config.pipeline_mode,
+            "enable_stream_loop_abort": bool(active_client.config.enable_stream_loop_abort),
             "adaptive_1p5_supported": True,
             "runtime_readiness": active_client.runtime_readiness(),
         }

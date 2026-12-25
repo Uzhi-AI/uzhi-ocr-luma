@@ -125,6 +125,12 @@ class UzhiOCRLumaConfig:
     enable_export_canonicalization: bool = field(
         default_factory=lambda: _env_bool("ENABLE_EXPORT_CANONICALIZATION", True)
     )
+    enable_stream_loop_abort: bool = field(
+        default_factory=lambda: _env_bool(
+            "ENABLE_STREAM_LOOP_ABORT",
+            _env_bool("STREAM_LOOP_ABORT", False),
+        )
+    )
     strict_runtime_deps: bool = field(
         default_factory=lambda: _env_bool("STRICT_RUNTIME_DEPS", True)
     )
