@@ -1,11 +1,11 @@
 <div align="center">
 
-# Uzhi-OCR-Luma-3.2 (v3.2.3)
+# Uzhi-OCR-Luma-3.2 (v3.2.2)
 
 **Developed by KingdomAI (优智科技) · Ultra-Compact 0.85B Apache-2.0 Single-Model `1.5-Stage` Document Parsing VLM**
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/Release-3.2.3-brightgreen.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Release-3.2.2-brightgreen.svg)](./CHANGELOG.md)
 [![GitHub](https://img.shields.io/badge/GitHub-Uzhi--AI%2Fuzhi--ocr--luma-black.svg)](https://github.com/Uzhi-AI/uzhi-ocr-luma)
 [![HuggingFace](https://img.shields.io/badge/HuggingFace-Uzhi--OCR--Luma--3.2-yellow.svg)](https://huggingface.co/Uzhi-AI/Uzhi-OCR-Luma-3.2)
 [![HuggingFace 3.1](https://img.shields.io/badge/HuggingFace-Uzhi--OCR--Luma--3.1-lightgrey.svg)](https://huggingface.co/Uzhi-AI/Uzhi-OCR-Luma-3.1)
@@ -40,7 +40,6 @@ English | [简体中文](./README_zh-CN.md)
 
 In our reproducible evaluations using unmodified official datasets and scripts across major public benchmarks:
 
-- **Full-Spectrum Enterprise Document Parsing (`ParseBench-2`, full 4,317 documents / 13 subsets / 6 dimensions, official `llamaindex/ParseBench-2 @ 03aebcbb` GT)**: **`Uzhi-OCR-Luma-3.2 (v3.2.3)`** reaches **`94.27%`** overall on `parse-bench 2.4.0` (**`94.20%`** on live leaderboard `parse-bench 2.3.0 / d1bf266e`: `Text 91.16%`, `Formatting 94.60%`, `Tables 95.40%`, `Charts 96.58%`, `Visual Grounding 95.23%`, `Forms 92.67% / 92.24%`), outperforming live global #1 `LlamaParse (Agentic Plus) (92.49%)` by **`+1.71`–`+1.78 pp`** across all 6 dimensions and open-weight #1 `OCRia-1 (86.06%)` by **`+8.14`–`+8.21 pp`**.
 - **Mobile Photos & Physical Degradations (`Real5-OmniDocBench`, full 6,775 images, official `OmniDocBench v1.5` evaluator, `uvdoc=OFF`)**: **`Uzhi-OCR-Luma-3.2 (v3.2.2)`** reaches **`95.25%`** Macro-5 overall (`Scanning 95.53%`, `Warping 95.13%`, `Screen-Photography 95.18%`, `Illumination 95.11%`, `Skew 95.31%`, `0` errors / `0` timeouts), surpassing `PaddleOCR-VL-1.8 (94.67%)` by **`+0.58 pp`** across all 5 scenarios (`+1.10 pp` over official `Luma 3.1 94.15%`).
 - **Comprehensive Document Parsing (`OmniDocBench v1.6`, 1,651 pages)**: **`Uzhi-OCR-Luma-3.2 (v3.2.2)`** reaches **`97.55%`** overall (`Text Edit 0.0231`, `Formula CDM 98.68%`, `Table TEDS 96.26%`, `Table Struct 98.29%`, `RO 0.1085`), building on **`Uzhi-OCR-Luma-3.1 (v3.1.3)`** which is officially verified **#1 SOTA** on the [OmniDocBench v1.6 official leaderboard](https://github.com/opendatalab/OmniDocBench#leaderboard) ([Issue #289](https://github.com/opendatalab/OmniDocBench/issues/289)) at **`97.52%`** (`+0.09 pp` over `PaddleOCR-VL-1.8 97.43%`).
 - **Complex Multi-Column & Commercial Documents (`DP-Bench`, 200 pages)**: Tests complex multi-column reading flow and table reconstruction against cloud document parsers — reaching **`97.84%`** Text NID (`Table TEDS 97.81%`, `Table Struct TEDS-S 98.47%`), surpassing the leaderboard top `Upstage Document Parse Enhanced (96.62% NID)` by **`+1.22 pp`** (**`+1.35 pp`** over `MinerU2.5-Pro 96.49%`).
