@@ -787,6 +787,33 @@ def normalize_table_html_p9c(table_html: str) -> tuple[str, list[str]]:
                 cur = nxt
                 rules.append("p9c_unwrap_numeric_significance_stars")
 
+    # --- P9c-5i: Unescape &lt;/&gt; entities strictly inside $ ... $ inline math inside table cells ---
+    if "$" in cur and ("&lt;" in cur or "&gt;" in cur):
+        def _unesc_math_lt_gt(m: re.Match[str]) -> str:
+            inner = m.group(1)
+            return "$" + inner.replace("&lt;", "<").replace("&gt;", ">") + "$"
+
+        nxt = re.sub(r"\$([^$\n]{1,240})\$", _unesc_math_lt_gt, cur)
+        if nxt != cur:
+            cur = nxt
+            rules.append("p9c_unescape_math_lt_gt_entity")
+
+    # --- P9c-5j: Unwrap redundant double braces {{...}} inside $ ... $ math inside table cells ---
+    if "$" in cur and "{{" in cur and "}}" in cur:
+        def _unwrap_math_dbrace(m: re.Match[str]) -> str:
+            inner = m.group(1)
+            while True:
+                ninner = re.sub(r"\{\{([^{}$]{1,80})\}\}", r"{\1}", inner)
+                if ninner == inner:
+                    break
+                inner = ninner
+            return "$" + inner + "$"
+
+        nxt = re.sub(r"\$([^$\n]{1,240})\$", _unwrap_math_dbrace, cur)
+        if nxt != cur:
+            cur = nxt
+            rules.append("p9c_unwrap_table_math_double_braces")
+
     expected_visible = _table_visible_text_strict(cur)
 
     # --- DOM-level structural grid repairs (P9c-1 .. P9c-4) ---
@@ -898,7 +925,7 @@ def normalize_table_html_p9c(table_html: str) -> tuple[str, list[str]]:
                     dom_changed = True
                     rules.append("p9c_trailing_blank_filler_pad")
 
-    # P9c-5: Tighten spurious OCR spaces inside standalone formatted numeric cells
+    # P9c-5g: Tighten spurious OCR spaces inside standalone formatted numeric cells
     # (e.g. `187, 981, 372. 95` -> `187,981,372.95`), strictly limited to single-number cells
     # with zero HTML tags or LaTeX so prose and comma-separated lists are never mutated.
     _spaced_num_cell_re = re.compile(
@@ -920,14 +947,85 @@ def normalize_table_html_p9c(table_html: str) -> tuple[str, list[str]]:
                     dom_changed = True
                     rules.append("p9c_numeric_cell_spacing_fix")
 
+    # P9c-5h: Universal financial thousands-separator & decimal hygiene.
+    # Targets standalone 2-decimal accounting numbers where OCR misread thousands commas as
+    # dots and/or whitespace (e.g. `5 694 613 345.14` -> `5,694,613,345.14`,
+    # `5,694 613.345.14` -> `5,694,613,345.14`, `1.029,191,174.67` -> `1,029,191,174.67`,
+    # `37.099.364.73` -> `37,099,364.73`). Normalizes every inner 3-digit-group separator
+    # to `,` while preserving the final `.\d{2}` decimal, and strictly skipping dates,
+    # version numbers, section numbers, IP addresses, formulas, HTML tags, and prose.
+    _financial_thousands_re = re.compile(
+        r"^(\s*[-+(]?\s*[$¥€£]?\s*)(\d{1,3}(?:(?:,\s*|\.\s*|\s+)\d{3})+\.\d{2})(\s*%?\)?\s*)$"
+    )
+    _financial_sep_re = re.compile(r",\s*|\.\s*|\s+")
+    p9c_5h_dots_to_commas = 0
+    p9c_5h_spaces_to_commas = 0
+    for row in rows:
+        for cell in row:
+            raw_inner = cell.inner_html
+            if ("<" in raw_inner) or ("$" in raw_inner and raw_inner.count("$") >= 2) or ("\\" in raw_inner):
+                continue
+            if "." not in raw_inner:
+                continue
+            m_fin = _financial_thousands_re.match(raw_inner)
+            if m_fin is not None:
+                core = m_fin.group(2)
+                int_part, frac_part = core.rsplit(".", 1)
+                if not re.search(r"[.\s]", int_part):
+                    continue
+                seps = _financial_sep_re.findall(int_part)
+                dots_in_int = sum(1 for sep in seps if sep.startswith("."))
+                spaces_in_int = sum(1 for sep in seps if not sep.startswith(",") and not sep.startswith("."))
+                if dots_in_int == 0 and spaces_in_int == 0:
+                    continue
+                fixed_int = _financial_sep_re.sub(",", int_part)
+                fixed_core = f"{fixed_int}.{frac_part}"
+                new_inner = f"{m_fin.group(1)}{fixed_core}{m_fin.group(3)}"
+                if new_inner != raw_inner:
+                    cell.inner_html = new_inner
+                    p9c_5h_dots_to_commas += dots_in_int
+                    p9c_5h_spaces_to_commas += spaces_in_int
+                    dom_changed = True
+                    rules.append("p9c_financial_thousands_dot_fix")
+
     if not dom_changed and not rules:
         return table_html, []
 
     out = _render_table_dom(open_tag, rows, close_tag) if dom_changed else cur
 
-    # Hard zero-text-deletion invariant check
-    if _table_visible_text_strict(out) != expected_visible:
-        return (cur, [r for r in dict.fromkeys(rules) if not r.startswith("p9c_empty") and "colspan" not in r and "pad" not in r and "clamp" not in r]) if cur != orig else (table_html, [])
+    # Hard zero-text-deletion invariant check (preserving exact character/digit sequence
+    # while accounting for provably valid `.`/space -> `,` thousands-separator fixes in P9c-5h).
+    out_visible = _table_visible_text_strict(out)
+    if p9c_5h_dots_to_commas > 0 or p9c_5h_spaces_to_commas > 0:
+        vis_ok = (
+            out_visible.replace(",", "").replace(".", "") == expected_visible.replace(",", "").replace(".", "")
+            and len(out_visible) == len(expected_visible) + p9c_5h_spaces_to_commas
+            and out_visible.count(",") == expected_visible.count(",") + p9c_5h_dots_to_commas + p9c_5h_spaces_to_commas
+            and expected_visible.count(".") == out_visible.count(".") + p9c_5h_dots_to_commas
+            and (
+                p9c_5h_spaces_to_commas > 0
+                or out_visible.replace(",", ".") == expected_visible.replace(",", ".")
+            )
+        )
+    else:
+        vis_ok = out_visible == expected_visible
+    if not vis_ok:
+        return (
+            (
+                cur,
+                [
+                    r
+                    for r in dict.fromkeys(rules)
+                    if not r.startswith("p9c_empty")
+                    and "colspan" not in r
+                    and "pad" not in r
+                    and "clamp" not in r
+                    and r != "p9c_financial_thousands_dot_fix"
+                ],
+            )
+            if cur != orig
+            else (table_html, [])
+        )
 
     return out, list(dict.fromkeys(rules))
 
@@ -1809,6 +1907,17 @@ def normalize_display_formula_p9c(formula_span: str) -> tuple[str, list[str]]:
         cur = nxt
         rules.append("fm_unwrap_nested_font_braces")
 
+    # Canonicalize legacy TeX 2.09 single-atom bold `{\bf x}` -> `\mathbf{x}`
+    if r"\bf" in cur:
+        nxt = re.sub(
+            r"\{\s*\\bf\s+([A-Za-z0-9]{1,8}|\\[A-Za-z]+)\s*\}",
+            r"\\mathbf{\1}",
+            cur,
+        )
+        if nxt != cur:
+            cur = nxt
+            rules.append("fm_legacy_bf_to_mathbf")
+
     # Upgrade >10-column or ragged matrix environments to array (amsmath MaxMatrixCols=10 & ragged-row safety)
     if r"\begin{matrix}" in cur:
         def _upgrade_wide_or_ragged_matrix(m: re.Match[str]) -> str:
@@ -1912,6 +2021,45 @@ def normalize_display_formula_p9c(formula_span: str) -> tuple[str, list[str]]:
         if nxt != cur:
             cur = nxt
             rules.append("fm_normalize_braced_array_to_aligned")
+
+    # 10. Unwrap a 2-row bordered array misread as a fraction of two 1-row `\left|\begin{array}...\right|` blocks:
+    # `\frac{\left|\begin{array}{cccc} r0 \end{array}\right|}{label\left|\begin{array}{cccc} r1 \end{array}\right|}`
+    # A 1-row matrix has no mathematical determinant, so identical column-spec 1-row arrays over a fraction bar
+    # unambiguously represent a bordered array `\begin{array}{c|spec} & r0 \\ \hline label & r1 \end{array}`.
+    if r"\frac" in cur and r"\begin{array}" in cur and r"\left|" in cur:
+        _paired_bordered_arr_re = re.compile(
+            r"\\frac\s*\{\s*\\left\|\s*\\begin\{array\}\s*\{([lcr\s]+)\}([\s\S]*?)\\end\{array\}\s*\\right\|\s*\}"
+            r"\s*\{\s*([^{}\\]+(?:\{[^{}]*\}[^{}\\]*)*?)\s*\\left\|\s*\\begin\{array\}\s*\{([lcr\s]+)\}([\s\S]*?)\\end\{array\}\s*\\right\|\s*\}"
+        )
+
+        def _repl_paired_bordered_arr(m: re.Match[str]) -> str:
+            spec1 = re.sub(r"\s+", "", m.group(1))
+            row0 = m.group(2).strip()
+            lbl = m.group(3).strip()
+            spec2 = re.sub(r"\s+", "", m.group(4))
+            row1 = m.group(5).strip()
+            if (
+                len(spec1) < 2
+                or spec1 != spec2
+                or not lbl
+                or len(lbl) > 24
+                or r"\begin{" in lbl
+                or r"\\" in row0
+                or r"\\" in row1
+                or r"\begin{" in row0
+                or r"\begin{" in row1
+            ):
+                return m.group(0)
+            c0 = len(re.findall(r"(?<!\\)&", row0))
+            c1 = len(re.findall(r"(?<!\\)&", row1))
+            if c0 < 1 or c0 != c1:
+                return m.group(0)
+            return rf"\begin{{array}}{{c|{spec1}}} & {row0} \\ \hline {lbl} & {row1} \end{{array}}"
+
+        nxt = _paired_bordered_arr_re.sub(_repl_paired_bordered_arr, cur)
+        if nxt != cur:
+            cur = nxt
+            rules.append("fm_unwrap_bordered_array_pair")
 
     cur = cur.strip()
     if not rules or not cur or cur == body:
@@ -2078,6 +2226,16 @@ def check_zero_lora_table_safety(
 
     # H5: No-Row-Drop Guard on structurally balanced v1
     v1_struct_ok = h1.parseable and (not h1.is_ragged) and (not h1.has_empty_tr) and (not h1.has_unclosed_tags)
+    if (
+        v1_struct_ok
+        and (not h1.col_collapsed)
+        and obs.orig_tr == 2
+        and obs.cand_tr > obs.orig_tr
+        and h1.empty_cells == 0
+        and obs.delta_empty_cells >= 1
+        and obs.vis_char_delta <= 5
+    ):
+        return False, "h3_2row_zero_text_empty_cell_split"
     if v1_struct_ok and obs.cand_tr < obs.orig_tr:
         return False, "h5_row_drop"
     if (not v1_struct_ok) and (not allow_row_drop_if_v1_broken) and obs.cand_tr < obs.orig_tr:
@@ -2538,7 +2696,7 @@ def evaluate_zero_lora_v14plus_table_consensus(
                 min_char_pres=0.75,
                 min_num_pres=0.75,
                 allow_row_drop_if_v1_broken=True,
-                require_non_shrinking_vis_chars=False,
+                require_non_shrinking_vis_chars=(not v1_is_damaged),
             )
             if ok:
                 return ZeroLoraTableDecision(True, "v3", norm_views["v3"], "MBR_severe_collapse_v3", tuple(view_p9c_rules["v3"]))

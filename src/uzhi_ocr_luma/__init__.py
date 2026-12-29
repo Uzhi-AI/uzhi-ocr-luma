@@ -4,7 +4,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from uzhi_ocr_luma.client import DEFAULT_PROMPTS, UzhiOCRLumaClient
+from uzhi_ocr_luma.client import (
+    DEFAULT_PROMPTS,
+    UzhiOCRLumaClient,
+    build_structured_content_list,
+    build_structured_tables,
+    dedup_top_red_seal_echo_title,
+)
 from uzhi_ocr_luma.config import UzhiOCRLumaConfig
 from uzhi_ocr_luma.export_canon import apply_export_canonicalization
 from uzhi_ocr_luma.formula_mbr_consensus import (
@@ -18,6 +24,15 @@ from uzhi_ocr_luma.formula_mbr_consensus import (
     extract_display_formulas,
     formula_canonical_similarity,
     is_valid_balanced_latex,
+)
+from uzhi_ocr_luma.pathb_hygiene import (
+    apply_pathb_hygiene,
+    demote_overpromoted_numbered_display_math,
+    normalize_inline_math_pathb,
+    normalize_table_pathb,
+    repair_spilling_rowspan_html,
+    repair_unclosed_table_html_fragment,
+    repair_unclosed_tables_before_next_block,
 )
 from uzhi_ocr_luma.prose_rejoin_v2 import (
     ALL_PROSE_REJOIN_RULES,
@@ -90,7 +105,7 @@ from uzhi_ocr_luma.zero_lora_v150_weapons import (
     verify_v150_markdown_locks,
 )
 
-__version__ = "3.1.3.1"
+__version__ = "3.2.2"
 
 _LAZY_HYBRID_EXPORTS: dict[str, tuple[str, str]] = {
     "AdaptiveHybrid1p5Engine": ("uzhi_ocr_luma.adaptive_hybrid_1p5", "AdaptiveHybrid1p5Engine"),
@@ -104,6 +119,7 @@ _LAZY_HYBRID_EXPORTS: dict[str, tuple[str, str]] = {
         "evaluate_rotated_table_upright_gate",
     ),
     "evaluate_table_upgrade_gate_v4": ("uzhi_ocr_luma.adaptive_hybrid_1p5", "evaluate_table_upgrade_gate_v4"),
+    "has_unclosed_table_html": ("uzhi_ocr_luma.adaptive_hybrid_1p5", "has_unclosed_table_html"),
     "is_bad_stage1_output": ("uzhi_ocr_luma.adaptive_hybrid_1p5", "is_bad_stage1_output"),
     "markdown_to_layout_blocks": ("uzhi_ocr_luma.adaptive_hybrid_1p5", "markdown_to_layout_blocks"),
     "ChromeMaskReport": ("uzhi_ocr_luma.pp_doclayout_v4", "ChromeMaskReport"),
@@ -112,17 +128,38 @@ _LAZY_HYBRID_EXPORTS: dict[str, tuple[str, str]] = {
     "LayoutPageResult": ("uzhi_ocr_luma.pp_doclayout_v4", "LayoutPageResult"),
     "PPDocLayoutV4Block": ("uzhi_ocr_luma.pp_doclayout_v4", "PPDocLayoutV4Block"),
     "PPDocLayoutV4Detector": ("uzhi_ocr_luma.pp_doclayout_v4", "PPDocLayoutV4Detector"),
+    "DEFAULT_UZHI_LAYOUT_V31_ONNX": ("uzhi_ocr_luma.uzhi_layout_v1", "DEFAULT_UZHI_LAYOUT_V31_ONNX"),
     "HTTPUzhiLayoutV1Client": ("uzhi_ocr_luma.uzhi_layout_v1", "HTTPUzhiLayoutV1Client"),
+    "UZHI_LAYOUT_V31_ALIASES": ("uzhi_ocr_luma.uzhi_layout_v1", "UZHI_LAYOUT_V31_ALIASES"),
     "UzhiLayoutV1Detector": ("uzhi_ocr_luma.uzhi_layout_v1", "UzhiLayoutV1Detector"),
+    "UzhiLayoutV31Detector": ("uzhi_ocr_luma.uzhi_layout_v1", "UzhiLayoutV31Detector"),
     "create_layout_detector": ("uzhi_ocr_luma.uzhi_layout_v1", "create_layout_detector"),
+    "decode_d2ro_v3": ("uzhi_ocr_luma.d2ro_v3", "decode_d2ro_v3"),
+    "is_uzhi_layout_backend": ("uzhi_ocr_luma.uzhi_layout_v1", "is_uzhi_layout_backend"),
+    "normalize_layout_backend": ("uzhi_ocr_luma.uzhi_layout_v1", "normalize_layout_backend"),
     "postprocess_uzhi_layout_v1_outputs": ("uzhi_ocr_luma.uzhi_layout_v1", "postprocess_uzhi_layout_v1_outputs"),
+    "resolve_default_uzhi_layout_onnx": ("uzhi_ocr_luma.uzhi_layout_v1", "resolve_default_uzhi_layout_onnx"),
+    "resolve_uzhi_ro_profile": ("uzhi_ocr_luma.uzhi_layout_v1", "resolve_uzhi_ro_profile"),
     "serve_uzhi_layout_v1_sidecar": ("uzhi_ocr_luma.uzhi_layout_v1", "serve_uzhi_layout_v1_sidecar"),
     "enhance_yellowed_paper_cielab": ("uzhi_ocr_luma.pp_doclayout_v4", "enhance_yellowed_paper_cielab"),
     "mask_running_chrome_image": ("uzhi_ocr_luma.pp_doclayout_v4", "mask_running_chrome_image"),
+    "DocumentPostprocV46Stats": ("uzhi_ocr_luma.document_postproc_v46", "DocumentPostprocV46Stats"),
+    "apply_document_postproc_v46": ("uzhi_ocr_luma.document_postproc_v46", "apply_document_postproc_v46"),
+    "enhance_html_tables_w3c": ("uzhi_ocr_luma.document_postproc_v46", "enhance_html_tables_w3c"),
+    "hygiene_and_margin_cleanup": ("uzhi_ocr_luma.document_postproc_v46", "hygiene_and_margin_cleanup"),
+    "sanitize_katex_math_safe": ("uzhi_ocr_luma.document_postproc_v46", "sanitize_katex_math_safe"),
+    "select_safe_hf_boxes_v52": ("uzhi_ocr_luma.document_postproc_v46", "select_safe_hf_boxes_v52"),
     "UVDocConfig": ("uzhi_ocr_luma.uvdoc_dewarp", "UVDocConfig"),
     "UVDocDewarpReport": ("uzhi_ocr_luma.uvdoc_dewarp", "UVDocDewarpReport"),
     "UVDocDewarper": ("uzhi_ocr_luma.uvdoc_dewarp", "UVDocDewarper"),
     "UVDocGateDecision": ("uzhi_ocr_luma.uvdoc_dewarp", "UVDocGateDecision"),
+    "PhysRectifier": ("uzhi_ocr_luma.physrect", "PhysRectifier"),
+    "RectificationConfig": ("uzhi_ocr_luma.physrect", "RectificationConfig"),
+    "RectificationReceipt": ("uzhi_ocr_luma.physrect", "RectificationReceipt"),
+    "StageReceipt": ("uzhi_ocr_luma.physrect", "StageReceipt"),
+    "rectify_document": ("uzhi_ocr_luma.physrect", "rectify_document"),
+    "rectify_for_luma": ("uzhi_ocr_luma.physrect", "rectify_for_luma"),
+    "rectify_for_zero": ("uzhi_ocr_luma.physrect", "rectify_for_zero"),
     "gated_flat_field_illumination": ("uzhi_ocr_luma.uvdoc_dewarp", "gated_flat_field_illumination"),
     "is_digital_clean": ("uzhi_ocr_luma.uvdoc_dewarp", "is_digital_clean"),
     "optical_deskew_image": ("uzhi_ocr_luma.uvdoc_dewarp", "optical_deskew_image"),
@@ -133,7 +170,17 @@ _LAZY_HYBRID_EXPORTS: dict[str, tuple[str, str]] = {
     "score_table_visual_alignment": ("uzhi_ocr_luma.render_back_table_verifier", "score_table_visual_alignment"),
     "table_needs_cellmath_view": ("uzhi_ocr_luma.render_back_table_verifier", "table_needs_cellmath_view"),
     "FormulaRenderBackMetrics": ("uzhi_ocr_luma.zero_lora_v150_pipeline", "FormulaRenderBackMetrics"),
+    "INK_BLUR_VAR_THRESH": ("uzhi_ocr_luma.zero_lora_v150_pipeline", "INK_BLUR_VAR_THRESH"),
     "build_v148_four_views": ("uzhi_ocr_luma.zero_lora_v150_pipeline", "build_v148_four_views"),
+    "compute_ink_laplacian_blur_var": ("uzhi_ocr_luma.zero_lora_v150_pipeline", "compute_ink_laplacian_blur_var"),
+    "compute_laplacian_blur_var": ("uzhi_ocr_luma.zero_lora_v150_pipeline", "compute_laplacian_blur_var"),
+    "detect_red_seal_in_crop": ("uzhi_ocr_luma.zero_lora_v150_pipeline", "detect_red_seal_in_crop"),
+    "sharpen_blurry_crop": ("uzhi_ocr_luma.zero_lora_v150_pipeline", "sharpen_blurry_crop"),
+    "should_force_dense_table_refinement": (
+        "uzhi_ocr_luma.zero_lora_v150_pipeline",
+        "should_force_dense_table_refinement",
+    ),
+    "suppress_red_seal_rgb": ("uzhi_ocr_luma.zero_lora_v150_pipeline", "suppress_red_seal_rgb"),
     "evaluate_v148_table_candidate_gate": (
         "uzhi_ocr_luma.zero_lora_v150_pipeline",
         "evaluate_v148_table_candidate_gate",
@@ -165,6 +212,43 @@ _LAZY_HYBRID_EXPORTS: dict[str, tuple[str, str]] = {
     "run_v150_renderback_table_rescue": (
         "uzhi_ocr_luma.zero_lora_v150_pipeline",
         "run_v150_renderback_table_rescue",
+    ),
+    "run_v150_broadsheet_strips_p2": (
+        "uzhi_ocr_luma.zero_lora_v150_pipeline",
+        "run_v150_broadsheet_strips_p2",
+    ),
+    "run_v150_visual_diff_table_refiner": (
+        "uzhi_ocr_luma.zero_lora_v150_pipeline",
+        "run_v150_visual_diff_table_refiner",
+    ),
+    "SemanticStrip": ("uzhi_ocr_luma.broadsheet_strips_p2", "SemanticStrip"),
+    "build_broadsheet_strips": ("uzhi_ocr_luma.broadsheet_strips_p2", "build_broadsheet_strips"),
+    "render_masked_strip_image": ("uzhi_ocr_luma.broadsheet_strips_p2", "render_masked_strip_image"),
+    "should_trigger_broadsheet_strips": (
+        "uzhi_ocr_luma.broadsheet_strips_p2",
+        "should_trigger_broadsheet_strips",
+    ),
+    "stitch_strip_markdowns": ("uzhi_ocr_luma.broadsheet_strips_p2", "stitch_strip_markdowns"),
+    "VISUAL_DIFF_PROMPT_TEMPLATE": (
+        "uzhi_ocr_luma.visual_diff_table_refiner",
+        "VISUAL_DIFF_PROMPT_TEMPLATE",
+    ),
+    "call_visual_diff_vllm_async": (
+        "uzhi_ocr_luma.visual_diff_table_refiner",
+        "call_visual_diff_vllm_async",
+    ),
+    "compose_vertical_visual_diff_image": (
+        "uzhi_ocr_luma.visual_diff_table_refiner",
+        "compose_vertical_visual_diff_image",
+    ),
+    "detect_table_structural_defects": (
+        "uzhi_ocr_luma.visual_diff_table_refiner",
+        "detect_table_structural_defects",
+    ),
+    "render_html_table_pil": ("uzhi_ocr_luma.visual_diff_table_refiner", "render_html_table_pil"),
+    "validate_refined_table_html": (
+        "uzhi_ocr_luma.visual_diff_table_refiner",
+        "validate_refined_table_html",
     ),
     "select_and_evaluate_formula_bestofn": (
         "uzhi_ocr_luma.zero_lora_v150_pipeline",
@@ -198,6 +282,34 @@ _LAZY_HYBRID_EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "verify_q1_blurry_acceptance": ("uzhi_ocr_luma.text_precision_rescue", "verify_q1_blurry_acceptance"),
     "verify_q2_multicol_acceptance": ("uzhi_ocr_luma.text_precision_rescue", "verify_q2_multicol_acceptance"),
+    "NumericIntegrityDecision": ("uzhi_ocr_luma.seal_table_guard", "NumericIntegrityDecision"),
+    "ProtectedTableCrop": ("uzhi_ocr_luma.seal_table_guard", "ProtectedTableCrop"),
+    "SealTableRiskAssessment": ("uzhi_ocr_luma.seal_table_guard", "SealTableRiskAssessment"),
+    "assess_table_red_seal_risk": ("uzhi_ocr_luma.seal_table_guard", "assess_table_red_seal_risk"),
+    "evaluate_seal_table_numeric_integrity": (
+        "uzhi_ocr_luma.seal_table_guard",
+        "evaluate_seal_table_numeric_integrity",
+    ),
+    "protect_seal_occluded_table_crop": ("uzhi_ocr_luma.seal_table_guard", "protect_seal_occluded_table_crop"),
+    "denoise_webpage_chrome": ("uzhi_ocr_luma.webpage_chrome_filter", "denoise_webpage_chrome"),
+    "LongPageRecoveryPlan": ("uzhi_ocr_luma.long_page_guard", "LongPageRecoveryPlan"),
+    "TruncationAssessment": ("uzhi_ocr_luma.long_page_guard", "TruncationAssessment"),
+    "detect_output_truncation": ("uzhi_ocr_luma.long_page_guard", "detect_output_truncation"),
+    "is_recovery_candidate_better": ("uzhi_ocr_luma.long_page_guard", "is_recovery_candidate_better"),
+    "is_tail_truncation_better": ("uzhi_ocr_luma.long_page_guard", "is_tail_truncation_better"),
+    "plan_long_page_recovery": ("uzhi_ocr_luma.long_page_guard", "plan_long_page_recovery"),
+    "OTSLGridFSM": ("uzhi_ocr_luma.table_paradigm_prover", "OTSLGridFSM"),
+    "OnnxZeroGridFieldRunner": ("uzhi_ocr_luma.table_paradigm_prover", "OnnxZeroGridFieldRunner"),
+    "apply_table_paradigm_prover": ("uzhi_ocr_luma.table_paradigm_prover", "apply_table_paradigm_prover"),
+    "audit_single_table_neuro_symbolic": (
+        "uzhi_ocr_luma.table_paradigm_prover",
+        "audit_single_table_neuro_symbolic",
+    ),
+    "html_to_otsl_canonical": ("uzhi_ocr_luma.table_paradigm_prover", "html_to_otsl_canonical"),
+    "otsl_to_html_strict": ("uzhi_ocr_luma.table_paradigm_prover", "otsl_to_html_strict"),
+    "project_otsl_to_valid_grid": ("uzhi_ocr_luma.table_paradigm_prover", "project_otsl_to_valid_grid"),
+    "solve_rectangular_tiling_otsl": ("uzhi_ocr_luma.table_paradigm_prover", "solve_rectangular_tiling_otsl"),
+    "validate_otsl_strict": ("uzhi_ocr_luma.table_paradigm_prover", "validate_otsl_strict"),
 }
 
 __all__ = [
@@ -205,7 +317,9 @@ __all__ = [
     "DEFAULT_PROMPTS",
     "UzhiOCRLumaClient",
     "UzhiOCRLumaConfig",
-    "apply_export_canonicalization",
+    "build_structured_content_list",
+    "build_structured_tables",
+    "dedup_top_red_seal_echo_title",
     "TABLE_CROP_PROMPT",
     "DEFAULT_KNOCKOUT_V5_STAGES",
     "DEFAULT_V134_STAGES",
@@ -253,6 +367,14 @@ __all__ = [
     "check_zero_lora_table_safety",
     "gate_cached_table_upgrade_zero_lora",
     "evaluate_zero_lora_v14plus_table_consensus",
+    "apply_export_canonicalization",
+    "apply_pathb_hygiene",
+    "demote_overpromoted_numbered_display_math",
+    "normalize_inline_math_pathb",
+    "normalize_table_pathb",
+    "repair_spilling_rowspan_html",
+    "repair_unclosed_table_html_fragment",
+    "repair_unclosed_tables_before_next_block",
     "ALL_PROSE_REJOIN_RULES",
     "ProseRejoinResult",
     "extract_display_formulas_verbatim",

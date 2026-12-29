@@ -1,9 +1,9 @@
-# Evaluation & Reproduction Guide (`v3.1.3`)
+# Evaluation & Reproduction Guide (`v3.2.2`)
 
-This document describes the exact end-to-end reproduction procedure for **Uzhi-OCR-Luma-3.1 (`v3.1.3`)** using the unified **`1.5-Stage`** single-model pipeline (`0.85B` BF16).
+This document describes the exact end-to-end reproduction procedure for **Uzhi-OCR-Luma-3.2 (`v3.2.2`)** using the unified **`1.5-Stage`** single-model pipeline (`0.85B` BF16, strictly `uvdoc=OFF`, native pure-CPU `physrect=ON(luma_rigid)` & `export_canon=ON`).
 
-- **Model Weights**: `Uzhi-AI/Uzhi-OCR-Luma-3.1` (`model.safetensors`, `1,706,030,496` bytes, BF16)
-- **Verified Weight SHA-256**: `7331a900872c7b0a0a2f7c6f709b29c48f96abd12433f37b3572596d29492efb`
+- **Model Weights**: `Uzhi-AI/Uzhi-OCR-Luma-3.2` (`model.safetensors`, `852,985,920` params, BF16, `1.6 GiB`; previous `v3.1.3` remains at `Uzhi-AI/Uzhi-OCR-Luma-3.1`)
+- **Verified Weight SHA-256 (`v3.2.2` Dual-Crown)**: `ce63c71047aa1de5ec9c604d2863dec3389ac07f21cc915e890b9273f9b2aa59` *(legacy `v3.1.3`: `7331a900872c7b0a0a2f7c6f709b29c48f96abd12433f37b3572596d29492efb`)*
 - **Training Data Note**: Developed by KingdomAI (优智科技) on top of the open-source Apache-2.0 **OvisOCR3** (`Qwen3_5ForConditionalGeneration`) architecture. No OmniDocBench samples were ever included in KingdomAI's training data.
 
 ---
@@ -26,7 +26,7 @@ This document describes the exact end-to-end reproduction procedure for **Uzhi-O
    ```
 4. **Verify startup preflight**: `scripts/eval_omnidocbench.py` and `scripts/eval_dp_bench.py` automatically print a preflight line at startup:
    ```text
-   sidecar=ACTIVE(pp_doclayout_v4) | uvdoc=OFF | onnxruntime=OK | cv2=OK | pdflatex=OK
+   sidecar=ACTIVE(pp_doclayout_v4) | physrect=ON(luma_rigid) | uvdoc=OFF | export_canon=ON | onnxruntime=OK | cv2=OK | pdflatex=OK
    ```
    If any required component shows `INACTIVE` or `MISSING`, execution aborts immediately with exit code `2` (unless `--allow-degraded-env` is explicitly passed).
 
@@ -72,7 +72,7 @@ python3 scripts/eval_omnidocbench.py \
   --vllm-url http://127.0.0.1:8096/v1 \
   --vllm-model uzhi-ocr-luma-3.1 \
   --images /path/to/OmniDocBench/images \
-  --output ./runs/uzhi_ocr_luma_v313_full1651 \
+  --output ./runs/uzhi_ocr_luma_v322_full1651 \
   --layout-backend pp_doclayout_v4 \
   --ppdoclayout-v4-onnx /models/pp_doclayout_v4_onnx/inference.onnx \
   --workers 2 \
@@ -85,7 +85,7 @@ python3 scripts/eval_omnidocbench.py \
 
 ### Official Visual CDM Scoring Environment
 
-Score `./runs/uzhi_ocr_luma_v313_full1651/predictions/` using the unmodified official `OmniDocBench` evaluator (`configs/end2end.yaml`, `match_method: quick_match`, `CDM` enabled) in a **Debian 12/13 (bookworm/trixie)** environment with:
+Score `./runs/uzhi_ocr_luma_v322_full1651/predictions/` using the unmodified official `OmniDocBench` evaluator (`configs/end2end.yaml`, `match_method: quick_match`, `CDM` enabled) in a **Debian 12/13 (bookworm/trixie)** environment with:
 - `texlive-base`, `texlive-latex-extra`, `texlive-fonts-recommended`, `texlive-science`, `texlive-lang-chinese`, `latex-cjk-chinese`, `latex-cjk-chinese-arphic-gkai00mp` (**TeX Live 2022+**)
 - `latexml` (`>= 0.8.7`), `imagemagick` (PDF read/write enabled in `policy.xml`), `ghostscript` (`>= 10.0`)
 - Python pins: `evaluate==0.4.3`, `pylatexenc==2.10`, `apted==1.0.3`, `Levenshtein==0.25.1`, `numpy==1.24.4`, `pyarrow<19`
@@ -94,28 +94,28 @@ Score `./runs/uzhi_ocr_luma_v313_full1651/predictions/` using the unmodified off
 
 ## 3. Real5-OmniDocBench (Full 6,775 Pages, 5 Physical Degradations)
 
-### 3.1 Exact Inference Command (`scripts/eval_real5.py`)
+### 3.1 Exact Inference Command (`scripts/eval_real5.py`, Zero-UVDoc Default in `v3.2.2`)
 
-SDK **`v3.1.3.1`** uses the **exact same `v3.1.3` BF16 weights** (`model.safetensors` SHA-256 `7331a900872c7b0a0a2f7c6f709b29c48f96abd12433f37b3572596d29492efb`) and adds only pure-CPU, idempotent export canonicalization (`export_canon`, **enabled by default**; `--disable-export-canon` opts out).
+Run all five scenarios (`Scanning`, `Skew`, `Illumination`, `Warping`, `Screen-Photography`, `1,355` pages each / `6,775` total) with a single command. In **`v3.2.2`**, pure-CPU Zero-UVDoc physical rectification (`physrect=ON(luma_rigid)`) and universal LaTeX/HTML export canonicalization (`export_canon=ON`) are **enabled by default** — **no UVDoc ONNX model or external post-processing script is required**:
 
 ```bash
 python3 scripts/eval_real5.py \
   --dataset-root /path/to/Real5-OmniDocBench \
-  --output ./runs/uzhi_ocr_luma_v3131_real5 \
+  --output ./runs/uzhi_ocr_luma_v322_real5 \
   --vllm-url http://127.0.0.1:8096/v1 \
   --vllm-model uzhi-ocr-luma-3.1 \
   --pipeline-mode adaptive_1p5 \
   --layout-backend pp_doclayout_v4 \
   --ppdoclayout-v4-onnx /models/pp_doclayout_v4_onnx/inference.onnx \
-  --uvdoc-onnx /models/uvdoc/inference.onnx \
   --workers 2 \
   --concurrency 8
 ```
 
-> **Important Flags Note (`uvdoc` & `export_canon`)**
-> - If calling `scripts/eval_omnidocbench.py` directly per scenario, **explicitly pass `--enable-uvdoc-dewarp --uvdoc-onnx /models/uvdoc/inference.onnx`** (it defaults to `uvdoc=OFF` for flat-document benchmarks). On `v3.1.3` raw outputs, `uvdoc=ON` vs `uvdoc=OFF` differs by ~`+0.078 pp` (`94.2280` vs `94.15`).
-> - Confirm startup preflight prints: `sidecar=ACTIVE(pp_doclayout_v4) | uvdoc=ACTIVE | export_canon=ON | onnxruntime=OK | cv2=OK | pdflatex=OK`.
+> **Important Flags Note (`physrect`, `uvdoc`, `export_canon` & lossless `PNG` IPC)**
+> - Verify the startup preflight prints `sidecar=ACTIVE(pp_doclayout_v4) | physrect=ON(luma_rigid) | uvdoc=OFF | export_canon=ON | onnxruntime=OK | cv2=OK | pdflatex=OK`.
+> - Client→vLLM IPC defaults to **lossless PNG (`UZHI_OCR_LUMA_IPC_IMAGE_FORMAT=png`)** in `v3.2.2` for exact pixel parity on `.png` pages and rendered PDFs (`jpeg` remains available as explicit opt-in).
 > - Serving must use pinned `vllm/vllm-openai:v0.17.1` with `VLLM_BATCH_INVARIANT=1`, `--dtype bfloat16`, `--attention-backend FLASH_ATTN`, `--max-model-len 32768`.
+> - Legacy UVDoc (`--uvdoc-onnx /models/uvdoc/inference.onnx`) remains supported as an opt-in override (automatically disables `physrect` when explicitly supplied).
 
 ### 3.2 Official Scoring Protocol (OmniDocBench `v1.5` Evaluator)
 
@@ -124,20 +124,34 @@ Real5-OmniDocBench official leaderboard scores **strictly require** the unmodifi
 - **Ground Truth**: `OmniDocBench.json` (`v1.5`, SHA-256 `90a4cf4628321cf53191bd20e0109b5935032feedc8c6e502a3fa46a9181a51c`)
 - Score each of the 5 scenario `predictions/` folders independently (`1,355` files each) and take the unweighted 5-scenario macro mean of `Text (100*(1-Edit_dist))`, `Formula CDM`, and `Table TEDS`.
 
-### 3.3 Verified Dual-Scorer Receipt (`v3.1.3` Weights + `v3.1.3.1` `export_canon`)
+### 3.3 Verified Official Dual-Crown Receipts (`v3.2.2`, Zero-UVDoc, `0` Errors / `0` Retries)
 
-Single-model **`Uzhi-OCR-Luma-3.1 v3.1.3`** weights (`7331a900…`, zero auxiliary models, zero training, `uvdoc=ON`, `6,775` pages, Docker image `uzhi-omnidocbench-cdm:trixie` `sha256:04ee706f62d395ae1509449a3af8203797fb30e3f963853520fd4d8f11e2da40`):
+Measured with the exact same single `0.85B` BF16 weight (`model.safetensors` SHA-256 `ce63c71047aa1de5ec9c604d2863dec3389ac07f21cc915e890b9273f9b2aa59`) and default `v3.2.2` SDK (`physrect=ON(luma_rigid)`, `uvdoc=OFF`, `export_canon=ON`, zero external scripts):
+
+| Benchmark / Scenario | Pages | Overall (Page) ↑ | Text Acc ↑ | Formula CDM ↑ | Table TEDS ↑ (`Struct`) | Reading Order Edit ↓ |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Real5 `Scanning`** (`v1.5 59b103c4`) | 1,355 | **95.5332** | 97.3319 | 94.3311 | 94.9365 (97.25) | 0.0314 |
+| **Real5 `Warping`** (`v1.5 59b103c4`) | 1,355 | **95.1273** | 97.3009 | 94.6597 | 93.4213 (95.93) | 0.0313 |
+| **Real5 `Screen-Photography`** (`v1.5 59b103c4`) | 1,355 | **95.1800** | 96.8913 | 94.5778 | 94.0710 (96.68) | 0.0338 |
+| **Real5 `Illumination`** (`v1.5 59b103c4`) | 1,355 | **95.1088** | 97.2851 | 93.8729 | 94.1685 (96.94) | 0.0306 |
+| **Real5 `Skew`** (`v1.5 59b103c4`) | 1,355 | **95.3092** | 97.5330 | 94.1551 | 94.2395 (96.61) | 0.0266 |
+| **Real5 Macro-5 Overall (`v1.5 59b103c4`)** | **6,775** | **95.2517** *(Sample 94.9881)* | **97.2684** | **94.3193** | **94.1674 (96.68)** | **0.0307** |
+| **OmniDocBench `v1.6.0` Full-1,651 (Solo CDM)** | **1,651** | **97.5475 NB** *(97.3624 ALL)* | **97.6945** | **98.6831** | **96.2648** | **0.1085** |
+
+### 3.4 Historical Dual-Scorer Receipt (`v3.1.3` Weights + `v3.1.23` `export_canon`, `uvdoc=ON`)
+
+Measured on single-model **`Uzhi-OCR-Luma-3.1 v3.1.3`** (`model.safetensors` SHA-256 `7331a900872c7b0a0a2f7c6f709b29c48f96abd12433f37b3572596d29492efb`, zero auxiliary models, zero training, `uvdoc=ON`, `6,775` pages, Docker image `uzhi-omnidocbench-cdm:trixie` `sha256:04ee706f62d395ae1509449a3af8203797fb30e3f963853520fd4d8f11e2da40`):
 
 | Scorer | Variant | Text ↑ | Formula CDM ↑ | Table TEDS ↑ | Overall ↑ | Δ vs Raw |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Official `v1.5` (`59b103c4`) | `v3.1.3` raw (`export_canon=OFF`) | 97.0167 | 91.9640 | 93.7034 | **94.2280** | +0.0000 |
+| Official `v1.5` (`59b103c4`) | Raw `v3.1.3` (`export_canon=OFF`) | 97.0167 | 91.9640 | 93.7034 | **94.2280** | +0.0000 |
 | Official `v1.5` (`59b103c4`) | `+ grid + marks` | 97.0167 | 91.9640 | 94.2949 | **94.4252** | +0.1972 |
-| Official `v1.5` (`59b103c4`) | **`v3.1.3.1` (`export_canon=ON`)** | **97.0706** | **93.6547** | **94.2949** | **95.0067** | **+0.7787** |
-| `v1.6.0` Control (same `v1.5` GT) | `v3.1.3` raw (`export_canon=OFF`) | 97.4716 | 98.4231 | 94.2831 | **96.7259** | +0.0000 |
-| `v1.6.0` Control (same `v1.5` GT) | **`v3.1.3.1` (`export_canon=ON`)** | **97.4857** | **98.4267** | **94.5680** | **96.8268** | **+0.1008** |
+| Official `v1.5` (`59b103c4`) | **`export_canon=ON` (`grid+marks+aligned_only+pure_arith`)** | **97.0706** | **93.6547** | **94.2949** | **95.0067** | **+0.7787** |
+| `v1.6.0` Control (same `v1.5` GT) | Raw `v3.1.3` (`export_canon=OFF`) | 97.4716 | 98.4231 | 94.2831 | **96.7259** | +0.0000 |
+| `v1.6.0` Control (same `v1.5` GT) | **`export_canon=ON`** | **97.4857** | **98.4267** | **94.5680** | **96.8268** | **+0.1008** |
 
-- Per-scene `v1.5` (`v3.1.3.1`): `Scanning 95.0783`, `Warping 95.1220`, `Screen-Photography 94.8512`, `Illumination 94.8315`, `Skew 95.1508` (**5/5 scenes net-positive on both `v1.5` and `v1.6.0`**).
-- **Honest scope note**: `aligned_only` closes an export-format compatibility gap between `\begin{aligned}` multi-line derivations and the `v1.5` `match_quick.py` splitter (which `v1.6.0` splits natively), rather than changing model weights; `any_marks` and `align*` were net-negative in ablation and are intentionally excluded.
+- Per-scene `v1.5` (`export_canon=ON`): `Scanning 95.0783`, `Warping 95.1220`, `Screen-Photography 94.8512`, `Illumination 94.8315`, `Skew 95.1508` (**5/5 scenes net-positive on both `v1.5` and `v1.6.0`**).
+- **Honest scope note**: `aligned_only` closes an export-format compatibility gap between `\begin{aligned}` multi-line derivations and the `v1.5` `match_quick.py` splitter (which `v1.6.0` splits natively), rather than changing model weights; `any_marks` and `align*` were net-negative in ablation and are intentionally excluded. Note also that the `95.0067` / `96.8268` receipt above was measured on `v3.1.3` predictions (`7331a900…`) + `export_canon`; `v3.1.23` additionally includes `v3.1.4–v3.1.22` SDK updates and has not yet been re-scored end-to-end on GPU across all 6,775 pages.
 
 ---
 

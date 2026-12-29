@@ -124,7 +124,7 @@ def _make_crisp_digital_pdf_image(w: int = 1600, h: int = 2100) -> tuple[Image.I
 
 
 def test_v312_version_and_default_config_flags(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert __version__ == "3.1.3.1"
+    assert __version__ == "3.2.2"
     for key in (
         "UZHI_OCR_LUMA_PIPELINE_MODE",
         "UZHI_OCR_LUMA_ENABLE_TABLE_VISUAL_UNCOLLAPSE",
@@ -1077,7 +1077,19 @@ def test_counting_loop_detection_and_braced_array_formula_norm() -> None:
     from uzhi_ocr_luma.zero_lora_v14plus_refiner import normalize_display_formula_p9c
 
     # Incrementing tail counting loop (e.g. 630..665) must be detected by P1
-    prefix = "Article body text. " * 120
+    topics = (
+        "algebraic geometry", "financial audits", "optical scanning", "table structure",
+        "symbolic formulas", "reading order", "mobile photography", "archival preservation",
+        "layout segmentation", "signal processing", "numerical stability", "document indexing",
+    )
+    verbs = ("analyzes", "compares", "validates", "benchmarks", "verifies", "measures", "inspects", "evaluates")
+    contexts = ("in archival PDFs", "on camera captures", "across multi-column layouts", "for quarterly filings", "with crisp typography")
+    prefix = "\n\n".join(
+        f"Section {chr(65 + (k % 26))}{k} {verbs[k % len(verbs)]} {topics[k % len(topics)]} "
+        f"versus {topics[(k * 5 + 3) % len(topics)]} {contexts[(k * 3) % len(contexts)]} "
+        f"(ref {chr(97 + ((k * 7) % 26))}{k * 13})."
+        for k in range(32)
+    )
     loop_md = prefix + "\n\n" + "\n\n".join(str(i) for i in range(630, 666))
     is_loop, diag = detect_severe_repetition_loop(loop_md)
     assert is_loop is True
@@ -3014,13 +3026,169 @@ async def test_stage_a_scoped_left_right_zero_vlm_and_stage_b_delim_downgrade() 
     assert any(e.get("reason") == "ACCEPT_V150_COMPILE_FAIL_DELIM_DOWNGRADE" for e in events_b)
 
 
+def test_v314_general_stability_guards() -> None:
+    """Verify deterministic views, header-rowspan empty-pad probe, T2d grid consensus, KV prose, and bf hygiene."""
+    from uzhi_ocr_luma.zero_lora_v14plus_refiner import normalize_display_formula_p9c
+    from uzhi_ocr_luma.zero_lora_v150_pipeline import (
+        FormulaRenderBackMetrics,
+        _has_empty_padded_section_rows,
+        _select_best_table_cluster,
+        build_adaptive_formula_three_views,
+        build_p4_upright_four_views,
+        build_v148_four_views,
+        deinterleave_parallel_kv_prose_blocks,
+        select_and_evaluate_formula_bestofn,
+    )
 
+    # 1. All Stage-4A/4B/4C crop views use deterministic greedy decoding (temperature=0.0)
+    im = Image.new("RGB", (800, 600), (255, 255, 255))
+    v4_std, rb_std = build_v148_four_views(im, (40, 40, 760, 560))
+    v4_p4, rb_p4 = build_p4_upright_four_views(im, (40, 40, 760, 560), direction="rot90_cw")
+    v3_fm = build_adaptive_formula_three_views(im, (80, 120, 700, 180))
+    try:
+        assert len(v4_std) == 4 and all(v["temperature"] == 0.0 and v["top_p"] == 1.0 for v in v4_std)
+        assert len(v4_p4) == 4 and all(v["temperature"] == 0.0 and v["top_p"] == 1.0 for v in v4_p4)
+        assert len(v3_fm) == 3 and all(temp == 0.0 for _, temp, _ in v3_fm)
+        assert len({im_f.size for im_f, _, _ in v3_fm}) >= 2
+    finally:
+        rb_std.close()
+        rb_p4.close()
+        for v in v4_std + v4_p4:
+            v["image"].close()
+        for im_f, _, _ in v3_fm:
+            im_f.close()
+        im.close()
 
+    # 2. Header-rowspan table with >=2 empty-padded body section dividers still triggers probe; body rowspan does not
+    hdr_rs_tbl = (
+        "<table>"
+        '<tr><td rowspan="2">Category</td><td rowspan="2">Class</td><td colspan="2">Details</td></tr>'
+        "<tr><td>Code</td><td>Name</td></tr>"
+        "<tr><td>Group One</td><td></td><td></td><td></td></tr>"
+        "<tr><td>A</td><td>Alpha</td><td>C101</td><td>Item 1</td></tr>"
+        "<tr><td>B</td><td>Beta</td><td>C102</td><td>Item 2</td></tr>"
+        "<tr><td>Group Two</td><td></td><td></td><td></td></tr>"
+        "<tr><td>C</td><td>Gamma</td><td>C201</td><td>Item 3</td></tr>"
+        "<tr><td></td><td>Delta</td><td>C202</td><td>Item 4</td></tr>"
+        "</table>"
+    )
+    assert _has_empty_padded_section_rows(hdr_rs_tbl) is True
+    body_rs_tbl = hdr_rs_tbl.replace("<tr><td>C</td>", '<tr><td rowspan="2">C</td>').replace("<tr><td></td><td>Delta", "<tr><td>Delta")
+    assert _has_empty_padded_section_rows(body_rs_tbl) is False
 
+    # 3. Cross-cluster grid_n_agree rescues dropped columns when 2 views share exact (rows, cols) with header span diff
+    v1_drop = (
+        "<table>"
+        "<tr><td>Sample</td><td>A</td><td>B</td></tr>"
+        "<tr><td>s1</td><td>1.1</td><td>2.2</td></tr>"
+        "<tr><td>s2</td><td>3.3</td><td>4.4</td></tr>"
+        "<tr><td>s3</td><td>5.5</td><td>6.6</td></tr>"
+        "<tr><td>s4</td><td>7.7</td><td>8.8</td></tr>"
+        "</table>"
+    )
+    cand_5col_a = (
+        "<table>"
+        '<tr><td>Sample</td><td colspan="2">AB</td><td colspan="2">CD</td></tr>'
+        "<tr><td>s1</td><td>1.1</td><td>2.2</td><td>10.1</td><td>20.2</td></tr>"
+        "<tr><td>s2</td><td>3.3</td><td>4.4</td><td>30.3</td><td>40.4</td></tr>"
+        "<tr><td>s3</td><td>5.5</td><td>6.6</td><td>50.5</td><td>60.6</td></tr>"
+        "<tr><td>s4</td><td>7.7</td><td>8.8</td><td>70.7</td><td>80.8</td></tr>"
+        "</table>"
+    )
+    cand_5col_b = (
+        "<table>"
+        "<tr><td>Sample</td><td>A</td><td>B</td><td>C</td><td>D</td></tr>"
+        "<tr><td>s1</td><td>1.1</td><td>2.2</td><td>10.1</td><td>20.2</td></tr>"
+        "<tr><td>s2</td><td>3.3</td><td>4.4</td><td>30.3</td><td>40.4</td></tr>"
+        "<tr><td>s3</td><td>5.5</td><td>6.6</td><td>50.5</td><td>60.6</td></tr>"
+        "<tr><td>s4</td><td>7.7</td><td>8.8</td><td>70.7</td><td>80.8</td></tr>"
+        "</table>"
+    )
+    vm_t2d = {
+        "rb_available": True,
+        "topo_available": True,
+        "v1_rb": 0.66,
+        "cand_rb": 0.60,
+        "rb_delta": -0.06,
+        "raw_rb_delta": -0.06,
+        "v1_topo": 0.45,
+        "cand_topo": 0.52,
+        "delta_topo": 0.07,
+        "v1_col_collapse": False,
+        "cand_col_collapse": False,
+        "v1_struct_factor": 1.0,
+        "cand_struct_factor": 1.0,
+        "cand_span_balance_ok": True,
+    }
+    # Single cluster alone (grid_n_agree=1) must reject
+    ok_one, _, _, _ = _select_best_table_cluster(
+        v1_drop,
+        [{"rep_view": "v1_tight2x_t0", "cand_html": cand_5col_a, "agree_views": ["v1_tight2x_t0"], "n_agree": 1}],
+        [vm_t2d],
+        ctx_before="",
+        ctx_after="",
+    )
+    assert ok_one is False
+    # Two separate n_agree=1 clusters sharing exact (5, 5) grid (grid_n_agree=2) accept via T2d
+    ok_two, why_two, win_two, _ = _select_best_table_cluster(
+        v1_drop,
+        [
+            {"rep_view": "v1_tight2x_t0", "cand_html": cand_5col_a, "agree_views": ["v1_tight2x_t0"], "n_agree": 1},
+            {"rep_view": "v2_clahe2x_t0", "cand_html": cand_5col_b, "agree_views": ["v2_clahe2x_t0"], "n_agree": 1},
+        ],
+        [vm_t2d, {**vm_t2d, "cand_rb": 0.58, "rb_delta": -0.08}],
+        ctx_before="",
+        ctx_after="",
+    )
+    assert ok_two is True and why_two == "ACCEPT_V148_T2D_LOSSLESS_COL_RECOVERY" and win_two == cand_5col_a
 
+    # 4. Parallel-KV prose de-interleaving preserves locked tables/formulas and is lossless & idempotent
+    raw_kv_md = (
+        "<table><tr><td>邮编：1 邮编：2</td></tr></table>\n\n"
+        "## 联系机构\n\n"
+        "北京 上海 深圳\n"
+        "西城区甲路 5 号 16 层 虹口区乙路 248 号 5 层 福田区丙路 600 号 46F\n"
+        "邮编：100033 邮编：200082 邮编：518038\n"
+        "电话：010-1111 电话：021-2222 电话：0755-3333\n"
+        "传真：010-4444 传真：021-5555 传真：0755-6666\n\n"
+        "$$ x = 1 $$"
+    )
+    ev_kv: list[dict[str, Any]] = []
+    fixed_kv = deinterleave_parallel_kv_prose_blocks(raw_kv_md, ev_kv)
+    assert any(e.get("pillar") == "v150_deinterleave_parallel_kv_prose" and e.get("columns") == 3 for e in ev_kv)
+    assert "<table><tr><td>邮编：1 邮编：2</td></tr></table>" in fixed_kv
+    assert "$$ x = 1 $$" in fixed_kv
+    assert fixed_kv.index("北京") < fixed_kv.index("邮编：100033") < fixed_kv.index("上海") < fixed_kv.index("邮编：200082") < fixed_kv.index("深圳") < fixed_kv.index("邮编：518038")
+    assert deinterleave_parallel_kv_prose_blocks(fixed_kv, []) == fixed_kv
 
+    # 5. Legacy TeX {\bf x} -> \mathbf{x} normalization & Stage-4C downgrade guard
+    f_bf, r_bf = normalize_display_formula_p9c(r"$$ { \bf y } _ { B } = (a S + b T) { \bf x } _ { A } $$")
+    assert r"\mathbf{y}" in f_bf and r"\mathbf{x}" in f_bf and "fm_legacy_bf_to_mathbf" in r_bf
+    assert normalize_display_formula_p9c(f_bf) == (f_bf, [])
 
+    rb_v1 = FormulaRenderBackMetrics(compile_pass=True, tex_rc=0, nonblank=True, rb_valid=True, rb_score=0.60, aspect_log_err=0.05)
+    rb_c = FormulaRenderBackMetrics(compile_pass=True, tex_rc=0, nonblank=True, rb_valid=True, rb_score=0.72, aspect_log_err=0.04)
+    ok_bf, why_bf, _, _ = select_and_evaluate_formula_bestofn(
+        v1_latex=r"\mathbf{y}_{B} = A \mathbf{x}_{A}",
+        rb_v1=rb_v1,
+        candidates=[("v0", r"{\bf y}_{B} = A {\bf x}_{A}", rb_c), ("v1", r"{\bf y}_{B} = A {\bf x}_{A}", rb_c)],
+    )
+    assert ok_bf is False and why_bf == "reject_G4_crop_spacing_or_op_drift"
 
+    # 6. Colored full-width red/orange table header banner is NOT misclassified as a red seal
+    from PIL import ImageDraw
 
+    from uzhi_ocr_luma.zero_lora_v150_pipeline import detect_red_seal_in_crop
 
-
+    banner_im = Image.new("RGB", (600, 300), (255, 255, 255))
+    dr = ImageDraw.Draw(banner_im)
+    dr.rectangle((0, 0, 599, 45), fill=(215, 70, 40))
+    assert detect_red_seal_in_crop(banner_im, seal_overlap=False)[0] is False
+    v4_ban, rb_ban = build_v148_four_views(banner_im, (0, 0, 600, 300))
+    try:
+        assert v4_ban[1]["view_id"] == "v2_clahe2x_t0"
+    finally:
+        rb_ban.close()
+        for v in v4_ban:
+            v["image"].close()
+        banner_im.close()

@@ -94,11 +94,33 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ppdoclayout-v4-url", type=str, default=None)
     parser.add_argument("--uvdoc-onnx", type=str, default=None, help="Local UVDoc ONNX path (auto-enables physics-gated UVDoc)")
     parser.add_argument("--disable-uvdoc-dewarp", action="store_true", help="Disable UVDoc even if --uvdoc-onnx is provided")
+    parser.add_argument(
+        "--disable-uzhi-physrect",
+        action="store_true",
+        help="Disable pure-CPU Zero-UVDoc Stage-0 physical rectification (enabled by default)",
+    )
+    parser.add_argument(
+        "--uzhi-physrect-profile",
+        type=str,
+        choices=["luma_rigid", "luma_safe", "luma_geom", "zero_cpu"],
+        default="luma_rigid",
+        help="Stage-0 uzhi_physrect profile (default: luma_rigid)",
+    )
     parser.add_argument("--no-prose-rejoin-v2", action="store_true")
     parser.add_argument(
         "--disable-export-canon",
         action="store_true",
         help="Disable final pure-CPU export canonicalization (enabled by default)",
+    )
+    parser.add_argument(
+        "--enable-p5-2mp-formula-upscale",
+        action="store_true",
+        help="Enable opt-in pure-physics 1.5x LANCZOS upscale on 1.0-2.5MP formula scans",
+    )
+    parser.add_argument(
+        "--enable-p3-nyquist-38mp-table",
+        action="store_true",
+        help="Enable opt-in Render-Back verified 4K 3.8MP Nyquist table pass",
     )
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--keep-bbox-imgs", action="store_true")
@@ -117,18 +139,20 @@ def main(argv: list[str] | None = None) -> int:
 
     t0 = time.monotonic()
     uvdoc_on = bool(args.uvdoc_onnx and not args.disable_uvdoc_dewarp)
+    physrect_on = (not bool(getattr(args, "disable_uzhi_physrect", False))) and (not uvdoc_on)
+    physrect_profile = str(getattr(args, "uzhi_physrect_profile", "luma_rigid"))
     export_canon_on = not bool(getattr(args, "disable_export_canon", False))
     print(
         f"[Real5 Eval] pipeline_mode={args.pipeline_mode} layout_backend={args.layout_backend} "
+        f"physrect={'ON(' + physrect_profile + ')' if physrect_on else 'OFF'} "
         f"uvdoc={'ACTIVE' if uvdoc_on else 'OFF'} export_canon={'ON' if export_canon_on else 'OFF'} "
         f"workers={max(1, int(args.workers))} concurrency={max(1, int(args.concurrency))}",
         flush=True,
     )
-    if args.pipeline_mode == "adaptive_1p5" and not uvdoc_on:
+    if args.pipeline_mode == "adaptive_1p5" and not physrect_on and not uvdoc_on:
         print(
-            "[Real5 Eval WARNING] uvdoc=OFF (no --uvdoc-onnx supplied or --disable-uvdoc-dewarp set). "
-            "Pass --uvdoc-onnx /models/uvdoc/inference.onnx to enable physics-gated 3D unwarping "
-            "used in full Real5-OmniDocBench reproduction (~+0.08 pp over uvdoc=OFF).",
+            "[Real5 Eval WARNING] Both uzhi_physrect and UVDoc are OFF. "
+            "Leave uzhi_physrect enabled (default luma_rigid, Zero-UVDoc) for full Real5-OmniDocBench reproduction.",
             file=sys.stderr,
             flush=True,
         )
@@ -181,10 +205,18 @@ def main(argv: list[str] | None = None) -> int:
             cmd.extend(["--ppdoclayout-v4-url", args.ppdoclayout_v4_url])
         if args.uvdoc_onnx and not args.disable_uvdoc_dewarp:
             cmd.extend(["--enable-uvdoc-dewarp", "--uvdoc-onnx", args.uvdoc_onnx])
+        if bool(getattr(args, "disable_uzhi_physrect", False)):
+            cmd.append("--disable-uzhi-physrect")
+        else:
+            cmd.extend(["--uzhi-physrect-profile", physrect_profile])
         if args.no_prose_rejoin_v2:
             cmd.append("--no-prose-rejoin-v2")
         if not export_canon_on:
             cmd.append("--disable-export-canon")
+        if getattr(args, "enable_p5_2mp_formula_upscale", False):
+            cmd.append("--enable-p5-2mp-formula-upscale")
+        if getattr(args, "enable_p3_nyquist_38mp_table", False):
+            cmd.append("--enable-p3-nyquist-38mp-table")
         if args.overwrite:
             cmd.append("--overwrite")
         if getattr(args, "keep_bbox_imgs", False):
@@ -212,7 +244,11 @@ def main(argv: list[str] | None = None) -> int:
         "workers": max(1, int(args.workers)),
         "concurrency": max(1, int(args.concurrency)),
         "uvdoc_enabled": uvdoc_on,
+        "uzhi_physrect": physrect_on,
+        "uzhi_physrect_profile": physrect_profile,
         "export_canonicalization": export_canon_on,
+        "p5_2mp_formula_upscale": bool(getattr(args, "enable_p5_2mp_formula_upscale", False)),
+        "p3_nyquist_38mp_table": bool(getattr(args, "enable_p3_nyquist_38mp_table", False)),
         "scenarios": per_scenario,
         "total_elapsed_sec": round(time.monotonic() - t0, 2),
     }

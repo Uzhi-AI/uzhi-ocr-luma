@@ -55,6 +55,7 @@ from uzhi_ocr_luma.prose_rejoin_v2 import (
     extract_display_formulas_verbatim,
     extract_tables_verbatim,
 )
+from uzhi_ocr_luma.runaway_guard import TRUNCATED_FINISH_REASONS, detect_semantic_or_structural_runaway
 from uzhi_ocr_luma.zero_lora_v14plus_refiner import (
     BBOX_IMG_RE,
     TABLE_RE,
@@ -103,6 +104,10 @@ _HEADING_RE = re.compile(r"^\s*#{1,6}\s+\S")
 _ITEM_NUM_RE = re.compile(r"^(?:0?(\d{1,3}))(?:\.(?=\s|$|\S)|[)、:]|\s+(?=\S))")
 _POS_CONT_RE = re.compile(r"^(?:(?:vt|vi|adj|adv|prep|conj|pron|num|art|int|aux|pl|n|v|a|ad)\.|1[45]\.)\s*", re.I)
 _WORD_HEAD_RE = re.compile(r"^([A-Za-z][A-Za-z\-]{2,})\b")
+_INLINE_GLUED_ALPHA_2COL_RE = re.compile(
+    r"^\s*([A-Za-z][A-Za-z'\-/]{1,28})\s+(.+?[\u4e00-\u9fff][^\n]*?)\s+([A-Za-z][A-Za-z'\-/]{1,28})\s+"
+    r"((?:n\.|v\.|vt\.|vi\.|a\.|ad\.|adj\.|adv\.|prep\.|conj\.|pron\.|num\.|int\.|art\.|\d{1,2}\.?|\[|[\u4e00-\u9fff]).+)$"
+)
 _UNCLOSED_ESC_DOLLAR_RE = re.compile(r"^(\$[^$\n]*?(?:\\_|\\frac|\\sqrt|\\sum|\\int|[=^_])[^$\n]*?)\\\$\s*$")
 
 VlmCallFn = Callable[..., str | Awaitable[str]]
@@ -205,11 +210,13 @@ async def _invoke_vlm(
     prompt: str,
     max_tokens: int,
 ) -> str:
-    """Invoke sync or async VLM callable cleanly."""
+    """Invoke sync or async VLM callable cleanly while preserving ``_VLMText.finish_reason``."""
     res = vlm_fn(image, prompt, int(max_tokens))
     if inspect.isawaitable(res):
         res = await res
-    return str(res or "")
+    if res is None:
+        return ""
+    return res if isinstance(res, str) else str(res)
 
 
 def _clean_output_markdown(raw: str, *, strip_bbox_imgs: bool) -> str:
@@ -236,7 +243,9 @@ def _multiset_preservation(orig: collections.Counter[str], cand: collections.Cou
 
 
 def has_repetition_loop(text: str) -> bool:
-    """Detect runaway prose repetition loops outside tables and display formulas."""
+    """Detect runaway prose repetition & semantic drift loops outside tables and display formulas."""
+    if detect_semantic_or_structural_runaway(text or "")[0]:
+        return True
     prose = _DISP_FM_RE.sub("\n\n", TABLE_RE.sub("\n\n", text or ""))
     if _RUNAWAY_SUBSTR_RE.search(prose):
         return True
@@ -515,11 +524,25 @@ def reorder_stride_numbered_blocks(md: str, *, n_cols: int) -> tuple[str, dict[s
 
 
 def deinterleave_alpha_two_column_glossary(md: str, *, n_cols: int) -> tuple[str, dict[str, Any] | None]:
-    """Pure-CPU deterministic alternating 2-column alphabetical glossary de-interleaving."""
-    if n_cols < 2 or not (md or "").strip():
+    """Pure-CPU deterministic alternating 2-column alphabetical glossary de-interleaving.
+
+    When layout sidecar detects ``n_cols >= 2``, uses standard statistical thresholds
+    (``>= 12`` entries, ``in_rate >= 0.85``, ``raw_ok <= 0.60``, ``sep >= 0.85``).
+    When a layout detector merges tightly-spaced 2-column glossaries into wide horizontal
+    boxes (``n_cols < 2``), still applies under strictly stronger proof thresholds
+    (``>= 16`` entries, ``in_rate >= 0.92``, ``raw_ok <= 0.55``, ``sep >= 0.95``)
+    guarded by exact byte-for-byte non-whitespace character multiset conservation.
+    """
+    if not (md or "").strip():
         return md, None
     if extract_tables_verbatim(md) or _extract_all_display_formula_spans(md):
         return md, None
+
+    strict_layoutless = n_cols < 2
+    min_entries = 16 if strict_layoutless else 12
+    min_in_rate = 0.92 if strict_layoutless else 0.85
+    max_raw_ok = 0.55 if strict_layoutless else 0.60
+    min_sep = 0.95 if strict_layoutless else 0.85
 
     blocks = _split_top_blocks_locked(md)
     units: list[tuple[str | None, list[str]]] = []
@@ -558,8 +581,8 @@ def deinterleave_alpha_two_column_glossary(md: str, *, n_cols: int) -> tuple[str
         b = a
         while b < u_len and units[b][0] is not None:
             b += 1
-        if b - a >= 12:
-            for s_idx in range(a, min(b - 11, a + 5)):
+        if b - a >= min_entries:
+            for s_idx in range(a, min(b - (min_entries - 1), a + 5)):
                 words = [str(units[k][0]) for k in range(s_idx, b)]
                 ev = words[0::2]
                 od = words[1::2]
@@ -575,7 +598,7 @@ def deinterleave_alpha_two_column_glossary(md: str, *, n_cols: int) -> tuple[str
                 lt_frac = float(sum(1 for k in range(m_len) if ev[k] < od[k])) / float(m_len)
                 gt_frac = float(sum(1 for k in range(m_len) if od[k] < ev[k])) / float(m_len)
                 sep = max(lt_frac, gt_frac)
-                if in_rate >= 0.85 and raw_ok <= 0.60 and sep >= 0.85:
+                if in_rate >= min_in_rate and raw_ok <= max_raw_ok and sep >= min_sep:
                     seg = units[s_idx:b]
                     ev_u = seg[0::2]
                     od_u = seg[1::2]
@@ -585,12 +608,73 @@ def deinterleave_alpha_two_column_glossary(md: str, *, n_cols: int) -> tuple[str
                     cand = "\n\n".join(blk for _, grp in reordered for blk in grp)
                     if verify_deterministic_deinterleave_invariants(md, cand, require_exact_char_multiset=True):
                         return cand, {
-                            "rule": "alpha_2col_deinterleave",
+                            "rule": "alpha_2col_deinterleave_layoutless" if strict_layoutless else "alpha_2col_deinterleave",
                             "n_entries": len(words),
                             "in_rate": round(in_rate, 3),
                             "raw_ok": round(raw_ok, 3),
                             "sep": round(sep, 3),
                         }
+        a = b
+    return md, None
+
+
+def deinterleave_inline_glued_alpha_glossary(md: str) -> tuple[str, dict[str, Any] | None]:
+    """Pure-CPU deterministic splitter for inline-glued 2-column alphabetical bilingual glossaries.
+
+    Handles full-page VLM outputs where two side-by-side alphabetical vocabulary columns were
+    glued onto the same line (e.g. ``wordA defA wordB defB``). Strictly requires zero tables,
+    zero display formulas, ``>= 10`` contiguous matching single-line entries, both left and right
+    columns ``>= 88%`` alphabetically monotonic, ``>= 95%`` strict ``left < right`` lexical
+    separation, and 100% byte-exact non-whitespace character multiset conservation.
+    """
+    if not (md or "").strip():
+        return md, None
+    if extract_tables_verbatim(md) or _extract_all_display_formula_spans(md):
+        return md, None
+
+    blocks = _split_top_blocks_locked(md)
+    parsed: list[tuple[str, str, str, str] | None] = []
+    for blk in blocks:
+        s = blk.strip()
+        if not s or "\n" in s or len(s) > 160 or _HEADING_RE.match(s):
+            parsed.append(None)
+            continue
+        m = _INLINE_GLUED_ALPHA_2COL_RE.match(s)
+        if m:
+            w1, d1, w2, d2 = m.group(1), m.group(2).strip(), m.group(3), m.group(4).strip()
+            parsed.append((w1.lower(), w2.lower(), f"{w1} {d1}", f"{w2} {d2}"))
+        else:
+            parsed.append(None)
+
+    n = len(blocks)
+    a = 0
+    while a < n:
+        if parsed[a] is None:
+            a += 1
+            continue
+        b = a
+        while b < n and parsed[b] is not None:
+            b += 1
+        if b - a >= 10:
+            run = [parsed[k] for k in range(a, b) if parsed[k] is not None]
+            w1s = [r[0] for r in run]
+            w2s = [r[1] for r in run]
+            ok1 = float(sum(1 for k in range(len(w1s) - 1) if w1s[k] <= w1s[k + 1])) / float(max(1, len(w1s) - 1))
+            ok2 = float(sum(1 for k in range(len(w2s) - 1) if w2s[k] <= w2s[k + 1])) / float(max(1, len(w2s) - 1))
+            sep = float(sum(1 for r in run if r[0] < r[1])) / float(len(run))
+            if ok1 >= 0.88 and ok2 >= 0.88 and sep >= 0.95:
+                left_col = [r[2] for r in run]
+                right_col = [r[3] for r in run]
+                rebuilt = list(blocks[:a]) + left_col + right_col + list(blocks[b:])
+                cand = "\n\n".join(rebuilt)
+                if verify_deterministic_deinterleave_invariants(md, cand, require_exact_char_multiset=True):
+                    return cand, {
+                        "rule": "inline_glued_alpha_2col_deinterleave",
+                        "n_pairs": len(run),
+                        "ok1": round(ok1, 3),
+                        "ok2": round(ok2, 3),
+                        "sep": round(sep, 3),
+                    }
         a = b
     return md, None
 
@@ -674,12 +758,14 @@ def apply_deterministic_prose_hygiene(md: str) -> tuple[str, list[str]]:
 
 
 def run_deterministic_two_column_deinterleave(md: str, *, n_cols: int) -> tuple[str, dict[str, Any]]:
-    """Run all 4 pure-CPU 0-VLM deterministic repairs under strict TableLock & Formula multiset conservation."""
+    """Run pure-CPU 0-VLM deterministic repairs under strict TableLock & Formula multiset conservation."""
     cur = md
     ro_info: dict[str, Any] | None = None
     cur, ro_info = reorder_stride_numbered_blocks(cur, n_cols=n_cols)
     if ro_info is None:
         cur, ro_info = deinterleave_alpha_two_column_glossary(cur, n_cols=n_cols)
+    if ro_info is None:
+        cur, ro_info = deinterleave_inline_glued_alpha_glossary(cur)
     cur, hyg_rules = apply_deterministic_prose_hygiene(cur)
     return cur, {
         "changed": cur != md,
@@ -714,7 +800,7 @@ def normalize_layout_blocks(
     out: list[dict[str, Any]] = []
     for blk in raw_blocks:
         if isinstance(blk, Mapping):
-            lbl = str(blk.get("label") or blk.get("category") or "")
+            lbl = str(blk.get("category") or blk.get("label") or "")
             conf = float(blk.get("confidence", blk.get("score", 0.0)))
             rank = int(blk.get("reading_order_rank", 0))
             poly = blk.get("polygon") or ()
@@ -1400,6 +1486,19 @@ def splice_prose_with_table_lock(v1_md: str, cand_md: str) -> tuple[str | None, 
     return spliced, "spliced_ok"
 
 
+async def _gather_cancel_on_error(*coros: Any) -> list[Any]:
+    """Run coroutines concurrently and cancel/drain siblings on first error before PIL cleanup."""
+    tasks = [asyncio.create_task(c) for c in coros]
+    try:
+        return list(await asyncio.gather(*tasks))
+    except BaseException:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
 def verify_q1_blurry_acceptance(
     v1_md: str,
     cand_md: str,
@@ -1409,8 +1508,11 @@ def verify_q1_blurry_acceptance(
     allow_table_locked_splice: bool = False,
 ) -> tuple[bool, str, dict[str, float]]:
     """Verify Q1a/Q1b blurry-scan candidate with strict non-shrinking fidelity, ``1.25x`` block guard & locks."""
-    if finish_reason == "length":
+    fr = (finish_reason or "").strip().lower()
+    if fr == "length":
         return False, "truncated_max_tokens", {}
+    if fr == "loop_abort":
+        return False, "truncated_loop_abort", {}
     if not (cand_md or "").strip() or cand_md == v1_md:
         return False, "empty_or_identical", {}
     if "<think>" in cand_md or "</think>" in cand_md:
@@ -1634,7 +1736,7 @@ async def run_text_precision_rescue(
                 crop_ims = [render_region_crop(rgb, reg) for reg in plan]
                 try:
                     crop_texts = list(
-                        await asyncio.gather(
+                        await _gather_cancel_on_error(
                             *(
                                 _invoke_vlm(vlm_fn, cim, default_prompt, min(int(max_tokens), int(crop_max_tokens)))
                                 for cim in crop_ims
@@ -1648,13 +1750,17 @@ async def run_text_precision_rescue(
             finally:
                 if owns_rgb:
                     rgb.close()
+            any_crop_truncated = any(
+                str(getattr(raw, "finish_reason", "") or "").strip().lower() in TRUNCATED_FINISH_REASONS
+                for raw in crop_texts
+            )
             stitched = stitch_crop_outputs(crop_texts, strip_bbox_imgs=strip_imgs)
             is_col = q2_reason in ("cross_column_gutter_collapse", "localized_3col_band_collapse")
             eff_q2_cols = 3 if (q2_reason == "localized_3col_band_collapse" and sig.n_cols < 3) else max(2, sig.n_cols)
             ok, dec, metrics = verify_q2_multicol_acceptance(
                 cur_md,
                 stitched,
-                any_truncated=False,
+                any_truncated=any_crop_truncated,
                 is_collapse=is_col,
                 n_cols=eff_q2_cols,
             )
@@ -1695,30 +1801,39 @@ async def run_text_precision_rescue(
 
             is_tbl_splice = q1_reason.startswith("q1b_")
             pillar = "text_precision_rescue_q1b_table_prose" if is_tbl_splice else "text_precision_rescue_q1a_blurry_scan"
+            q1_max_tokens = min(int(max_tokens), 6144)
             need_clahe = (opt.roi_ctr < 155.0) or (opt.med_sat >= 15.0)
+            cand_a_fr = "stop"
             if q1_two_view and not is_tbl_splice:
                 img_a, img_b = await asyncio.gather(
                     asyncio.to_thread(restore_blurry_scan, rgb, apply_clahe=need_clahe, upscale=1.5),
                     asyncio.to_thread(restore_blurry_scan, rgb, apply_clahe=not need_clahe, upscale=1.5),
                 )
                 try:
-                    raw_a, raw_b = await asyncio.gather(
-                        _invoke_vlm(vlm_fn, img_a, default_prompt, int(max_tokens)),
-                        _invoke_vlm(vlm_fn, img_b, default_prompt, int(max_tokens)),
+                    raw_a, raw_b = await _gather_cancel_on_error(
+                        _invoke_vlm(vlm_fn, img_a, default_prompt, q1_max_tokens),
+                        _invoke_vlm(vlm_fn, img_b, default_prompt, q1_max_tokens),
                     )
                     calls += 2
                 finally:
                     img_a.close()
                     img_b.close()
+                cand_a_fr = str(getattr(raw_a, "finish_reason", "") or "stop").strip().lower()
                 cand_a = _clean_output_markdown(raw_a, strip_bbox_imgs=strip_imgs)
-                cand_b: str | None = _clean_output_markdown(raw_b, strip_bbox_imgs=strip_imgs)
+                cand_b_fr = str(getattr(raw_b, "finish_reason", "") or "stop").strip().lower()
+                cand_b: str | None = (
+                    None
+                    if cand_b_fr in TRUNCATED_FINISH_REASONS
+                    else _clean_output_markdown(raw_b, strip_bbox_imgs=strip_imgs)
+                )
             else:
                 img_a = await asyncio.to_thread(restore_blurry_scan, rgb, apply_clahe=need_clahe, upscale=1.5)
                 try:
-                    raw_a = await _invoke_vlm(vlm_fn, img_a, default_prompt, int(max_tokens))
+                    raw_a = await _invoke_vlm(vlm_fn, img_a, default_prompt, q1_max_tokens)
                     calls += 1
                 finally:
                     img_a.close()
+                cand_a_fr = str(getattr(raw_a, "finish_reason", "") or "stop").strip().lower()
                 cand_a = _clean_output_markdown(raw_a, strip_bbox_imgs=strip_imgs)
 
                 if is_tbl_splice:
@@ -1740,15 +1855,19 @@ async def run_text_precision_rescue(
                 if q1_two_view:
                     img_b = await asyncio.to_thread(restore_blurry_scan, rgb, apply_clahe=not need_clahe, upscale=1.5)
                     try:
-                        raw_b = await _invoke_vlm(vlm_fn, img_b, default_prompt, int(max_tokens))
+                        raw_b = await _invoke_vlm(vlm_fn, img_b, default_prompt, q1_max_tokens)
                         calls += 1
                     finally:
                         img_b.close()
-                    cand_b_clean = _clean_output_markdown(raw_b, strip_bbox_imgs=strip_imgs)
-                    if is_tbl_splice:
-                        cand_b, _ = splice_prose_with_table_lock(cur_md, cand_b_clean)
+                    cand_b_fr = str(getattr(raw_b, "finish_reason", "") or "stop").strip().lower()
+                    if cand_b_fr in TRUNCATED_FINISH_REASONS:
+                        cand_b = None
                     else:
-                        cand_b = cand_b_clean
+                        cand_b_clean = _clean_output_markdown(raw_b, strip_bbox_imgs=strip_imgs)
+                        if is_tbl_splice:
+                            cand_b, _ = splice_prose_with_table_lock(cur_md, cand_b_clean)
+                        else:
+                            cand_b = cand_b_clean
         finally:
             if owns_rgb:
                 rgb.close()
@@ -1756,7 +1875,7 @@ async def run_text_precision_rescue(
         ok, dec, metrics = verify_q1_blurry_acceptance(
             cur_md,
             cand_a,
-            finish_reason="stop",
+            finish_reason=cand_a_fr,
             second_view_md=cand_b,
             allow_table_locked_splice=is_tbl_splice,
         )
@@ -1796,6 +1915,7 @@ __all__ = [
     "compute_optical_stats",
     "count_nonempty_markdown_blocks",
     "deinterleave_alpha_two_column_glossary",
+    "deinterleave_inline_glued_alpha_glossary",
     "detect_vertical_columns",
     "has_new_cjk_in_display_math",
     "has_repetition_loop",

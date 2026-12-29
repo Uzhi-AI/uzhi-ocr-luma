@@ -50,19 +50,34 @@ def test_localized_marks_cjk_only_and_guards() -> None:
         assert apply_export_canonicalization(keep) == (keep, {})
 
 
-def test_aligned_only_unpacks_and_keeps_unsafe_or_align_star() -> None:
+def test_aligned_only_unpacks_and_keeps_unsafe_blocks() -> None:
     s1 = r"$$ \begin{aligned} f(x) &= x+1 \\ &= 2 \end{aligned} $$"
     out1, c1 = apply_export_canonicalization(s1)
     assert out1 == "$$ f(x) = x+1 $$\n\n$$ = 2 $$" and c1 == {"aligned_only": 1}
     assert apply_export_canonicalization(out1) == (out1, {})
+
+    # Multi-line display $$ \n \begin{aligned} ... \end{aligned} \n $$ also unpacks cleanly
+    s1_ml = "$$\n\\begin{aligned}\nf(x) &= x+1 \\\\\n&= 2\n\\end{aligned}\n$$"
+    out1_ml, c1_ml = apply_export_canonicalization(s1_ml)
+    assert out1_ml == "$$ f(x) = x+1 $$\n\n$$ = 2 $$" and c1_ml == {"aligned_only": 1}
+    assert apply_export_canonicalization(out1_ml) == (out1_ml, {})
+
+    # Illegal nested align*/align inside $$...$$ is repaired to aligned & unpacked
+    for nested in (
+        r"$$ \begin{align*} f(x) &= x+1 \\ &= 2 \end{align*} $$",
+        r"$$ \begin{align} f(x) &= x+1 \\ &= 2 \end{align} $$",
+    ):
+        out_n, c_n = apply_export_canonicalization(nested)
+        assert out_n == "$$ f(x) = x+1 $$\n\n$$ = 2 $$"
+        assert c_n == {"latex_validity": 1, "aligned_only": 1}
+        assert apply_export_canonicalization(out_n) == (out_n, {})
 
     s2 = r"$$ \begin{aligned} &= \sum_{\substack{a=1 \\ b=2}} c \\ &= d \end{aligned} $$"
     out2, c2 = apply_export_canonicalization(s2)
     assert out2 == r"$$ = \sum_{\substack{a=1 \\ b=2}} c $$" + "\n\n" + r"$$ = d $$" and c2 == {"aligned_only": 1}
 
     for keep in (
-        r"$$ \begin{align*} f(x) &= x+1 \\ &= 2 \end{align*} $$",
-        r"$$ \begin{align} f(x) &= x+1 \\ &= 2 \end{align} $$",
+        r"\begin{align*} f(x) &= x+1 \\ &= 2 \end{align*}",
         r"$$ \begin{aligned} x &= \begin{cases} 1 \\ 2 \end{cases} \\ y &= 3 \end{aligned} $$",
         r"$$ \begin{aligned} x &= 1 \tag{1} \\ y &= 2 \end{aligned} $$",
         r"$$ \begin{aligned} a &= b & c &= d \\ e &= f & g &= h \end{aligned} $$",

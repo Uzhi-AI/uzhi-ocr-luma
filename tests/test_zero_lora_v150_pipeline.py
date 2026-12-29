@@ -803,6 +803,7 @@ def test_cli_parse_directory_batch_and_pure_1pass_isolation(
         resize_long_edge: bool = True,
         temperature: float | None = None,
         top_p: float | None = None,
+        **_kw: Any,
     ) -> str:
         call_log.append(f"{image.width}x{image.height}")
         return sample_broken_prose
@@ -891,6 +892,7 @@ def test_eval_omnidocbench_script_end_to_end(
         resize_long_edge: bool = True,
         temperature: float | None = None,
         top_p: float | None = None,
+        **_kw: Any,
     ) -> str:
         return "# Sample\n\nClean content."
 
@@ -986,6 +988,7 @@ def test_eval_omnidocbench_multiprocess_workers_and_launch_vllm_flags(
     assert res.returncode == 0, res.stderr
     sh_text = launch_sh.read_text(encoding="utf-8")
     assert "UZHI_OCR_LUMA_BATCH_INVARIANT" in sh_text
+    assert 'UZHI_OCR_LUMA_BATCH_INVARIANT:-1' in sh_text
     assert "VLLM_BATCH_INVARIANT=1" in sh_text
     assert "FLASH_ATTN" in sh_text
     assert "UZHI_OCR_LUMA_PREFIX_CACHING" in sh_text

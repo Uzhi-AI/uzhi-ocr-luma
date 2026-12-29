@@ -105,7 +105,7 @@ def build_uvdoc_layout_summary(
             or getattr(pb, "label", None)
             or getattr(pb, "block_type", "")
         ).strip().lower()
-        if raw_lbl in ("equation", "interline_equation", "formula", "display_formula"):
+        if raw_lbl in ("equation", "equation_block", "interline_equation", "formula", "display_formula"):
             lbl = "display_formula"
         elif raw_lbl == "table":
             lbl = "table"
@@ -146,9 +146,10 @@ class UVDocConfig:
     max_paper_chroma_2border: float = 26.0
     min_bg_range_2border: float = 15.0
 
-    # Optional PP-DocLayoutV4 3D geometric deformation trigger thresholds
+    # Optional layout 3D geometric deformation trigger thresholds
     geo_keystone_thresh: float = 0.055
     geo_poly_angle_range_deg: float = 3.5
+    uzhi_geo_poly_angle_range_deg: float = 5.5
     geo_roll_deg_thresh: float = 2.0
     geo_shear_deg_thresh: float = 1.8
     # Rigid-rotation veto: flat skewed pages (|roll| >= thresh without strong 3D curvature)
@@ -157,6 +158,12 @@ class UVDocConfig:
     rigid_skew_roll_min_deg: float = 1.8
     rigid_skew_shear_min_deg: float = 1.8
     rigid_skew_max_3d_angle_range_deg: float = 6.0
+    uzhi_rigid_skew_max_3d_angle_range_deg: float = 12.5
+    uzhi_rigid_skew_max_curve_amp: float = 0.008
+    uzhi_rigid_skew_max_bg_luma_range: float = 75.0
+    uzhi_geo_angle_corrob_min_curve_amp: float = 0.004
+    uzhi_geo_angle_corrob_min_keystone: float = 0.012
+    uzhi_geo_angle_corrob_min_bg_luma_range: float = 60.0
     # When layout_result is available, require genuine 3D geometry OR heavy dark-desk shadow
     # surround before invoking non-rigid rubber-sheet UVDoc (prevents softening flat pages).
     require_3d_or_heavy_surround_with_layout: bool = True
@@ -359,18 +366,24 @@ def _extract_layout_geometry(layout_result: LayoutPageResult | None) -> tuple[fl
     kmax = max(abs(float(df.keystone_h)), abs(float(df.keystone_v)))
     roll = abs(float(df.roll_deg))
     shear = abs(float(df.shear_deg))
+    img_w = float(getattr(layout_result, "image_width", 0) or 0)
+    wide_min_px = max(40.0, 0.10 * img_w) if img_w > 0 else 40.0
 
     top_angles: list[float] = []
+    wide_angles: list[float] = []
     for blk in layout_result.blocks:
         if len(blk.polygon) != 4:
             continue
         p0, p1 = blk.polygon[0], blk.polygon[1]
-        if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) < 40.0:
+        top_w = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+        if top_w < 40.0:
             continue
         ang = math.degrees(math.atan2(p1[1] - p0[1], p1[0] - p0[0]))
         # Exclude vertical/90-deg sidebars from horizontal baseline angle dispersion
         if abs(ang) <= 35.0:
             top_angles.append(ang)
+            if top_w >= wide_min_px and float(getattr(blk, "confidence", 1.0) or 0.0) >= 0.45:
+                wide_angles.append(ang)
     if len(top_angles) >= 4:
         # Robust trimmed spread (p90 - p10) so a single noisy block does not mimic 3D curvature
         ang_rng = float(np.percentile(top_angles, 90) - np.percentile(top_angles, 10))
@@ -378,20 +391,67 @@ def _extract_layout_geometry(layout_result: LayoutPageResult | None) -> tuple[fl
         ang_rng = float(max(top_angles) - min(top_angles))
     else:
         ang_rng = 0.0
+    # Under Uzhi-Layout-v1, if deform.roll_deg underestimates a consistent rigid sheet tilt,
+    # recover the physical tilt from the median top-edge angle of wide high-confidence quads.
+    if _is_uzhi_layout_result(layout_result) and len(wide_angles) >= 4:
+        med_ang = abs(float(np.median(wide_angles)))
+        if med_ang > roll:
+            roll = med_ang
     return kmax, ang_rng, roll, shear
 
 
+_UZHI_NATIVE_ONLY_LABELS: frozenset[str] = frozenset(
+    {
+        "title",
+        "list",
+        "equation",
+        "equation_block",
+        "figure",
+        "page_number",
+        "table_caption",
+        "image_caption",
+        "page_footnote",
+        "table_footnote",
+        "image_footnote",
+        "ref_text",
+        "code",
+    }
+)
+
+
+def _is_uzhi_layout_result(layout_result: LayoutPageResult | None) -> bool:
+    """Detect whether ``layout_result`` came from ``Uzhi-Layout-v1`` (quadrant_prob=0, continuous deform)."""
+    if layout_result is None:
+        return False
+    df = getattr(layout_result, "deform", None)
+    if df is None or not hasattr(df, "quadrant_prob"):
+        return False
+    if float(getattr(df, "quadrant_prob", 0.0) or 0.0) > 0.0:
+        return False
+    if abs(float(getattr(df, "curve_amp_x", 0.0) or 0.0)) > 0.0 or abs(float(getattr(df, "curve_amp_y", 0.0) or 0.0)) > 0.0:
+        return True
+    for blk in getattr(layout_result, "blocks", ()) or ():
+        lbl = str(getattr(blk, "label", "") or "").strip().lower()
+        if lbl in _UZHI_NATIVE_ONLY_LABELS:
+            return True
+    roll = abs(float(getattr(df, "roll_deg", 0.0) or 0.0))
+    shear = abs(float(getattr(df, "shear_deg", 0.0) or 0.0))
+    kmax = max(abs(float(getattr(df, "keystone_h", 0.0) or 0.0)), abs(float(getattr(df, "keystone_v", 0.0) or 0.0)))
+    return roll > 0.0 and shear < 0.35 and kmax < 0.015
+
+
 def _extract_layout_counts(layout_result: LayoutPageResult | None) -> tuple[int, int]:
-    """Return ``(table_count, display_formula_count)`` from PP-DocLayoutV4 blocks."""
+    """Return ``(table_count, display_formula_count)`` from PP-DocLayoutV4 or Uzhi-Layout-v1 blocks."""
     if layout_result is None:
         return 0, 0
     n_tables = 0
     n_formulas = 0
     for blk in layout_result.blocks:
-        lbl = str(blk.label).strip().lower()
-        if lbl == "table":
+        cat = str(getattr(blk, "category", "") or "").strip().lower()
+        lbl = str(getattr(blk, "label", "") or "").strip().lower()
+        if cat == "table" or lbl == "table":
             n_tables += 1
-        elif lbl == "display_formula":
+        elif cat == "display_formula" or lbl in ("display_formula", "equation", "equation_block"):
             n_formulas += 1
     return n_tables, n_formulas
 
@@ -540,10 +600,41 @@ def evaluate_uvdoc_gate(
 
     # Trigger A: Layout-confirmed 3D geometric warp / perspective on non-digital capture
     has_layout = layout_result is not None
+    uzhi_layout = _is_uzhi_layout_result(layout_result)
+    c_amp = 0.0
+    if uzhi_layout:
+        df_u = getattr(layout_result, "deform", None)
+        c_amp = max(
+            abs(float(getattr(df_u, "curve_amp_x", 0.0) or 0.0)),
+            abs(float(getattr(df_u, "curve_amp_y", 0.0) or 0.0)),
+        )
+    eff_rigid_max_ang = (
+        cfg.uzhi_rigid_skew_max_3d_angle_range_deg if uzhi_layout else cfg.rigid_skew_max_3d_angle_range_deg
+    )
+    if uzhi_layout and bg_range < 55.0 and c_amp < cfg.uzhi_geo_angle_corrob_min_curve_amp:
+        eff_rigid_max_ang = max(eff_rigid_max_ang, 15.0)
+    eff_geo_ang_thresh = cfg.uzhi_geo_poly_angle_range_deg if uzhi_layout else cfg.geo_poly_angle_range_deg
+    uzhi_angle_corroborated = (
+        (not uzhi_layout)
+        or c_amp >= cfg.uzhi_geo_angle_corrob_min_curve_amp
+        or kmax >= cfg.uzhi_geo_angle_corrob_min_keystone
+        or bg_range >= cfg.uzhi_geo_angle_corrob_min_bg_luma_range
+    )
     if has_layout and cfg.enable_rigid_skew_veto:
+        uzhi_has_3d_warp_cue = False
+        if uzhi_layout:
+            uzhi_has_3d_warp_cue = c_amp >= cfg.uzhi_rigid_skew_max_curve_amp or (
+                bg_range >= cfg.uzhi_rigid_skew_max_bg_luma_range
+                and ang_rng >= cfg.rigid_skew_max_3d_angle_range_deg
+            )
         is_dominant_rigid_skew = (
             roll_deg >= cfg.rigid_skew_roll_min_deg
-            and (shear_deg >= cfg.rigid_skew_shear_min_deg or ang_rng < cfg.rigid_skew_max_3d_angle_range_deg)
+            and (
+                shear_deg >= cfg.rigid_skew_shear_min_deg
+                or ang_rng < eff_rigid_max_ang
+                or (uzhi_layout and not uzhi_angle_corroborated)
+            )
+            and not uzhi_has_3d_warp_cue
         )
         if is_dominant_rigid_skew:
             return UVDocGateDecision(
@@ -599,7 +690,15 @@ def evaluate_uvdoc_gate(
             latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
         )
 
-    geo_triggered = kmax >= cfg.geo_keystone_thresh or ang_rng >= cfg.geo_poly_angle_range_deg
+    geo_triggered = (
+        kmax >= cfg.geo_keystone_thresh
+        or (ang_rng >= eff_geo_ang_thresh and uzhi_angle_corroborated)
+        or (
+            uzhi_layout
+            and c_amp >= cfg.uzhi_rigid_skew_max_curve_amp
+            and bg_range >= cfg.uzhi_rigid_skew_max_bg_luma_range
+        )
+    )
     if geo_triggered:
         return UVDocGateDecision(
             should_unwarp=True,
@@ -1328,9 +1427,14 @@ class UVDocDewarper:
         # inside a dark viewer has zero 3D paper curl; return the lossless crop (+ safety margin)
         # without introducing non-rigid rubber-sheet resampling distortion (also triggered when
         # dense-formula / zero-table sharpness guard protects flat screen math pages).
+        eff_geo_ang_thresh = (
+            cfg.uzhi_geo_poly_angle_range_deg
+            if _is_uzhi_layout_result(layout_result)
+            else cfg.geo_poly_angle_range_deg
+        )
         has_3d_geo = (
             gate.geo_keystone_max >= cfg.geo_keystone_thresh
-            or gate.geo_poly_angle_range_deg >= cfg.geo_poly_angle_range_deg
+            or gate.geo_poly_angle_range_deg >= eff_geo_ang_thresh
         )
         formula_dense_flat_screen = (
             layout_result is not None

@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from pathlib import Path
 
 import httpx
@@ -76,8 +77,22 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--summary-out", type=Path, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--retry-tracebacks-out", type=Path, default=None, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--max-retries",
+        type=int,
+        default=3,
+        help="Maximum per-page parse attempts with exponential backoff on transient errors (default: 3; 1 disables retries)",
+    )
     parser.add_argument("--max-tokens", type=int, default=None, help="Max output tokens per VLM call (default: 8192)")
     parser.add_argument("--timeout-sec", type=float, default=None, help="Per-request HTTP timeout seconds")
+    parser.add_argument(
+        "--profile",
+        type=str,
+        choices=["standard", "production_1p5", "lean_fast", "high_precision_table"],
+        default=None,
+        help="Optional UzhiOCRLumaConfig serve_profile preset (e.g., 'lean_fast' or 'high_precision_table')",
+    )
     parser.add_argument(
         "--pipeline-mode",
         type=str,
@@ -99,6 +114,27 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--disable-layout-sidecar", action="store_true", help="Disable layout sidecar in adaptive_1p5")
     parser.add_argument("--enable-uvdoc-dewarp", action="store_true", help="Enable physics-gated UVDoc 3D dewarp")
     parser.add_argument("--uvdoc-onnx", type=str, default=None, help="Local UVDoc ONNX path")
+    g_pr = parser.add_mutually_exclusive_group()
+    g_pr.add_argument(
+        "--enable-uzhi-physrect",
+        dest="enable_uzhi_physrect",
+        action="store_true",
+        default=None,
+        help="Enable pure-CPU Zero-UVDoc Stage-0 physical rectification (default: on)",
+    )
+    g_pr.add_argument(
+        "--disable-uzhi-physrect",
+        dest="enable_uzhi_physrect",
+        action="store_false",
+        help="Disable pure-CPU Zero-UVDoc Stage-0 physical rectification",
+    )
+    parser.add_argument(
+        "--uzhi-physrect-profile",
+        type=str,
+        choices=["luma_rigid", "luma_safe", "luma_geom", "zero_cpu"],
+        default="luma_rigid",
+        help="Stage-0 uzhi_physrect profile (default: luma_rigid)",
+    )
     parser.add_argument(
         "--strip-running-headers-footers",
         action="store_true",
@@ -148,6 +184,16 @@ def build_parser() -> argparse.ArgumentParser:
             "pure-ASCII arithmetic unwrap). Enabled by default."
         ),
     )
+    parser.add_argument(
+        "--enable-p5-2mp-formula-upscale",
+        action="store_true",
+        help="Opt-in pure-physics 1.5x LANCZOS upscale on 1.0-2.5MP formula scans (0ms no-op on 4K)",
+    )
+    parser.add_argument(
+        "--enable-p3-nyquist-38mp-table",
+        action="store_true",
+        help="Opt-in Render-Back verified 3.8MP LANCZOS Nyquist table pass on >=5MP 4K photos",
+    )
 
     g_rejoin = parser.add_mutually_exclusive_group()
     g_rejoin.add_argument(
@@ -187,7 +233,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def resolve_eval_config(args: argparse.Namespace) -> UzhiOCRLumaConfig:
     mode = "pure_1pass" if args.pipeline_mode == "1pass" else args.pipeline_mode
-    cfg = UzhiOCRLumaConfig(
+    profile_arg = getattr(args, "profile", None)
+    cfg_kwargs: dict[str, object] = dict(
         vllm_url=args.vllm_url,
         model_name=args.vllm_model,
         concurrency=max(1, int(args.concurrency)),
@@ -195,10 +242,14 @@ def resolve_eval_config(args: argparse.Namespace) -> UzhiOCRLumaConfig:
         layout_backend=args.layout_backend,
         enable_layout_sidecar=not bool(args.disable_layout_sidecar),
         enable_uvdoc_dewarp=bool(args.enable_uvdoc_dewarp),
+        uzhi_physrect_profile=str(getattr(args, "uzhi_physrect_profile", "luma_rigid")),
         strip_running_headers_footers=bool(args.strip_running_headers_footers),
         strip_bbox_imgs=bool(getattr(args, "strip_bbox_imgs", True)),
         strict_runtime_deps=not bool(getattr(args, "allow_degraded_env", False)),
     )
+    if profile_arg:
+        cfg_kwargs["serve_profile"] = profile_arg
+    cfg = UzhiOCRLumaConfig(**cfg_kwargs)  # type: ignore[arg-type]
     if args.api_key is not None:
         cfg.api_key = args.api_key
     if args.max_tokens is not None:
@@ -214,12 +265,18 @@ def resolve_eval_config(args: argparse.Namespace) -> UzhiOCRLumaConfig:
         cfg.ppdoclayout_v4_url = args.ppdoclayout_v4_url
     if args.uvdoc_onnx:
         cfg.uvdoc_onnx_path = args.uvdoc_onnx
+    if getattr(args, "enable_uzhi_physrect", None) is not None:
+        cfg.enable_uzhi_physrect = bool(args.enable_uzhi_physrect)
     if args.enable_zero_lora_v150 is not None:
         cfg.enable_zero_lora_v150_weapons = bool(args.enable_zero_lora_v150)
     if args.disable_text_precision_rescue:
         cfg.enable_text_precision_rescue = False
     if bool(getattr(args, "disable_export_canon", False)):
         cfg.enable_export_canonicalization = False
+    if bool(getattr(args, "enable_p5_2mp_formula_upscale", False)):
+        cfg.enable_p5_2mp_formula_upscale = True
+    if bool(getattr(args, "enable_p3_nyquist_38mp_table", False)):
+        cfg.enable_p3_nyquist_38mp_table = True
     if args.prose_rejoin_v2 is not None:
         cfg.enable_prose_rejoin_v2 = bool(args.prose_rejoin_v2)
     return cfg
@@ -259,6 +316,8 @@ async def _run_eval(args: argparse.Namespace) -> int:
     t0 = time.monotonic()
     written = 0
     errors: dict[str, str] = {}
+    retry_tracebacks: dict[str, list[dict[str, object]]] = {}
+    max_attempts = max(1, int(getattr(args, "max_retries", 3)))
     sem = asyncio.Semaphore(max(1, int(args.concurrency)))
 
     with UzhiOCRLumaClient(cfg) as client:
@@ -311,26 +370,63 @@ async def _run_eval(args: argparse.Namespace) -> int:
                 img_path = args.images / name
                 out_md = preds_dir / f"{Path(name).stem}.md"
                 async with sem:
-                    try:
-                        with Image.open(img_path) as opened:
-                            rgb = opened.convert("RGB")
+                    final_error: Exception | None = None
+                    for attempt in range(1, max_attempts + 1):
+                        rgb = None
                         try:
-                            res = await client.parse_images_async(
-                                [rgb],
-                                pipeline_mode=cfg.pipeline_mode,
-                                http_client=shared_http,
-                                vlm_semaphore=vlm_sem,
+                            with Image.open(img_path) as opened:
+                                rgb = opened.convert("RGB")
+                            try:
+                                res = await client.parse_images_async(
+                                    [rgb],
+                                    pipeline_mode=cfg.pipeline_mode,
+                                    http_client=shared_http,
+                                    vlm_semaphore=vlm_sem,
+                                )
+                            finally:
+                                if rgb is not None:
+                                    rgb.close()
+                            tmp = out_md.with_suffix(".tmp")
+                            md_out = res["md_content"]
+                            tmp.write_text(md_out if md_out else "\n", encoding="utf-8")
+                            tmp.replace(out_md)
+                            written += 1
+                            if attempt > 1:
+                                retry_tracebacks.setdefault(name, []).append(
+                                    {
+                                        "attempt": attempt,
+                                        "status": "success",
+                                    }
+                                )
+                            final_error = None
+                            break
+                        except Exception as exc:  # noqa: BLE001
+                            final_error = exc
+                            retry_tracebacks.setdefault(name, []).append(
+                                {
+                                    "attempt": attempt,
+                                    "status": "exception",
+                                    "exception_repr": repr(exc),
+                                    "traceback": traceback.format_exc(),
+                                }
                             )
-                        finally:
-                            rgb.close()
-                        tmp = out_md.with_suffix(".tmp")
-                        md_out = res["md_content"]
-                        tmp.write_text(md_out if md_out else "\n", encoding="utf-8")
-                        tmp.replace(out_md)
-                        written += 1
-                    except Exception as exc:  # noqa: BLE001
-                        errors[name] = f"{type(exc).__name__}: {exc}"
-                        print(f"[Uzhi-OCR Luma ERR] {name}: {exc}", flush=True)
+                            print(
+                                f"[Uzhi-OCR Luma RETRY] {name} attempt={attempt}/{max_attempts} "
+                                f"{type(exc).__name__}: {exc}",
+                                flush=True,
+                            )
+                            if attempt < max_attempts:
+                                await asyncio.sleep(float(2 ** (attempt - 1)))
+                    if final_error is not None:
+                        attempt_word = "attempt" if max_attempts == 1 else "attempts"
+                        errors[name] = (
+                            f"{type(final_error).__name__}: {final_error} "
+                            f"(after {max_attempts} {attempt_word})"
+                        )
+                        # Preserve the stock evaluator contract: emit a whitespace-only
+                        # prediction file on exhausted failure so downstream scorers treat it as zero.
+                        out_md.write_text("\n", encoding="utf-8")
+                        print(f"[Uzhi-OCR Luma ERR] {name}: {errors[name]}", flush=True)
                     if (written + len(errors)) % 25 == 0 or (written + len(errors)) == len(pending):
                         el = max(1.0, time.monotonic() - t0)
                         print(
@@ -347,6 +443,10 @@ async def _run_eval(args: argparse.Namespace) -> int:
         "prose_rejoin_v2": rejoin_on,
         "strip_bbox_imgs": bool(cfg.strip_bbox_imgs),
         "export_canonicalization": bool(cfg.enable_export_canonicalization),
+        "uzhi_physrect": bool(cfg.enable_uzhi_physrect),
+        "uzhi_physrect_profile": cfg.uzhi_physrect_profile,
+        "p5_2mp_formula_upscale": bool(cfg.enable_p5_2mp_formula_upscale),
+        "p3_nyquist_38mp_table": bool(cfg.enable_p3_nyquist_38mp_table),
         "layout_backend": cfg.layout_backend,
         "runtime_readiness": readiness,
         "model_name": cfg.model_name,
@@ -354,10 +454,19 @@ async def _run_eval(args: argparse.Namespace) -> int:
         "skipped_existing": done_count,
         "written": written,
         "errors": errors,
+        "max_retries": max_attempts,
+        "retry_traceback_count": sum(len(v) for v in retry_tracebacks.values()),
+        "retry_traceback_pages": sorted(retry_tracebacks),
         "elapsed_sec": round(time.monotonic() - t0, 2),
     }
     summary_path = args.summary_out if getattr(args, "summary_out", None) is not None else (args.output / "eval_summary.json")
     summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    retry_tb_path = (
+        args.retry_tracebacks_out
+        if getattr(args, "retry_tracebacks_out", None) is not None
+        else (args.output / "retry_tracebacks.json")
+    )
+    retry_tb_path.write_text(json.dumps(retry_tracebacks, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 1 if errors else 0
 
@@ -368,6 +477,7 @@ def _build_worker_cmd(
     names_txt: Path,
     summary_out: Path,
     vllm_url: str,
+    retry_tracebacks_out: Path | None = None,
 ) -> list[str]:
     cmd: list[str] = [
         sys.executable,
@@ -388,11 +498,17 @@ def _build_worker_cmd(
         "1",
         "--summary-out",
         str(summary_out),
+        "--max-retries",
+        str(max(1, int(getattr(args, "max_retries", 3)))),
         "--pipeline-mode",
         args.pipeline_mode,
         "--layout-backend",
         args.layout_backend,
     ]
+    if getattr(args, "profile", None):
+        cmd.extend(["--profile", str(args.profile)])
+    if retry_tracebacks_out is not None:
+        cmd.extend(["--retry-tracebacks-out", str(retry_tracebacks_out)])
     if args.api_key is not None:
         cmd.extend(["--api-key", args.api_key])
     if args.max_tokens is not None:
@@ -413,6 +529,12 @@ def _build_worker_cmd(
         cmd.append("--enable-uvdoc-dewarp")
     if args.uvdoc_onnx:
         cmd.extend(["--uvdoc-onnx", args.uvdoc_onnx])
+    if getattr(args, "enable_uzhi_physrect", None) is True:
+        cmd.append("--enable-uzhi-physrect")
+    elif getattr(args, "enable_uzhi_physrect", None) is False:
+        cmd.append("--disable-uzhi-physrect")
+    if getattr(args, "uzhi_physrect_profile", None):
+        cmd.extend(["--uzhi-physrect-profile", str(args.uzhi_physrect_profile)])
     if args.strip_running_headers_footers:
         cmd.append("--strip-running-headers-footers")
     cmd.append("--strip-bbox-imgs" if bool(getattr(args, "strip_bbox_imgs", True)) else "--keep-bbox-imgs")
@@ -424,6 +546,10 @@ def _build_worker_cmd(
         cmd.append("--disable-text-precision-rescue")
     if bool(getattr(args, "disable_export_canon", False)):
         cmd.append("--disable-export-canon")
+    if bool(getattr(args, "enable_p5_2mp_formula_upscale", False)):
+        cmd.append("--enable-p5-2mp-formula-upscale")
+    if bool(getattr(args, "enable_p3_nyquist_38mp_table", False)):
+        cmd.append("--enable-p3-nyquist-38mp-table")
     if args.prose_rejoin_v2 is True:
         cmd.append("--enable-prose-rejoin-v2")
     elif args.prose_rejoin_v2 is False:
@@ -480,21 +606,31 @@ def _run_multiprocess_eval(args: argparse.Namespace) -> int:
 
     with tempfile.TemporaryDirectory(prefix="luma_eval_shards_") as tmp_dir:
         tmp_path = Path(tmp_dir)
-        procs: list[tuple[int, subprocess.Popen[bytes], Path]] = []
+        procs: list[tuple[int, subprocess.Popen[bytes], Path, Path]] = []
         for w in range(num_workers):
             shard_names = [n for idx, n in enumerate(pending) if idx % num_workers == w]
             shard_txt = tmp_path / f"shard_{w}.txt"
             shard_summary = tmp_path / f"summary_{w}.json"
+            shard_retry_tb = tmp_path / f"retry_tracebacks_{w}.json"
             shard_txt.write_text("\n".join(shard_names) + "\n", encoding="utf-8")
             worker_url = endpoints[w % len(endpoints)]
-            cmd = _build_worker_cmd(args, names_txt=shard_txt, summary_out=shard_summary, vllm_url=worker_url)
-            procs.append((w, subprocess.Popen(cmd), shard_summary))
+            cmd = _build_worker_cmd(
+                args,
+                names_txt=shard_txt,
+                summary_out=shard_summary,
+                vllm_url=worker_url,
+                retry_tracebacks_out=shard_retry_tb,
+            )
+            procs.append((w, subprocess.Popen(cmd), shard_summary, shard_retry_tb))
 
         rc_max = 0
         total_written = 0
         merged_errors: dict[str, str] = {}
+        merged_retry_tracebacks: dict[str, list[dict[str, object]]] = {}
+        merged_retry_count = 0
+        merged_retry_pages: set[str] = set()
         readiness: dict[str, object] = {}
-        for w, proc, shard_summary in procs:
+        for w, proc, shard_summary, shard_retry_tb in procs:
             rc = proc.wait()
             if rc > rc_max:
                 rc_max = rc
@@ -502,13 +638,26 @@ def _run_multiprocess_eval(args: argparse.Namespace) -> int:
                 part = json.loads(shard_summary.read_text(encoding="utf-8"))
                 total_written += int(part.get("written", 0))
                 merged_errors.update(part.get("errors", {}) or {})
+                merged_retry_count += int(part.get("retry_traceback_count", 0) or 0)
+                for p_name in part.get("retry_traceback_pages", []) or []:
+                    merged_retry_pages.add(str(p_name))
                 if not readiness and isinstance(part.get("runtime_readiness"), dict):
                     readiness = part["runtime_readiness"]
             elif rc != 0:
                 merged_errors[f"worker_{w}"] = f"worker exited with code {rc} without summary"
+            if shard_retry_tb.is_file():
+                tb_part = json.loads(shard_retry_tb.read_text(encoding="utf-8"))
+                if isinstance(tb_part, dict):
+                    for k, v in tb_part.items():
+                        if isinstance(v, list):
+                            merged_retry_tracebacks.setdefault(str(k), []).extend(v)
 
     if rc_max == 2 and not total_written:
         return 2
+
+    if merged_retry_tracebacks:
+        merged_retry_count = sum(len(v) for v in merged_retry_tracebacks.values())
+        merged_retry_pages = set(merged_retry_tracebacks)
 
     summary = {
         "pipeline_mode": cfg.pipeline_mode,
@@ -516,6 +665,10 @@ def _run_multiprocess_eval(args: argparse.Namespace) -> int:
         "prose_rejoin_v2": cfg.effective_prose_rejoin_v2(),
         "strip_bbox_imgs": bool(cfg.strip_bbox_imgs),
         "export_canonicalization": bool(cfg.enable_export_canonicalization),
+        "uzhi_physrect": bool(cfg.enable_uzhi_physrect),
+        "uzhi_physrect_profile": cfg.uzhi_physrect_profile,
+        "p5_2mp_formula_upscale": bool(cfg.enable_p5_2mp_formula_upscale),
+        "p3_nyquist_38mp_table": bool(cfg.enable_p3_nyquist_38mp_table),
         "layout_backend": cfg.layout_backend,
         "runtime_readiness": readiness,
         "model_name": cfg.model_name,
@@ -524,10 +677,16 @@ def _run_multiprocess_eval(args: argparse.Namespace) -> int:
         "skipped_existing": done_count,
         "written": total_written,
         "errors": merged_errors,
+        "max_retries": max(1, int(getattr(args, "max_retries", 3))),
+        "retry_traceback_count": merged_retry_count,
+        "retry_traceback_pages": sorted(merged_retry_pages),
         "elapsed_sec": round(time.monotonic() - t0, 2),
     }
     summary_path = args.summary_out if getattr(args, "summary_out", None) is not None else (args.output / "eval_summary.json")
     summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    (args.output / "retry_tracebacks.json").write_text(
+        json.dumps(merged_retry_tracebacks, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 1 if (merged_errors or rc_max != 0) else 0
 

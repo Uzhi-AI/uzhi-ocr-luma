@@ -1,14 +1,14 @@
 <div align="center">
 
-# Uzhi-OCR-Luma-3.1 (v3.1.3)
+# Uzhi-OCR-Luma-3.2 (v3.2.2)
 
 **Developed by KingdomAI (优智科技) · Ultra-Compact 0.85B Apache-2.0 Single-Model `1.5-Stage` Document Parsing VLM**
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/Release-3.1.3-brightgreen.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Release-3.2.2-brightgreen.svg)](./CHANGELOG.md)
 [![GitHub](https://img.shields.io/badge/GitHub-Uzhi--AI%2Fuzhi--ocr--luma-black.svg)](https://github.com/Uzhi-AI/uzhi-ocr-luma)
-[![HuggingFace](https://img.shields.io/badge/HuggingFace-Uzhi--OCR--Luma--3.1-yellow.svg)](https://huggingface.co/Uzhi-AI/Uzhi-OCR-Luma-3.1)
-[![ModelScope](https://img.shields.io/badge/ModelScope-Uzhi--OCR--Luma--3.1-purple.svg)](https://modelscope.cn/models/Uzhi-AI/Uzhi-OCR-Luma-3.1)
+[![HuggingFace](https://img.shields.io/badge/HuggingFace-Uzhi--OCR--Luma--3.2-yellow.svg)](https://huggingface.co/Uzhi-AI/Uzhi-OCR-Luma-3.2)
+[![HuggingFace 3.1](https://img.shields.io/badge/HuggingFace-Uzhi--OCR--Luma--3.1-lightgrey.svg)](https://huggingface.co/Uzhi-AI/Uzhi-OCR-Luma-3.1)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](./pyproject.toml)
 
 English | [简体中文](./README_zh-CN.md)
@@ -19,7 +19,9 @@ English | [简体中文](./README_zh-CN.md)
 
 > **Uzhi-OCR** is a family of open-source document parsing models developed by **KingdomAI**. Uzhi (优智) is pronounced "YOU-jee".
 
-**Uzhi-OCR-Luma-3.1** (`0.85B` BF16 single model, `1.7 GB`) is an ultra-compact, Apache-2.0 licensed **`1.5-Stage` document parsing vision-language model** and lightweight serving SDK developed by **[KingdomAI (优智科技)](https://github.com/Uzhi-AI)**. Send any PDF, scan, financial filing, chart, or mobile camera photo via CLI (`uzhi-ocr-luma parse`) or HTTP API (`POST /parse`) to get clean Markdown, merged HTML tables, and LaTeX formulas — launched with one standard `vLLM` command on a single consumer GPU.
+**Uzhi-OCR-Luma-3.2 (`v3.2.2`)** (`0.85B` BF16 single model, `1.7 GB`, zero LoRA) is an ultra-compact, Apache-2.0 licensed **`1.5-Stage` document parsing vision-language model** and lightweight serving SDK developed by **[KingdomAI (优智科技)](https://github.com/Uzhi-AI)**. Send any PDF, scan, financial filing, chart, or mobile camera photo via CLI (`uzhi-ocr-luma parse`) or HTTP API (`POST /parse`) to get clean Markdown, merged HTML tables, and LaTeX formulas — launched with one standard `vLLM` command on a single consumer GPU.
+
+> **What's New in `Uzhi-OCR-Luma-3.2 (v3.2.2)`**: Updated `0.85B` BF16 weights (`ce63c710…`, zero benchmark leakage) + native pure-CPU zero-neural physical rectification (`physrect=ON(luma_rigid)`, strictly `uvdoc=OFF`) + lossless PNG IPC default + bounded loop guards & universal idempotent LaTeX/HTML canonicalization. On **Real5-OmniDocBench Full-6,775** (official `OmniDocBench v1.5` evaluator, `uvdoc=OFF`), `Uzhi-OCR-Luma-3.2` reaches **`95.25%`** overall (`+0.58 pp` over `PaddleOCR-VL-1.8 94.67%`, winning all 5 physical degradation scenarios) while reaching **`97.55%`** on **OmniDocBench v1.6 Full-1,651** (`Table TEDS 96.26%`, `Table Struct 98.29%`).
 
 > Looking for a `1.2B` two-stage specialist for ultra-dense merged tables, chemical SMILES, and **cell-level pixel traceability**? See our sister release **[Uzhi-OCR-Prism-3.2](https://github.com/Uzhi-AI/uzhi-ocr-prism)** ([Hugging Face](https://huggingface.co/Uzhi-AI/Uzhi-OCR-Prism-3.2)).
 
@@ -34,12 +36,12 @@ English | [简体中文](./README_zh-CN.md)
 
 ---
 
-## Self-Evaluated Benchmark Coverage (vs. Public Leaderboard Top as of Dec 8, 2026)
+## Benchmark Results (`Uzhi-OCR-Luma-3.2 v3.2.2` & `Luma-3.1`)
 
-In our reproducible self-evaluations using unmodified official datasets and scripts across major public and domain benchmarks, **Uzhi-OCR-Luma-3.1 (`0.85B` single model)** leads across diverse real-world document scenarios:
+In our reproducible evaluations using unmodified official datasets and scripts across major public benchmarks:
 
-- **Comprehensive Document Parsing (`OmniDocBench v1.6`, 1,651 pages)**: Covers academic papers, financial reports, textbooks, newspapers, exams, and handwritten notes across text, tables, formulas, and reading order — officially verified and listed **#1 SOTA** on the [OmniDocBench v1.6 official leaderboard](https://github.com/opendatalab/OmniDocBench#leaderboard) ([Issue #289](https://github.com/opendatalab/OmniDocBench/issues/289)) at **`97.52%`** overall (`97.5213%`; `Text Edit 0.0231`, `Formula CDM 98.81%`, `Table TEDS 96.07%`, `Table Struct 98.15%`, `Reading Order 0.1074`), surpassing `PaddleOCR-VL-1.8 (97.43%)` by **`+0.09 pp`** with a `0.85B` single model.
-- **Mobile Photos & Physical Degradations (`Real5-OmniDocBench`, full 6,775 images)**: Evaluates five real-world capture degradations (scanning, uneven lighting, screen photography, page warping, and skew) — reaching **`95.57%`** in cold-start self-evaluation (`0` timeouts across all 5 scenarios), **`+0.90 pp`** ahead of `PaddleOCR-VL-1.8 (94.67%)` and **`+5.25 pp`** ahead of `MinerU2.5-Pro (90.32%)`.
+- **Mobile Photos & Physical Degradations (`Real5-OmniDocBench`, full 6,775 images, official `OmniDocBench v1.5` evaluator, `uvdoc=OFF`)**: **`Uzhi-OCR-Luma-3.2 (v3.2.2)`** reaches **`95.25%`** Macro-5 overall (`Scanning 95.53%`, `Warping 95.13%`, `Screen-Photography 95.18%`, `Illumination 95.11%`, `Skew 95.31%`, `0` errors / `0` timeouts), surpassing `PaddleOCR-VL-1.8 (94.67%)` by **`+0.58 pp`** across all 5 scenarios (`+1.10 pp` over official `Luma 3.1 94.15%`).
+- **Comprehensive Document Parsing (`OmniDocBench v1.6`, 1,651 pages)**: **`Uzhi-OCR-Luma-3.2 (v3.2.2)`** reaches **`97.55%`** overall (`Text Edit 0.0231`, `Formula CDM 98.68%`, `Table TEDS 96.26%`, `Table Struct 98.29%`, `RO 0.1085`), building on **`Uzhi-OCR-Luma-3.1 (v3.1.3)`** which is officially verified **#1 SOTA** on the [OmniDocBench v1.6 official leaderboard](https://github.com/opendatalab/OmniDocBench#leaderboard) ([Issue #289](https://github.com/opendatalab/OmniDocBench/issues/289)) at **`97.52%`** (`+0.09 pp` over `PaddleOCR-VL-1.8 97.43%`).
 - **Complex Multi-Column & Commercial Documents (`DP-Bench`, 200 pages)**: Tests complex multi-column reading flow and table reconstruction against cloud document parsers — reaching **`97.84%`** Text NID (`Table TEDS 97.81%`, `Table Struct TEDS-S 98.47%`), surpassing the leaderboard top `Upstage Document Parse Enhanced (96.62% NID)` by **`+1.22 pp`** (**`+1.35 pp`** over `MinerU2.5-Pro 96.49%`).
 - **Long PDFs & Archival Scans (`olmOCR-Bench`, 1,403 PDFs)**: Stress-tests long multi-page PDFs, tiny text, headers/footers, old scans, and arXiv math — reaching **`83.30%`** Macro (`87.10%` Micro), surpassing the `7B` leaderboard top `olmOCR-2-7B (82.40%)` by **`+0.90 pp`**.
 - **Scans, Multi-Script & Handwriting (`CC-OCR Doc`, 800 images)**: Evaluates camera captures, multi-orientation layouts, and multilingual/handwritten content — reaching **`73.68%`** overall across all 10 subsets (**`80.90%`** on the 9 OCR subsets), surpassing the public leaderboard top `MinerU2.5-Pro (67.35%)` by **`+6.33 pp`** (**`+11.31 pp`** over `Gemini-1.5-Pro 62.37%`).
@@ -80,16 +82,16 @@ pip install -e ".[all]"
 > Pin **`vllm/vllm-openai:v0.17.1`** for consistent vision preprocessing (`v0.18+` changes image preprocessing behavior). See [docs/deployment.md](./docs/deployment.md) for additional deployment guides.
 
 ```bash
-docker run --gpus all -p 8096:8000 -v /models/uzhi-ocr-luma-3.1:/model:ro \
+docker run --gpus all -p 8096:8000 -v /models/uzhi-ocr-luma-3.2:/model:ro \
   -e VLLM_BATCH_INVARIANT=1 \
   vllm/vllm-openai:v0.17.1 \
-  --model /model --served-model-name uzhi-ocr-luma-3.1 \
+  --model /model --served-model-name uzhi-ocr-luma-3.2 \
   --dtype bfloat16 --max-model-len 32768 --max-num-seqs 64 \
   --attention-backend FLASH_ATTN --enable-prefix-caching --trust-remote-code \
   --limit-mm-per-prompt '{"image":1,"video":0}'
 
 # Or via launch script
-UZHI_OCR_LUMA_MODEL=Uzhi-AI/Uzhi-OCR-Luma-3.1 UZHI_OCR_LUMA_BATCH_INVARIANT=1 bash scripts/launch_vllm.sh
+UZHI_OCR_LUMA_MODEL=Uzhi-AI/Uzhi-OCR-Luma-3.2 UZHI_OCR_LUMA_BATCH_INVARIANT=1 bash scripts/launch_vllm.sh
 ```
 
 ### 3. Parse via CLI, HTTP API, or Python SDK

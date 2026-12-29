@@ -224,6 +224,8 @@ def _join_pair(a: str, b: str, mode: str) -> str:
     if mode == "nohyph":
         return a[:-1] + b
     if mode == "tight":
+        if a and b and a[-1].isascii() and a[-1].isalnum() and b[0].isascii() and b[0].isalnum():
+            return a + " " + b
         return a + b
     return a + " " + b
 
@@ -234,9 +236,9 @@ def _count_layout_charts(pp_blocks: list[Any] | None) -> int:
     count = 0
     for b in pp_blocks:
         if isinstance(b, dict):
-            label = b.get("label", "")
+            label = b.get("category") or b.get("label", "")
         else:
-            label = getattr(b, "label", "")
+            label = getattr(b, "category", None) or getattr(b, "label", "")
         if str(label).lower() == "chart":
             count += 1
     return count

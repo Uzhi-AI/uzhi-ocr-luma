@@ -9,7 +9,7 @@ from pathlib import Path
 
 from uzhi_ocr_luma import __version__
 from uzhi_ocr_luma.client import UzhiOCRLumaClient
-from uzhi_ocr_luma.config import DEFAULT_SERVE_PORT, UzhiOCRLumaConfig
+from uzhi_ocr_luma.config import DEFAULT_SERVE_PORT, UzhiOCRLumaConfig, normalize_layout_backend
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -34,11 +34,42 @@ def build_parser() -> argparse.ArgumentParser:
     p_parse.add_argument("--max-tokens", type=int, default=None, help="Max output tokens per VLM call (default: 8192)")
     p_parse.add_argument("--timeout-sec", type=float, default=None, help="Per-request HTTP timeout seconds (default: 300)")
     p_parse.add_argument(
+        "--profile",
+        type=str,
+        choices=["standard", "production_1p5", "lean_fast", "high_precision_table"],
+        default=None,
+        help=(
+            "Serve/parse preset profile: 'standard' (default), 'production_1p5', "
+            "'lean_fast' (zero-TeX, zero-MBR ~2.2x faster), or "
+            "'high_precision_table' (zero-TeX, zero formula MBR, tightened deterministic table consensus)"
+        ),
+    )
+    p_parse.add_argument(
         "--pipeline-mode",
         type=str,
         choices=["adaptive_1p5", "pure_1pass", "1pass"],
         default=None,
         help="Pipeline mode: 'adaptive_1p5' (default unified 1.5-Stage Zero-LoRA pipeline) or internal 'pure_1pass'/'1pass' fallback",
+    )
+    p_parse.add_argument(
+        "--layout-backend",
+        type=str,
+        default=None,
+        help="Layout sidecar backend: 'uzhi_layout_v31' ('uzhi-layout-v3.1'), 'uzhi_layout_v1', or 'pp_doclayout_v4'",
+    )
+    p_parse.add_argument(
+        "--uzhi-layout-v31-onnx",
+        type=str,
+        default=None,
+        help="Local Uzhi-Layout-v3.1 ONNX path (e.g. perclass_int8 or pcsafe_v2_int8)",
+    )
+    p_parse.add_argument("--uzhi-layout-v31-url", type=str, default=None, help="HTTP Uzhi-Layout-v3.1 sidecar URL")
+    p_parse.add_argument(
+        "--uzhi-layout-v31-variant",
+        type=str,
+        choices=["perclass_int8", "pcsafe_v2_int8"],
+        default=None,
+        help="Preferred Uzhi-Layout-v3.1 quantized ONNX variant for default model lookup",
     )
     p_parse.add_argument("--uzhi-layout-v1-onnx", type=str, default=None, help="Local Uzhi-Layout-v1 ONNX path")
     p_parse.add_argument("--uzhi-layout-v1-url", type=str, default=None, help="HTTP Uzhi-Layout-v1 sidecar URL")
@@ -59,6 +90,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--strip-running-headers-footers",
         action="store_true",
         help="Safely mask running headers/footers/page numbers before VLM in adaptive_1p5 mode",
+    )
+    p_parse.add_argument(
+        "--strip-chrome-bands",
+        action="store_true",
+        help="Opt-in Uzhi-Layout visual masking of header/footer/page_number/aside_text chrome bands before Stage-1",
     )
     p_parse.add_argument(
         "--enable-multiview-table-mbr",
@@ -155,9 +191,43 @@ def build_parser() -> argparse.ArgumentParser:
         help="Opt out of de-tabulated compact grid missing-table in-place recovery",
     )
     p_parse.add_argument(
+        "--disable-multitable-bipartite-pairing",
+        action="store_true",
+        help="Opt out of content-verified multi-table bipartite pairing and omitted-table recovery",
+    )
+    p_parse.add_argument(
         "--disable-text-precision-rescue",
         action="store_true",
         help="Opt out of Stage 4D guarded blurry-scan (Q1a/Q1b) & 2-3 column XY-Cut (Q2) rescue",
+    )
+    p_parse.add_argument(
+        "--enable-broadsheet-strips-p2",
+        action="store_true",
+        help="Enable opt-in P2-Strips v3 broadsheet divide-and-conquer (default OFF)",
+    )
+    p_parse.add_argument(
+        "--enable-visual-diff-table-refiner",
+        action="store_true",
+        help="Enable opt-in Exp-2B v2 Visual Render-and-Diff Table Refiner (default OFF)",
+    )
+    p_parse.add_argument(
+        "--visual-diff-url",
+        type=str,
+        default=None,
+        help="Optional vLLM base URL for Visual-Diff Table Refiner (defaults to primary --vllm-url)",
+    )
+    p_parse.add_argument(
+        "--visual-diff-model",
+        type=str,
+        default=None,
+        help="Optional served model name for Visual-Diff Table Refiner (e.g. exp2b_v2_a075)",
+    )
+    p_parse.add_argument(
+        "--visual-diff-trigger-mode",
+        type=str,
+        choices=["strict_structural", "all"],
+        default=None,
+        help="Trigger mode for Visual-Diff Table Refiner ('strict_structural' default or 'all')",
     )
 
     g_rejoin = p_parse.add_mutually_exclusive_group()
@@ -175,11 +245,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable Stage-5 ProseRejoin v2 (preserve raw line breaks when needed by downstream consumers)",
     )
 
-    p_parse.add_argument(
-        "--enable-stream-loop-abort",
-        action="store_true",
-        help="Enable early streaming repetition-loop abort (_StreamLoopGuard) in pure_1pass mode",
-    )
     p_parse.add_argument("--recursive", action="store_true", help="Recursively discover files when input is a directory")
     p_parse.add_argument("--skip-existing", action="store_true", help="Skip already generated non-empty .md files in batch directory mode")
     p_parse.add_argument("--md-only", action="store_true", help="Write only .md files (omit per-file *_pages.json)")
@@ -196,6 +261,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=DEFAULT_SERVE_PORT)
     p_serve.add_argument(
+        "--profile",
+        type=str,
+        choices=["standard", "production_1p5", "lean_fast", "high_precision_table"],
+        default=None,
+        help="Optional UzhiOCRLumaConfig serve_profile preset for the HTTP server (sets UZHI_OCR_LUMA_PROFILE)",
+    )
+    p_serve.add_argument(
         "--allow-degraded-env",
         action="store_true",
         help="Explicitly allow starting the HTTP server in adaptive_1p5 mode without pdflatex/sidecar.",
@@ -205,7 +277,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def build_config_from_args(args: argparse.Namespace) -> UzhiOCRLumaConfig:
     """Resolve ``UzhiOCRLumaConfig`` deterministically from parsed CLI arguments."""
-    cfg = UzhiOCRLumaConfig()
+    profile_arg = getattr(args, "profile", None)
+    cfg = UzhiOCRLumaConfig(serve_profile=profile_arg) if profile_arg else UzhiOCRLumaConfig()
     if args.vllm_url:
         cfg.vllm_url = args.vllm_url
     if args.model:
@@ -218,6 +291,19 @@ def build_config_from_args(args: argparse.Namespace) -> UzhiOCRLumaConfig:
         cfg.timeout_sec = float(args.timeout_sec)
     if args.pipeline_mode:
         cfg.pipeline_mode = "pure_1pass" if args.pipeline_mode == "1pass" else args.pipeline_mode
+    if getattr(args, "layout_backend", None):
+        raw_lb = str(args.layout_backend).strip().lower()
+        if "pcsafe" in raw_lb:
+            cfg.uzhi_layout_v31_variant = "pcsafe_v2_int8"
+        elif "perclass" in raw_lb:
+            cfg.uzhi_layout_v31_variant = "perclass_int8"
+        cfg.layout_backend = normalize_layout_backend(raw_lb)
+    if getattr(args, "uzhi_layout_v31_onnx", None):
+        cfg.uzhi_layout_v31_onnx_path = args.uzhi_layout_v31_onnx
+    if getattr(args, "uzhi_layout_v31_url", None):
+        cfg.uzhi_layout_v31_url = args.uzhi_layout_v31_url
+    if getattr(args, "uzhi_layout_v31_variant", None):
+        cfg.uzhi_layout_v31_variant = str(args.uzhi_layout_v31_variant).strip().lower()
     if args.uzhi_layout_v1_onnx:
         cfg.uzhi_layout_v1_onnx_path = args.uzhi_layout_v1_onnx
     if args.uzhi_layout_v1_url:
@@ -234,6 +320,8 @@ def build_config_from_args(args: argparse.Namespace) -> UzhiOCRLumaConfig:
         cfg.uvdoc_onnx_path = args.uvdoc_onnx
     if args.strip_running_headers_footers:
         cfg.strip_running_headers_footers = True
+    if args.strip_chrome_bands:
+        cfg.uzhi_strip_chrome_bands = True
     if args.enable_multiview_table_mbr:
         cfg.enable_multiview_table_mbr = True
     if args.table_crop_lora_name:
@@ -266,12 +354,22 @@ def build_config_from_args(args: argparse.Namespace) -> UzhiOCRLumaConfig:
         cfg.enable_table_header_row_recovery = False
     if args.disable_table_compact_grid_recovery:
         cfg.enable_table_compact_grid_recovery = False
+    if args.disable_multitable_bipartite_pairing:
+        cfg.enable_multitable_bipartite_pairing = False
     if args.disable_text_precision_rescue:
         cfg.enable_text_precision_rescue = False
+    if getattr(args, "enable_broadsheet_strips_p2", False):
+        cfg.enable_broadsheet_strips_p2 = True
+    if getattr(args, "enable_visual_diff_table_refiner", False):
+        cfg.enable_visual_diff_table_refiner = True
+    if getattr(args, "visual_diff_url", None):
+        cfg.visual_diff_url = str(args.visual_diff_url).strip()
+    if getattr(args, "visual_diff_model", None):
+        cfg.visual_diff_model = str(args.visual_diff_model).strip()
+    if getattr(args, "visual_diff_trigger_mode", None):
+        cfg.visual_diff_trigger_mode = str(args.visual_diff_trigger_mode).strip().lower()
     if args.prose_rejoin_v2 is not None:
         cfg.enable_prose_rejoin_v2 = bool(args.prose_rejoin_v2)
-    if args.enable_stream_loop_abort:
-        cfg.enable_stream_loop_abort = True
     if bool(getattr(args, "allow_degraded_env", False)):
         cfg.strict_runtime_deps = False
     return cfg
@@ -302,6 +400,8 @@ def main(argv: list[str] | None = None) -> None:
 
         import uvicorn
 
+        if getattr(args, "profile", None):
+            os.environ["UZHI_OCR_LUMA_PROFILE"] = str(args.profile)
         if allow_degraded:
             os.environ["UZHI_OCR_LUMA_STRICT_RUNTIME_DEPS"] = "false"
         else:

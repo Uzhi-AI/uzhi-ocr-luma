@@ -8,8 +8,9 @@ set -euo pipefail
 #   (`v0.18+` / `:latest` builds alter image preprocessing and introduce `-2.25 pp`
 #   Real5-Skew drift and `<table border=1>` formatting variance).
 #
-# Example deterministic batch-invariant launch (recommended for reproducible high-concurrency evals):
-#   UZHI_OCR_LUMA_BATCH_INVARIANT=1 UZHI_OCR_LUMA_MAX_NUM_SEQS=64 ./scripts/launch_vllm.sh
+# Example deterministic batch-invariant launch (enabled by default for reproducible high-concurrency evals):
+#   UZHI_OCR_LUMA_MAX_NUM_SEQS=64 ./scripts/launch_vllm.sh
+#   # Opt out explicitly if needed: UZHI_OCR_LUMA_BATCH_INVARIANT=0 ./scripts/launch_vllm.sh
 #
 # Example Docker launch (pinned v0.17.1):
 #   docker run --gpus all -p 8096:8000 -v /models/uzhi-ocr-luma-3.1:/model:ro \
@@ -39,7 +40,7 @@ GPU_UTIL="${UZHI_OCR_LUMA_GPU_UTIL:-0.85}"
 MAX_MODEL_LEN="${UZHI_OCR_LUMA_MAX_MODEL_LEN:-32768}"
 MAX_NUM_SEQS="${UZHI_OCR_LUMA_MAX_NUM_SEQS:-32}"
 PREFIX_CACHING="${UZHI_OCR_LUMA_PREFIX_CACHING:-1}"
-BATCH_INVARIANT="${UZHI_OCR_LUMA_BATCH_INVARIANT:-0}"
+BATCH_INVARIANT="${UZHI_OCR_LUMA_BATCH_INVARIANT:-1}"
 ATTENTION_BACKEND="${UZHI_OCR_LUMA_ATTENTION_BACKEND:-}"
 LORA_MODULES="${UZHI_OCR_LUMA_LORA_MODULES:-}"
 
