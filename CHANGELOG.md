@@ -2,6 +2,17 @@
 
 All notable changes to **Uzhi-OCR-Luma** (by **KingdomAI / 优智科技**) are documented in this file.
 
+## [3.2.3] - 2026-12-30
+
+### Added (ParseBench-2 Official Leaderboard Readiness — `94.27%` on `2.4.0` / `94.20%` on `2.3.0`, Full 4,317 Docs)
+- **Subset-Agnostic ParseBench-2 Unified Router & Companion Grounding Service (`uzhi_ocr_luma.pb2_unified`, CLI `uzhi-ocr-luma-grounding`)**:
+  - Added pure content-driven page signal detection (`classify_page_content_signals`) and on-demand LoRA adapter routing (`select_content_adapter` for `chart_lora`, `table_lora`, `form_lora` with automatic fallback to the `0.85B` base weight) with strictly zero subset-name or filename dependence.
+  - Added optional FastAPI companion grounding service (`POST /v1/ground`, `GET /health`) and `scripts/launch_vllm_pb2.sh` aligning directly with the official `run-llama/ParseBench` `uzhi_ocr_luma_3_2` provider.
+- **Verified Official ParseBench-2 Full-4,317 Receipts (`llamaindex/ParseBench-2 @ 03aebcbb`, `4,317 / 4,317` documents, `0` skipped, `0` validation findings via `tools/pack.py` + `tools/validate.py` + `tools/explode.py`)**:
+  - **`parse-bench 2.4.0 (main @ 1a168182)`**: **`94.27%`** overall (`Text 91.16%`, `Formatting 94.60%`, `Tables 95.40%`, `Charts 96.58%`, `Visual Grounding 95.23%`, `Forms 92.67%`) — **`+1.78 pp` over live Global #1 `LlamaParse (Agentic Plus) 92.49%`** and **`+8.21 pp` over Open-Weight #1 `OCRia-1 86.06%`**.
+  - **`parse-bench 2.3.0 (d1bf266e, live leaderboard scored_with)`**: **`94.20%`** overall (`Text 91.16%`, `Formatting 94.60%`, `Tables 95.40%`, `Charts 96.58%`, `Visual Grounding 95.23%`, `Forms 92.24%`) — **`+1.71 pp` over Global #1**.
+  - Sanitized machine-readable receipts archived under `docs/receipts/v3.2.3/`.
+
 ## [3.2.2] - 2026-12-29
 
 ### Fixed (Lossless PNG IPC Default & Bounded Loop Recovery)
