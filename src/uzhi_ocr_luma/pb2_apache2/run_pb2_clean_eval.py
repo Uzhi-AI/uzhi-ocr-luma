@@ -39,7 +39,23 @@ def discover_dataset_pdfs(dataset_dir: Path, max_per_subset: int = 0) -> list[tu
             docs = docs[:max_per_subset]
         for doc in docs:
             items.append((sub_dir.name, doc.stem, doc))
-    return items
+    # Round-robin interleave across directories so workers never burst 20 dense tables simultaneously
+    by_sub: dict[str, list[tuple[str, str, Path]]] = {}
+    for it in items:
+        by_sub.setdefault(it[0], []).append(it)
+    interleaved: list[tuple[str, str, Path]] = []
+    sub_lists = [by_sub[k] for k in sorted(by_sub)]
+    idx = 0
+    while True:
+        added = False
+        for lst in sub_lists:
+            if idx < len(lst):
+                interleaved.append(lst[idx])
+                added = True
+        if not added:
+            break
+        idx += 1
+    return interleaved
 
 
 def main() -> int:
@@ -52,7 +68,7 @@ def main() -> int:
     ap.add_argument("--concurrency", type=int, default=20)
     ap.add_argument("--max-per-subset", type=int, default=0, help="0 = full dataset (4,317)")
     ap.add_argument("--full-page-dpi", type=float, default=200.0)
-    ap.add_argument("--full-page-max-side", type=int, default=4096)
+    ap.add_argument("--full-page-max-side", type=int, default=6144)
     ap.add_argument("--crop-dpi", type=float, default=350.0)
     ap.add_argument("--timeout-sec", type=float, default=360.0)
     ap.add_argument("--enable-dualmode-pdf-grounding", action="store_true")

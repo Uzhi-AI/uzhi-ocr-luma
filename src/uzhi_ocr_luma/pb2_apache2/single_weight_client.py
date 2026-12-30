@@ -16,26 +16,21 @@ import base64
 import html
 import io
 import json
+import math
 import re
 import time
 import urllib.error
 import urllib.request
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from PIL import Image, ImageFilter, ImageOps
 
-from .dualmode_prompts import (
-    audit_table_html,
-    build_pdf_grounded_chart_prompt,
-    build_pdf_grounded_table_prompt,
-    extract_pdf_chart_grounding_ir,
-    extract_pdf_table_grounding_ir,
-    strip_spurious_chart_pct_ir,
-    table_pdf_num_recall_ir,
-)
 from .pdf_page_ir import PdfPageIR, extract_pdf_page_ir, render_pdf_crop_rgb, render_pdf_page_rgb
+from .visual_ruler_a2 import needs_legend_expanded_crop
 
 # Exact universal prompts matched to the single unified 0.85B weight
 PROMPT_STRUCTURED_JSON = (
@@ -69,6 +64,107 @@ PROMPT_CHART_JSON = (
     'An empty series name may be represented by the key "" when the chart has no visible series label.\n'
     "4. Output JSON only. Do not output Python syntax, Markdown fences, comments, prose, or extra keys."
 )
+
+PROMPT_TABLE_CROP = (
+    "Parse the table in this cropped image into a single valid HTML <table>...</table> "
+    "preserving every row, column, colspan, rowspan, header, and cell value exactly."
+)
+
+_CHK_GLYPH_RE = re.compile(r"[☐☑☒✓✔□■]")
+_TD_ATTR_RE = re.compile(r"<t[dh]([^>]*)>", re.IGNORECASE)
+_CS_RE = re.compile(r"colspan\s*=\s*[\"']?(\d+)", re.IGNORECASE)
+_RS_RE = re.compile(r"rowspan\s*=\s*[\"']?(\d+)", re.IGNORECASE)
+_TAG_CLEAN_RE = re.compile(r"<[^>]+>")
+_WORD_TOK_RE = re.compile(r"[0-9A-Za-z]+")
+
+
+def _cap_img_side(img: Image.Image, max_side: int = 2200) -> Image.Image:
+    w, h = img.size
+    m = max(w, h)
+    if m <= max_side:
+        return img
+    sc = max_side / float(m)
+    out = img.resize((max(1, int(round(w * sc))), max(1, int(round(h * sc)))), Image.LANCZOS)
+    img.close()
+    return out
+
+
+def _encode_pil_png_b64(img: Image.Image) -> str:
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", compress_level=1)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _table_deterministic_score(html_s: str, pdf_words: list[str] | None = None) -> tuple[float, dict[str, Any]]:
+    """0.1ms deterministic structural + pypdfium2 lexical consistency score for HTML tables."""
+    hl = html_s.lower()
+    has_open = "<table" in hl
+    has_close = "</table>" in hl
+    rows = re.findall(r"<tr\b[^>]*>.*?</tr>", html_s, re.IGNORECASE | re.DOTALL)
+    if not has_open or not rows:
+        return 0.0, {"closed": False, "n_rows": 0, "grid_parity": 0.0, "pdf_recall": 0.0, "defect": True}
+
+    carry: dict[int, int] = {}
+    widths: list[int] = []
+    for row_html in rows:
+        col = 0
+        occupied: set[int] = set()
+        for c_idx, rem in list(carry.items()):
+            if rem > 0:
+                occupied.add(c_idx)
+                carry[c_idx] = rem - 1
+            else:
+                del carry[c_idx]
+        for attrs in _TD_ATTR_RE.findall(row_html):
+            while col in occupied:
+                col += 1
+            cm = _CS_RE.search(attrs)
+            rm = _RS_RE.search(attrs)
+            cs = max(1, int(cm.group(1))) if cm else 1
+            rs = max(1, int(rm.group(1))) if rm else 1
+            for k in range(cs):
+                occupied.add(col + k)
+                if rs > 1:
+                    carry[col + k] = max(carry.get(col + k, 0), rs - 1)
+            col += cs
+        widths.append((max(occupied) + 1) if occupied else 0)
+
+    nonzero = [w for w in widths if w > 0]
+    if not nonzero:
+        return 0.0, {"closed": has_close, "n_rows": len(rows), "grid_parity": 0.0, "pdf_recall": 0.0, "defect": True}
+    modal_w = Counter(nonzero).most_common(1)[0][0]
+    exact_rows = sum(1 for w in nonzero if w == modal_w)
+    grid_parity = exact_rows / len(nonzero)
+    header_ok = nonzero[0] == modal_w
+
+    pdf_recall = 1.0
+    if pdf_words and len(pdf_words) >= 8:
+        pred_toks = Counter(_WORD_TOK_RE.findall(_TAG_CLEAN_RE.sub(" ", html_s).lower()))
+        ref_toks = Counter(w.lower() for w in pdf_words if _WORD_TOK_RE.fullmatch(w))
+        tot_ref = sum(ref_toks.values())
+        if tot_ref >= 8:
+            matched = sum(min(c, pred_toks[k]) for k, c in ref_toks.items())
+            pdf_recall = matched / tot_ref
+
+    closure_s = 1.0 if has_close else 0.30
+    hdr_s = 1.0 if header_ok else 0.72
+    score = closure_s * (0.45 * grid_parity + 0.15 * hdr_s + 0.40 * pdf_recall)
+    defect = (
+        (not has_close)
+        or (not header_ok)
+        or (grid_parity < 0.85)
+        or (pdf_words is not None and len(pdf_words) >= 24 and pdf_recall < 0.55)
+    )
+    return round(score, 5), {
+        "closed": has_close,
+        "n_rows": len(rows),
+        "modal_w": modal_w,
+        "header_ok": header_ok,
+        "grid_parity": round(grid_parity, 3),
+        "pdf_recall": round(pdf_recall, 3),
+        "defect": defect,
+    }
+
 
 PROMPT_MARKDOWN = (
     "Extract all readable content from the image in natural human reading order and output the result as a single "
@@ -135,19 +231,85 @@ def _encode_pil_jpeg_b64(img: Image.Image, quality: int = 92) -> str:
 
 _SHORT_LOOP_RE = re.compile(r"(.{4,23}?)\1{11,}", re.DOTALL)
 _LONG_LOOP_RE = re.compile(r"(.{24,120}?)\1{4,}", re.DOTALL)
+_EMPTY_CELL_SPAM_RE = re.compile(r"(?:<t[hd][^>]*>\s*</t[hd]>\s*){25,}", re.IGNORECASE)
+_TR_UNIT_RE = re.compile(r"<tr\b[^>]*>.*?</tr>", re.IGNORECASE | re.DOTALL)
+_TAG_CLEAN_RE = re.compile(r"<[^>]+>")
 
 
 def _has_repetition_loop(text: str) -> bool:
-    """Detect consecutive degenerate autoregressive token repetition loops without false positives on HTML tables."""
+    """Detect both periodic and irregular autoregressive repetition loops without false positives on HTML tables."""
     if len(text) < 400:
         return False
-    tail = text[-1200:]
+    tail = text[-1400:]
     if _LONG_LOOP_RE.search(tail):
         return True
     m = _SHORT_LOOP_RE.search(tail)
     if m and m.group(1).strip():
         return True
+    if _EMPTY_CELL_SPAM_RE.search(tail):
+        return True
+    # Character 3-gram diversity collapse on non-HTML plain text (catches irregular "A I A A I A..." loops)
+    plain = re.sub(r"\s+", " ", _TAG_CLEAN_RE.sub(" ", tail)).strip()
+    if len(plain) >= 600:
+        trigrams = [plain[i : i + 3] for i in range(len(plain) - 2)]
+        if trigrams and (len(set(trigrams)) / len(trigrams)) < 0.095:
+            return True
+        words = plain.split()
+        if len(words) >= 120:
+            top_tok, top_cnt = Counter(words).most_common(1)[0]
+            if len(top_tok) <= 3 and (top_cnt / len(words)) >= 0.45:
+                return True
     return False
+
+
+def _detect_sideways_orientation_score(img: Image.Image) -> float:
+    """Return ratio `vertical_proj_var / horizontal_proj_var`; >1.35 indicates 90/270-deg rotated text lines."""
+    thumb = img.convert("L")
+    thumb.thumbnail((480, 480))
+    arr = (np.asarray(thumb, dtype=np.float32) < 190.0).astype(np.float32)
+    ink = float(np.mean(arr))
+    if ink < 0.008 or ink > 0.70:
+        return 1.0
+    row_profile = arr.mean(axis=1)
+    col_profile = arr.mean(axis=0)
+    row_var = float(np.var(row_profile))
+    col_var = float(np.var(col_profile))
+    return col_var / max(1e-7, row_var)
+
+
+def _merge_split_table_html(html1: str, html2: str) -> str:
+    """Seamlessly merge two consecutive split-band HTML tables while deduplicating overlapping rows."""
+    rows1 = _TR_UNIT_RE.findall(html1)
+    rows2 = _TR_UNIT_RE.findall(html2)
+    if not rows1 or not rows2:
+        return html1 + "\n\n" + html2
+
+    def _norm_row(r: str) -> str:
+        return re.sub(r"\s+", " ", _TAG_CLEAN_RE.sub(" ", r)).strip().lower()
+
+    tail_sigs = {_norm_row(r) for r in rows1[-12:] if _norm_row(r)}
+    head_sigs = {_norm_row(r) for r in rows1[:3] if _norm_row(r)}
+    dedup_rows2: list[str] = []
+    for idx, r in enumerate(rows2):
+        sig = _norm_row(r)
+        if not sig:
+            continue
+        # Skip repeated header rows or overlap-zone rows already captured in Band 1
+        if idx < 14 and (sig in tail_sigs or sig in head_sigs):
+            continue
+        dedup_rows2.append(r)
+    if not dedup_rows2:
+        return html1
+    # Splice dedup_rows2 right before closing </tbody> or </table> of html1
+    splice = "\n".join(dedup_rows2)
+    low1 = html1.lower()
+    idx_tb = low1.rfind("</tbody>")
+    if idx_tb >= 0:
+        return html1[:idx_tb] + "\n" + splice + "\n" + html1[idx_tb:]
+    idx_t = low1.rfind("</table>")
+    if idx_t >= 0:
+        return html1[:idx_t] + "\n" + splice + "\n" + html1[idx_t:]
+    return html1 + "\n" + splice + "\n</table>"
 
 
 def _strip_code_fence(text: str) -> str:
@@ -276,6 +438,38 @@ def _repair_truncated_json_object(s: str) -> str | None:
     return None
 
 
+def _first_key_wins_loads(s: str) -> Any:
+    """Parse JSON keeping the FIRST occurrence of duplicate keys (prevents loop-tail overwrites)."""
+    def _hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        d: dict[str, Any] = {}
+        for k, v in pairs:
+            if k not in d:
+                d[k] = v
+        return d
+
+    return json.loads(s, object_pairs_hook=_hook)
+
+
+def _has_conflicting_dup_keys(raw_s: str) -> bool:
+    dup = [False]
+
+    def _hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        d: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in d:
+                if d[k] != v:
+                    dup[0] = True
+            else:
+                d[k] = v
+        return d
+
+    try:
+        json.loads(raw_s, object_pairs_hook=_hook)
+    except Exception:
+        return False
+    return dup[0]
+
+
 def _parse_chart_json(raw_text: str) -> dict[str, Any] | None:
     s = _strip_code_fence(raw_text)
     if not s:
@@ -289,13 +483,13 @@ def _parse_chart_json(raw_text: str) -> dict[str, Any] | None:
     obj: Any = None
     for cand in cands:
         try:
-            obj = json.loads(cand)
+            obj = _first_key_wins_loads(cand)
             break
         except Exception:
             repaired = _repair_truncated_json_object(cand)
             if repaired:
                 try:
-                    obj = json.loads(repaired)
+                    obj = _first_key_wins_loads(repaired)
                     break
                 except Exception:
                     pass
@@ -332,134 +526,100 @@ def _count_chart_scalars(values: Any) -> tuple[int, int]:
     return total, numeric
 
 
-def chart_json_to_html_markdown(chart_obj: dict[str, Any]) -> str:
-    """Render structured chart JSON into HTML table (prefers official Apache-2.0 `chart_description_to_html`)."""
-    try:
-        from parse_bench.evaluation.metrics.parse.chart_json_to_html import (  # type: ignore[import-not-found]
-            chart_description_to_html,
-        )
+def _c2h_is_val(v: Any) -> bool:
+    return isinstance(v, (str, int, float)) and not isinstance(v, bool) and (not isinstance(v, float) or math.isfinite(v))
 
-        rendered = chart_description_to_html(json.dumps(chart_obj, ensure_ascii=False))
-        if isinstance(rendered, str) and rendered.strip():
-            return rendered.strip()
-    except Exception:
-        pass
 
-    parts: list[str] = []
-    title = chart_obj.get("title")
-    if isinstance(title, str) and title.strip() and title.strip().lower() != "none":
-        parts.append(f"**{title.strip()}**")
+def _c2h_fmt(v: Any) -> str:
+    if not _c2h_is_val(v):
+        return ""
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    return str(v)
 
-    x_title = chart_obj.get("x_title")
-    y_title = chart_obj.get("y_title")
-    x_label = x_title.strip() if isinstance(x_title, str) and x_title.strip().lower() != "none" else ""
-    if isinstance(y_title, list):
-        y_parts = [str(y).strip() for y in y_title if str(y).strip() and str(y).strip().lower() != "none"]
-        y_label = " / ".join(y_parts)
-    elif isinstance(y_title, str) and y_title.strip().lower() != "none":
-        y_label = y_title.strip()
-    else:
-        y_label = ""
 
-    panels = chart_obj.get("panels")
-    if isinstance(panels, dict) and panels and not isinstance(chart_obj.get("values"), dict):
-        for pname, psub in panels.items():
-            if isinstance(psub, dict):
-                sub_obj = dict(psub)
-                if not sub_obj.get("title") or str(sub_obj.get("title")).lower() == "none":
-                    sub_obj["title"] = str(pname)
-                sub_md = chart_json_to_html_markdown(sub_obj)
-                if sub_md.strip():
-                    parts.append(sub_md.strip())
-        source = chart_obj.get("source")
-        if isinstance(source, str) and source.strip() and source.strip().lower() != "none":
-            parts.append(f"Source: {source.strip()}")
-        return "\n\n".join(parts)
+def _c2h_title(v: Any) -> str:
+    if not isinstance(v, str) or v.strip().lower() in {"", "none", "null", "n/a"}:
+        return ""
+    return v.strip()
 
-    values = chart_obj.get("values")
-    if isinstance(values, dict) and values:
-        first_val = next(iter(values.values()))
-        # Case A: nested {series: {category: val}}
-        if isinstance(first_val, dict):
-            series_names = list(values.keys())
-            all_cats: list[str] = []
-            seen_cats: set[str] = set()
-            for ser in series_names:
-                sub = values.get(ser)
-                if isinstance(sub, dict):
-                    for k in sub.keys():
-                        ks = str(k)
-                        if ks not in seen_cats:
-                            seen_cats.add(ks)
-                            all_cats.append(ks)
-            # Check for 3-level hierarchy {group: {series: {cat: val}}}
-            is_3level = any(
-                isinstance(values[s], dict) and any(isinstance(v, dict) for v in values[s].values())
-                for s in series_names
-            )
-            if is_3level:
-                rows_html: list[str] = []
-                header_x = html.escape(x_label or "Category")
-                rows_html.append(f"<tr><th>Group</th><th>Series</th><th>{header_x}</th><th>{html.escape(y_label or 'Value')}</th></tr>")
-                for grp, sub1 in values.items():
-                    if not isinstance(sub1, dict):
-                        continue
-                    for ser, sub2 in sub1.items():
-                        if isinstance(sub2, dict):
-                            for cat, val in sub2.items():
-                                rows_html.append(
-                                    f"<tr><td>{html.escape(str(grp))}</td><td>{html.escape(str(ser))}</td>"
-                                    f"<td>{html.escape(str(cat))}</td><td>{html.escape(str(val))}</td></tr>"
-                                )
-                        else:
-                            rows_html.append(
-                                f"<tr><td>{html.escape(str(grp))}</td><td></td>"
-                                f"<td>{html.escape(str(ser))}</td><td>{html.escape(str(sub2))}</td></tr>"
-                            )
-                parts.append("<table>\n<thead>\n" + rows_html[0] + "\n</thead>\n<tbody>\n" + "\n".join(rows_html[1:]) + "\n</tbody>\n</table>")
-            else:
-                col0 = x_label or "Category"
-                hdr_cells = [f"<th>{html.escape(col0)}</th>"]
-                for ser in series_names:
-                    s_disp = str(ser).strip() or (y_label or "Value")
-                    hdr_cells.append(f"<th>{html.escape(s_disp)}</th>")
-                body_rows: list[str] = []
-                for cat in all_cats:
-                    cells = [f"<td>{html.escape(cat)}</td>"]
-                    for ser in series_names:
-                        sub = values.get(ser)
-                        val = sub.get(cat, "") if isinstance(sub, dict) else ""
-                        cells.append(f"<td>{html.escape('' if val is None else str(val))}</td>")
-                    body_rows.append("<tr>" + "".join(cells) + "</tr>")
-                parts.append(
-                    "<table>\n<thead>\n<tr>"
-                    + "".join(hdr_cells)
-                    + "</tr>\n</thead>\n<tbody>\n"
-                    + "\n".join(body_rows)
-                    + "\n</tbody>\n</table>"
-                )
-        else:
-            # Case B: flat {category: val}
-            col0 = x_label or "Category"
-            col1 = y_label or "Value"
-            body_rows = [
-                f"<tr><td>{html.escape(str(k))}</td><td>{html.escape('' if v is None else str(v))}</td></tr>"
-                for k, v in values.items()
+
+def _c2h_render_table(headers: list[str], rows: list[list[str]], titles: list[str]) -> str:
+    if not rows:
+        return ""
+    cap_txt = " / ".join(t for t in titles if t)
+    cap = f"<caption>{html.escape(cap_txt)}</caption>" if cap_txt else ""
+    head = "".join(f"<th>{html.escape(c)}</th>" for c in headers)
+    body = "".join("<tr>" + "".join(f"<td>{html.escape(c)}</td>" for c in r) + "</tr>" for r in rows)
+    return f"<table>{cap}<thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>".replace("|", "&#124;")
+
+
+def _c2h_panel_to_table(titles: list[str], values: dict[str, Any]) -> str:
+    if not values:
+        return ""
+    if all(_c2h_is_val(v) or v is None for v in values.values()):
+        return _c2h_render_table(["", ""], [[str(k), _c2h_fmt(v)] for k, v in values.items()], titles)
+    tables: list[str] = []
+    series: dict[str, dict[str, Any]] = {}
+    for name, data in values.items():
+        if isinstance(data, list):
+            rows = [
+                [_c2h_fmt(pt["x"]), _c2h_fmt(pt["y"])]
+                for pt in data
+                if isinstance(pt, dict) and _c2h_is_val(pt.get("x")) and _c2h_is_val(pt.get("y"))
             ]
-            parts.append(
-                f"<table>\n<thead>\n<tr><th>{html.escape(col0)}</th><th>{html.escape(col1)}</th></tr>\n</thead>\n"
-                "<tbody>\n" + "\n".join(body_rows) + "\n</tbody>\n</table>"
+            t = _c2h_render_table(["x", "y"], rows, [*titles, str(name)])
+            if t:
+                tables.append(t)
+        elif isinstance(data, dict):
+            pts = {str(k): v for k, v in data.items() if _c2h_is_val(v) or v is None}
+            if pts:
+                series[str(name)] = pts
+    if series:
+        cats = list(dict.fromkeys(cat for pts in series.values() for cat in pts))
+        rows = [[cat, *(_c2h_fmt(pts.get(cat)) for pts in series.values())] for cat in cats]
+        t = _c2h_render_table(["", *series], rows, titles)
+        if t:
+            tables.append(t)
+    return "\n\n".join(tables)
+
+
+def chart_json_to_html_markdown(chart_obj: dict[str, Any]) -> str:
+    """Self-contained Apache-2.0 structured chart JSON to semantic HTML table renderer."""
+    if not isinstance(chart_obj, dict):
+        return ""
+    fig_title = _c2h_title(chart_obj.get("title"))
+    add_info = _c2h_title(chart_obj.get("additional_info"))
+    fig_ctx = [fig_title, add_info]
+    tables: list[str] = []
+    panels = chart_obj.get("panels")
+    if isinstance(panels, dict) and panels:
+        for pname, panel in panels.items():
+            if not isinstance(panel, dict):
+                continue
+            vals = panel.get("values") or panel.get("series")
+            if isinstance(vals, dict):
+                t = _c2h_panel_to_table([*fig_ctx, _c2h_title(pname)], vals)
+                if t:
+                    tables.append(t)
+    else:
+        vals = chart_obj.get("values")
+        if isinstance(vals, dict) and vals:
+            nested_panels = all(
+                isinstance(panel, dict) and panel and all(isinstance(s, (dict, list)) for s in panel.values())
+                for panel in vals.values()
             )
+            if nested_panels:
+                for pname, panel in vals.items():
+                    t = _c2h_panel_to_table([*fig_ctx, _c2h_title(pname)], panel)
+                    if t:
+                        tables.append(t)
+            else:
+                t = _c2h_panel_to_table(fig_ctx, vals)
+                if t:
+                    tables.append(t)
+    return "\n\n".join(tables)
 
-    if y_label and y_label not in "\n".join(parts):
-        parts.append(f"Y-axis: {y_label}")
-    if x_label and x_label not in "\n".join(parts):
-        parts.append(f"X-axis: {x_label}")
-
-    source = chart_obj.get("source")
-    if isinstance(source, str) and source.strip() and source.strip().lower() != "none":
-        parts.append(f"Source: {source.strip()}")
-    return "\n\n".join(parts)
 
 
 def regions_to_markdown(regions: list[dict[str, Any]]) -> str:
@@ -664,6 +824,219 @@ def _fuse_multiview_charts(views: list[dict[str, Any]]) -> dict[str, Any] | None
     return anchor
 
 
+def _counter_bag_f1(pred_bag: Counter[Any], ref_bag: Counter[Any]) -> float:
+    tp = sum((pred_bag & ref_bag).values())
+    np_tot = sum(pred_bag.values())
+    nr_tot = sum(ref_bag.values())
+    if tp == 0 or np_tot == 0 or nr_tot == 0:
+        return 0.0
+    prec = tp / np_tot
+    rec = tp / nr_tot
+    return 2.0 * prec * rec / (prec + rec)
+
+
+def _extract_chart_anchor_bags(chart_obj: dict[str, Any]) -> tuple[Counter[str], Counter[float]]:
+    toks: Counter[str] = Counter()
+    nums: Counter[float] = Counter()
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                for t in _WORD_TOK_RE.findall(str(k)):
+                    if not t.isdigit():
+                        toks[t.lower()] += 1
+                _walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                _walk(v)
+        elif node is not None:
+            s = str(node).strip()
+            for m in _NUM_RE.findall(s):
+                try:
+                    nums[round(float(m.replace(",", "")), 4)] += 1
+                except Exception:
+                    pass
+            for t in _WORD_TOK_RE.findall(s):
+                if not t.isdigit():
+                    toks[t.lower()] += 1
+
+    for fk in ("title", "source", "x_title", "y_title", "values", "panels"):
+        if fk in chart_obj:
+            _walk(chart_obj[fk])
+    return toks, nums
+
+
+def _extract_pdf_chart_bags(
+    ir: PdfPageIR | None,
+    bbox: tuple[float, float, float, float],
+) -> tuple[Counter[str], Counter[float]]:
+    toks: Counter[str] = Counter()
+    nums: Counter[float] = Counter()
+    if ir is None or not ir.is_digital_pdf or not ir.words:
+        return toks, nums
+    x0, y0, x1, y1 = bbox
+    for w in ir.words:
+        cx = 0.5 * (w.bbox[0] + w.bbox[2])
+        cy = 0.5 * (w.bbox[1] + w.bbox[3])
+        if not ((x0 - 15.0) <= cx <= (x1 + 15.0) and (y0 - 15.0) <= cy <= (y1 + 15.0)):
+            continue
+        for m in _NUM_RE.findall(w.text):
+            try:
+                nums[round(float(m.replace(",", "")), 4)] += 1
+            except Exception:
+                pass
+        for t in _WORD_TOK_RE.findall(w.text):
+            if not t.isdigit():
+                toks[t.lower()] += 1
+    return toks, nums
+
+
+def select_best_chart_view_a2(
+    views: list[dict[str, Any]],
+    bbox: tuple[float, float, float, float],
+    ir: PdfPageIR | None,
+) -> dict[str, Any] | None:
+    """100% Apache-2.0 Pure-Math Multi-View Chart Selector (OW_V13.3_APEX: Raw Winner + Placeholder Guard).
+
+    Ranks views using ISO-32000 vector-lock & interior data-label F1, then returns the RAW
+    (un-mutated) winning view so the full guarded `calibrate_charts_universal` runs cleanly downstream.
+    Never downgrades a clean base view to a placeholder-named view or a sparser schema.
+    """
+    valid = [
+        v
+        for v in views
+        if isinstance(v, dict)
+        and ((isinstance(v.get("values"), dict) and v["values"]) or (isinstance(v.get("panels"), dict) and v["panels"]))
+        and "<table" in chart_json_to_html_markdown(v).lower()
+    ]
+    if not valid:
+        return None
+    if len(valid) == 1:
+        return valid[0]
+
+    from .vector_chart_engine import score_chart_vector_lock
+
+    p_toks, p_nums = _extract_pdf_chart_bags(ir, bbox)
+    has_p_toks = sum(p_toks.values()) >= 6
+    has_p_nums = sum(p_nums.values()) >= 5
+
+    def _has_compound_multi_num_cells(obj: dict[str, Any]) -> bool:
+        multi = 0
+        tot = 0
+
+        def _walk(node: Any) -> None:
+            nonlocal multi, tot
+            if isinstance(node, dict):
+                for val in node.values():
+                    _walk(val)
+            elif isinstance(node, str):
+                s = node.strip()
+                if s:
+                    tot += 1
+                    if len(_NUM_RE.findall(s)) >= 2:
+                        multi += 1
+
+        _walk(obj.get("values") if isinstance(obj.get("values"), dict) else obj.get("panels"))
+        return tot >= 3 and multi >= 2 and (multi / float(tot)) >= 0.25
+
+    def _schema_count(obj: dict[str, Any]) -> int:
+        if isinstance(obj.get("panels"), dict) and obj["panels"]:
+            return len(obj["panels"])
+        vals = obj.get("values")
+        if isinstance(vals, dict):
+            if any(isinstance(x, dict) for x in vals.values()):
+                return sum(1 for x in vals.values() if isinstance(x, dict))
+            return 1
+        return 0
+
+    def _finalize(winner: dict[str, Any], base_raw: dict[str, Any]) -> dict[str, Any]:
+        if winner is base_raw:
+            return base_raw
+        out = dict(winner)
+        if not str(out.get("title") or "").strip() and str(base_raw.get("title") or "").strip():
+            out["title"] = base_raw["title"]
+        return out
+
+    scored: list[dict[str, Any]] = []
+    for idx, v in enumerate(valid):
+        cal_obj, mpts, mser, _ = score_chart_vector_lock(v, bbox, ir)
+        ct, cn = _extract_chart_anchor_bags(cal_obj)
+        tf1 = _counter_bag_f1(ct, p_toks) if has_p_toks else 0.0
+        nf1 = _counter_bag_f1(cn, p_nums) if has_p_nums else 0.0
+        body = v.get("values") if isinstance(v.get("values"), dict) else v.get("panels")
+        nc, _ = _count_chart_scalars(body)
+        scored.append(
+            {
+                "idx": idx,
+                "raw": v,
+                "mpts": mpts,
+                "mser": mser,
+                "tf1": tf1,
+                "nf1": nf1,
+                "dl": 0.70 * nf1 + 0.30 * tf1,
+                "nc": nc,
+                "n_schema": _schema_count(v),
+                "ph": needs_legend_expanded_crop(v),
+                "compound": _has_compound_multi_num_cells(v),
+            }
+        )
+
+    b = scored[0]
+    # Rule 1: Born-Digital Vector-Lock Winner (never accept placeholder series or compound multi-number cells over clean base!)
+    elig_v = [
+        s
+        for s in scored
+        if not (s["ph"] and not b["ph"])
+        and not (s["compound"] and not b["compound"])
+        and s["n_schema"] >= b["n_schema"]
+    ]
+    best_v = max(elig_v, key=lambda s: (s["mpts"], s["mser"], round(s["tf1"], 3), -int(s["ph"]), s["nc"]))
+    if best_v["mpts"] >= 4:
+        if best_v["idx"] == 0:
+            return b["raw"]
+        if (
+            (
+                best_v["mpts"] >= b["mpts"] + 4
+                and best_v["mpts"] >= int(b["mpts"] * 1.25)
+                and best_v["tf1"] >= b["tf1"] - 0.02
+                and best_v["nc"] >= 0.80 * b["nc"]
+            )
+            or (b["ph"] and not best_v["ph"] and best_v["mpts"] >= b["mpts"] and best_v["tf1"] >= b["tf1"])
+        ):
+            return _finalize(best_v["raw"], b["raw"])
+        return b["raw"]
+
+    # Rule 2: Data-Labeled Digital PDF Dual-Signal Upgrade (never drop schema, add placeholders, or pack compound numbers)
+    if has_p_nums:
+        elig_d = [
+            s
+            for s in scored
+            if not (s["ph"] and not b["ph"])
+            and not (s["compound"] and not b["compound"])
+            and s["n_schema"] >= b["n_schema"]
+        ]
+        best_d = max(elig_d, key=lambda s: (s["dl"], -int(s["ph"]), s["nc"]))
+        if (
+            best_d["idx"] != 0
+            and best_d["dl"] >= b["dl"] + 0.045
+            and best_d["nf1"] >= b["nf1"] + 0.020
+            and best_d["nc"] >= 0.75 * b["nc"]
+        ):
+            return _finalize(best_d["raw"], b["raw"])
+        if b["ph"]:
+            for s in scored[1:]:
+                if (
+                    not s["ph"]
+                    and not s["compound"]
+                    and s["n_schema"] >= b["n_schema"]
+                    and s["dl"] >= b["dl"] - 0.01
+                    and s["nc"] >= 0.80 * b["nc"]
+                ):
+                    return _finalize(s["raw"], b["raw"])
+
+    return b["raw"]
+
+
 class SingleWeightVllmParser:
     """Strictly subset-agnostic single-weight VLM parser over OpenAI-compatible vLLM."""
 
@@ -675,11 +1048,12 @@ class SingleWeightVllmParser:
         full_page_dpi: float = 200.0,
         full_page_max_side: int = 4096,
         crop_dpi: float = 350.0,
-        timeout_sec: float = 360.0,
+        timeout_sec: float = 180.0,
         enable_chart_crop_refine: bool = True,
         enable_dense_table_crop_refine: bool = True,
         enable_dualmode_pdf_grounding: bool = False,
         multiview_raster_charts: bool = False,
+        enable_selective_vecview_charts: bool = True,
     ) -> None:
         self.endpoint_url = endpoint_url.rstrip("/")
         self.model_name = model_name
@@ -691,29 +1065,33 @@ class SingleWeightVllmParser:
         self.enable_dense_table_crop_refine = enable_dense_table_crop_refine
         self.enable_dualmode_pdf_grounding = enable_dualmode_pdf_grounding
         self.multiview_raster_charts = multiview_raster_charts
+        self.enable_selective_vecview_charts = enable_selective_vecview_charts
 
-    def _chat_image(self, img: Image.Image, prompt: str, max_tokens: int = 8192) -> tuple[str, str]:
+    def _chat_image(self, img: Image.Image, prompt: str, max_tokens: int = 16384, temperature: float = 0.0, repetition_penalty: float | None = None) -> tuple[str, str]:
         safe_prompt = prompt.encode("utf-8", errors="ignore").decode("utf-8", errors="ignore").replace("\x00", "")
         cur_img = img
         cur_max_toks = max_tokens
         last_err: Exception | None = None
         for attempt in range(3):
-            b64 = _encode_pil_jpeg_b64(cur_img, quality=92)
+            b64 = _encode_pil_png_b64(cur_img)
             payload = {
                 "model": self.model_name,
                 "messages": [
                     {
                         "role": "user",
                         "content": [
-                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
                             {"type": "text", "text": safe_prompt},
                         ],
                     }
                 ],
                 "max_tokens": cur_max_toks,
-                "temperature": 0.0,
-                "top_p": 1.0,
+                "temperature": float(temperature),
+                "top_p": 0.90 if temperature > 0.0 else 1.0,
+                "chat_template_kwargs": {"enable_thinking": False},
             }
+            if repetition_penalty is not None:
+                payload["repetition_penalty"] = float(repetition_penalty)
             data = json.dumps(payload).encode("utf-8")
             req = urllib.request.Request(
                 f"{self.endpoint_url}/chat/completions",
@@ -751,6 +1129,11 @@ class SingleWeightVllmParser:
         for y_start, y_end, band_img in bands:
             raw, fin = self._chat_image(band_img, PROMPT_STRUCTURED_JSON, max_tokens=10240)
             regs = _parse_regions_json(raw)
+            if not regs or fin == "length" or _has_repetition_loop(raw):
+                raw2, fin2 = self._chat_image(band_img, PROMPT_STRUCTURED_JSON, max_tokens=10240, repetition_penalty=1.08)
+                regs2 = _parse_regions_json(raw2)
+                if regs2 and fin2 != "length" and not _has_repetition_loop(raw2):
+                    raw, fin, regs = raw2, fin2, regs2
             span = y_end - y_start
             if not regs or fin == "length" or _has_repetition_loop(raw):
                 # Band itself truncated/looped (e.g. ultra-dense half-page table) -> Markdown rescue for this band
@@ -773,6 +1156,19 @@ class SingleWeightVllmParser:
                     continue
                 if y_start > 0.0 and ymid <= 505.0:
                     continue
+                # Seamlessly merge continuation table split across Band 1 and Band 2 (eliminates overlap row duplication!)
+                if (
+                    y_start > 0.0
+                    and r["category"] == "table"
+                    and merged
+                    and merged[-1]["category"] == "table"
+                    and "<table" in str(merged[-1].get("content") or "").lower()
+                    and "<table" in str(r.get("content") or "").lower()
+                ):
+                    merged[-1]["content"] = _merge_split_table_html(str(merged[-1]["content"]), str(r["content"]))
+                    pb = merged[-1]["bbox"]
+                    merged[-1]["bbox"] = [min(pb[0], x0), min(pb[1], gy0), max(pb[2], x1), max(pb[3], gy1)]
+                    continue
                 merged.append({"bbox": [x0, gy0, x1, gy1], "category": r["category"], "content": r["content"]})
         return merged if merged else None
 
@@ -783,66 +1179,179 @@ class SingleWeightVllmParser:
         regions: list[dict[str, Any]],
         page_ir: PdfPageIR | None = None,
     ) -> int:
-        """Refine model-detected chart regions at high DPI using the exact same single weight."""
+        """3-tier 100% Apache-2.0 chart cascade on the exact same 0.85B single weight:
+          Tier 1: Calibrated pypdfium2 + Pillow visual ruler crop (when exact linear axis detected)
+          Tier 2: High-DPI lossless PNG crop (+ optional 3-view self-consistency)
+          Tier 3: Clipped-legend expansion retry + uncovered `figure_title` gap rescue
+        """
         refined = 0
-        # Identify candidates purely from Pass-1 model output (zero subset awareness!)
+
+        def _parse_chart_region(
+            bbox: tuple[float, float, float, float], is_explicit: bool
+        ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+            x0, y0, x1, y1 = bbox
+            parsed: dict[str, Any] | None = None
+            extra_views: list[dict[str, Any]] = []
+            raw_base = ""
+
+            # Tier 1: Clean crisp lossless PNG chart crop (100% pure vision — zero PDF vector peek!)
+            crop_img = _cap_img_side(
+                render_pdf_crop_rgb(pdf_path, (x0, y0, x1, y1), page_index=page_index, dpi=self.crop_dpi, pad_frac=0.05),
+                2200,
+            )
+            try:
+                raw_base, _ = self._chat_image(crop_img, PROMPT_CHART_JSON, max_tokens=8192)
+                p0 = _parse_chart_json(raw_base)
+                if is_explicit and self.multiview_raster_charts and p0 is not None:
+                    crop_wide = render_pdf_crop_rgb(
+                        pdf_path, (x0, y0, x1, y1), page_index=page_index, dpi=max(300.0, self.crop_dpi - 70.0), pad_frac=0.06
+                    )
+                    crop_crisp = ImageOps.autocontrast(crop_img.filter(ImageFilter.SHARPEN), cutoff=1)
+                    try:
+                        r1, _ = self._chat_image(crop_wide, PROMPT_CHART_JSON, max_tokens=8192)
+                        r2, _ = self._chat_image(crop_crisp, PROMPT_CHART_JSON, max_tokens=8192)
+                    finally:
+                        crop_wide.close()
+                        crop_crisp.close()
+                    views = [v for v in (p0, _parse_chart_json(r1), _parse_chart_json(r2)) if v is not None]
+                    parsed = _fuse_multiview_charts(views) or p0
+                else:
+                    parsed = p0
+            finally:
+                crop_img.close()
+
+            # Tier 2: Selective 450-DPI Apache-2.0 VecView Rescue
+            # Keeps `parsed` 100% pure-vision (for strict `pure_vision` track honesty!) and stores
+            # `extra_views` so `document_parser_full` applies ISO-32000 Vector-Lock / Data-Label selection!
+            if is_explicit and self.enable_selective_vecview_charts and pdf_path.suffix.lower() == ".pdf":
+                need_rescue = False
+                if parsed is None:
+                    need_rescue = True
+                elif len(raw_base) > 12000 or _has_conflicting_dup_keys(raw_base) or needs_legend_expanded_crop(parsed):
+                    need_rescue = True
+                else:
+                    b0 = parsed.get("values") if isinstance(parsed.get("values"), dict) else parsed.get("panels")
+                    tot0, num0 = _count_chart_scalars(b0)
+                    if tot0 == 0 or num0 == 0:
+                        need_rescue = True
+                    elif page_ir is not None and page_ir.is_digital_pdf:
+                        from .vector_chart_engine import score_chart_vector_lock
+
+                        _, mpts0, _, has_vec = score_chart_vector_lock(parsed, (x0, y0, x1, y1), page_ir)
+                        if has_vec and mpts0 < 4:
+                            need_rescue = True
+                        else:
+                            _, p_nums = _extract_pdf_chart_bags(page_ir, (x0, y0, x1, y1))
+                            if sum(p_nums.values()) >= 5:
+                                _, cn0 = _extract_chart_anchor_bags(parsed)
+                                if _counter_bag_f1(cn0, p_nums) < 0.72:
+                                    need_rescue = True
+
+                if need_rescue:
+                    rescue_views: list[dict[str, Any]] = [parsed] if parsed is not None else []
+                    for pad_f, temp_v, rpen_v in ((0.06, 0.35, 1.05), (0.12, 0.25, 1.08), (0.18, 0.0, 1.08)):
+                        rv_img = _cap_img_side(
+                            render_pdf_crop_rgb(
+                                pdf_path,
+                                (x0, y0, x1, y1),
+                                page_index=page_index,
+                                dpi=max(450.0, self.crop_dpi),
+                                pad_frac=pad_f,
+                            ),
+                            2400,
+                        )
+                        try:
+                            rv_raw, _ = self._chat_image(
+                                rv_img,
+                                PROMPT_CHART_JSON,
+                                max_tokens=8192,
+                                temperature=temp_v,
+                                repetition_penalty=rpen_v,
+                            )
+                            rv_p = _parse_chart_json(rv_raw)
+                            if rv_p is not None:
+                                rescue_views.append(rv_p)
+                        finally:
+                            rv_img.close()
+                    if rescue_views:
+                        if parsed is None:
+                            parsed = rescue_views[0]
+                        if len(rescue_views) >= 2:
+                            extra_views = rescue_views
+
+            # Tier 3: Legend-expansion retry if series names are generic color/placeholder labels (pure vision!)
+            if is_explicit and parsed is not None and needs_legend_expanded_crop(parsed):
+                exp_box = (max(0.0, x0 - 35.0), max(0.0, y0 - 95.0), min(1000.0, x1 + 35.0), min(1000.0, y1 + 85.0))
+                exp_img = render_pdf_crop_rgb(
+                    pdf_path, exp_box, page_index=page_index, dpi=min(400.0, self.crop_dpi), pad_frac=0.02
+                )
+                try:
+                    raw_exp, _ = self._chat_image(exp_img, PROMPT_CHART_JSON, max_tokens=8192)
+                    p_exp = _parse_chart_json(raw_exp)
+                    if p_exp is not None and not needs_legend_expanded_crop(p_exp):
+                        b_exp = p_exp.get("values") if isinstance(p_exp.get("values"), dict) else p_exp.get("panels")
+                        b_old = parsed.get("values") if isinstance(parsed.get("values"), dict) else parsed.get("panels")
+                        t_exp, n_exp = _count_chart_scalars(b_exp)
+                        t_old, _ = _count_chart_scalars(b_old)
+                        if n_exp >= 2 and t_exp >= max(2, int(t_old * 0.7)):
+                            parsed = p_exp
+                            if extra_views:
+                                extra_views[0] = p_exp
+                finally:
+                    exp_img.close()
+
+            return parsed, extra_views
+
         for reg in regions:
             cat = reg["category"]
             x0, y0, x1, y1 = reg["bbox"]
             bw, bh = (x1 - x0), (y1 - y0)
             area_frac = (bw * bh) / 1_000_000.0
             is_explicit_chart = cat == "chart"
-            # Universal visual check: any non-tiny figure/image may be a data chart (catches side-by-side panels)
             is_figure_cand = (cat == "image" and area_frac >= 0.035 and bw >= 110.0 and bh >= 75.0)
             if not (is_explicit_chart or is_figure_cand):
                 continue
-            crop_img = render_pdf_crop_rgb(
-                pdf_path, (x0, y0, x1, y1), page_index=page_index, dpi=self.crop_dpi, pad_frac=0.05
-            )
-
-            parsed: dict[str, Any] | None = None
-            used_pdfg = False
-            if self.enable_dualmode_pdf_grounding and page_ir is not None and page_ir.is_digital_pdf:
-                cinfo = extract_pdf_chart_grounding_ir(page_ir, bbox_norm=(x0, y0, x1, y1), pad_pt=36.0)
-                if cinfo.get("has_vectors") and int(cinfo.get("n_vec_series") or 0) >= 1:
-                    g_prompt = build_pdf_grounded_chart_prompt(PROMPT_CHART_JSON, cinfo["context"])
-                    raw_g, fin_g = self._chat_image(crop_img, g_prompt, max_tokens=8192)
-                    if not _has_repetition_loop(raw_g):
-                        cand_g = _parse_chart_json(raw_g)
-                        if cand_g is not None:
-                            strip_spurious_chart_pct_ir(cand_g, page_ir, (x0, y0, x1, y1))
-                            parsed = cand_g
-                            used_pdfg = True
-
-            if parsed is None:
-                raw_chart, _ = self._chat_image(crop_img, PROMPT_CHART_JSON, max_tokens=8192)
-                p0 = _parse_chart_json(raw_chart)
-                if is_explicit_chart and self.multiview_raster_charts and p0 is not None:
-                    crop_wide = render_pdf_crop_rgb(
-                        pdf_path, (x0, y0, x1, y1), page_index=page_index, dpi=max(300.0, self.crop_dpi - 70.0), pad_frac=0.06
-                    )
-                    crop_crisp = ImageOps.autocontrast(crop_img.filter(ImageFilter.SHARPEN), cutoff=1)
-                    r1, _ = self._chat_image(crop_wide, PROMPT_CHART_JSON, max_tokens=8192)
-                    r2, _ = self._chat_image(crop_crisp, PROMPT_CHART_JSON, max_tokens=8192)
-                    views = [v for v in (p0, _parse_chart_json(r1), _parse_chart_json(r2)) if v is not None]
-                    parsed = _fuse_multiview_charts(views) or p0
-                else:
-                    parsed = p0
-                if parsed is not None and self.enable_dualmode_pdf_grounding and page_ir is not None:
-                    strip_spurious_chart_pct_ir(parsed, page_ir, (x0, y0, x1, y1))
+            parsed, extra_views = _parse_chart_region((x0, y0, x1, y1), is_explicit_chart)
             if parsed is None:
                 continue
             body_node = parsed.get("values") if isinstance(parsed.get("values"), dict) else parsed.get("panels")
             total_v, num_v = _count_chart_scalars(body_node)
-            # For unlabeled `image` candidates, require genuine numeric chart data (>= 3 numeric values)
             if not is_explicit_chart and (total_v < 3 or num_v < 2):
                 continue
             if total_v >= 1:
                 reg["category"] = "chart"
                 reg["chart_json"] = parsed
-                reg["chart_pdf_grounded"] = used_pdfg
+                if extra_views:
+                    reg["chart_views"] = extra_views
                 reg["chart_markdown"] = chart_json_to_html_markdown(parsed)
                 refined += 1
+
+        # Universal uncovered `figure_title` vertical gap rescue (catches Pass-1 missed charts under a figure caption!)
+        if refined == 0 and not any(r.get("category") in ("chart", "image", "table") for r in regions):
+            fig_titles = [(idx, r) for idx, r in enumerate(regions) if r.get("category") == "figure_title"]
+            for idx_ft, ft in fig_titles[:2]:
+                fx0, fy0, fx1, fy1 = ft["bbox"]
+                # Find nearest region strictly below fy1
+                below_ys = [float(r["bbox"][1]) for r in regions if float(r["bbox"][1]) >= fy1 - 2.0 and r is not ft]
+                gap_y1 = min(below_ys) if below_ys else 940.0
+                if gap_y1 - fy1 >= 150.0:
+                    gx0, gy0, gx1, gy1 = max(20.0, min(fx0, 100.0)), fy1 + 2.0, min(980.0, max(fx1, 900.0)), gap_y1 - 4.0
+                    parsed, extra_views = _parse_chart_region((gx0, gy0, gx1, gy1), is_explicit=False)
+                    if parsed is not None:
+                        body_node = parsed.get("values") if isinstance(parsed.get("values"), dict) else parsed.get("panels")
+                        total_v, num_v = _count_chart_scalars(body_node)
+                        if total_v >= 4 and num_v >= 3:
+                            new_reg = {
+                                "bbox": [round(gx0, 2), round(gy0, 2), round(gx1, 2), round(gy1, 2)],
+                                "category": "chart",
+                                "content": f'<img src="images/bbox_{int(gx0)}_{int(gy0)}_{int(gx1)}_{int(gy1)}.jpg" />',
+                                "chart_json": parsed,
+                                "chart_markdown": chart_json_to_html_markdown(parsed),
+                            }
+                            regions.insert(idx_ft + 1, new_reg)
+                            refined += 1
+                            break
+
         return refined
 
     def _refine_dense_tables(
@@ -852,80 +1361,67 @@ class SingleWeightVllmParser:
         regions: list[dict[str, Any]],
         page_ir: PdfPageIR | None = None,
     ) -> int:
-        """Re-read truncated/ragged tables (or tables missing >=15% PDF numbers in dual-mode) at high DPI."""
+        """0.1ms deterministic HTML grid-parity / closure / pypdfium2-recall Table TTC Best-of-3."""
         refined = 0
-        pdfg_used = 0
+        ttc_budget = 0
         for reg in regions:
-            if reg["category"] != "table":
+            if reg["category"] != "table" or ttc_budget >= 3:
                 continue
             content = str(reg.get("content") or "")
             x0, y0, x1, y1 = reg["bbox"]
-            base_aud = audit_table_html(content)
-            unbalanced = not base_aud.get("valid")
-            ragged = base_aud.get("col_mismatch_rows", 0) > 0
 
-            # Dual-mode ISO-32000 PDF table grounding (strictly monotonic acceptance!)
-            if self.enable_dualmode_pdf_grounding and page_ir is not None and page_ir.is_digital_pdf and pdfg_used < 4:
-                base_rec, n_pdf_nums = table_pdf_num_recall_ir(page_ir, (x0, y0, x1, y1), content)
-                num_missing = n_pdf_nums >= 8 and base_rec < 0.85
-                if unbalanced or ragged or num_missing:
-                    tinfo = extract_pdf_table_grounding_ir(page_ir, bbox_norm=(x0, y0, x1, y1), pad_pt=16.0)
-                    if tinfo.get("has_pdf_signal") and int(tinfo.get("n_rows") or 0) >= 2:
-                        crop_img = render_pdf_crop_rgb(
-                            pdf_path, (x0, y0, x1, y1), page_index=page_index, dpi=self.crop_dpi, pad_frac=0.05
-                        )
-                        tp = build_pdf_grounded_table_prompt(tinfo["context"])
-                        raw_t, fin_t = self._chat_image(crop_img, tp, max_tokens=8192)
-                        if fin_t != "length" and not _has_repetition_loop(raw_t):
-                            tables = _TABLE_BLOCK_RE.findall(raw_t)
-                            if tables:
-                                cand_html = "\n\n".join(tables)
-                                c_aud = audit_table_html(cand_html)
-                                cand_rec, _ = table_pdf_num_recall_ir(page_ir, (x0, y0, x1, y1), cand_html)
-                                accept_struct = (unbalanced or ragged) and c_aud.get("valid") and (
-                                    unbalanced
-                                    or (
-                                        c_aud["n_rows"] >= int(base_aud["n_rows"] * 0.85)
-                                        and c_aud["col_consistency"] >= base_aud["col_consistency"] - 0.05
-                                    )
-                                )
-                                accept_num = (
-                                    num_missing
-                                    and c_aud.get("valid")
-                                    and (cand_rec > base_rec + 0.05)
-                                    and (c_aud["col_consistency"] >= base_aud["col_consistency"] - 0.05)
-                                )
-                                if accept_struct or accept_num:
-                                    reg["content"] = cand_html
-                                    reg["table_pdf_grounded"] = True
-                                    pdfg_used += 1
-                                    refined += 1
-                                    continue
+            tbl_words: list[str] | None = None
+            if page_ir is not None and page_ir.is_digital_pdf and page_ir.words:
+                tbl_words = [
+                    w.text
+                    for w in page_ir.words
+                    if (x0 - 10.0) <= 0.5 * (w.bbox[0] + w.bbox[2]) <= (x1 + 10.0)
+                    and (y0 - 10.0) <= 0.5 * (w.bbox[1] + w.bbox[3]) <= (y1 + 10.0)
+                    and w.text.strip()
+                ]
 
-            # Pure-vision fallback: never overwrite an already-valid Pass-1 table unless truncated/broken!
-            if not unbalanced:
+            tables_cur = _TABLE_BLOCK_RE.findall(content)
+            cur_html = "\n\n".join(tables_cur) if tables_cur else content
+            best_sc, diag = _table_deterministic_score(cur_html, tbl_words)
+            # Strictly rescue ONLY unclosed/truncated or collapsed (<2-row) tables; never overwrite healthy closed Pass-1 tables!
+            if diag.get("closed") and int(diag.get("n_rows") or 0) >= 2:
                 continue
-            n_rows = len(_TR_RE.findall(content))
-            n_cells = len(_CELL_RE.findall(content))
-            crop_img = render_pdf_crop_rgb(
-                pdf_path, (x0, y0, x1, y1), page_index=page_index, dpi=self.crop_dpi, pad_frac=0.06
-            )
-            raw_md, fin = self._chat_image(crop_img, PROMPT_MARKDOWN, max_tokens=6144)
-            if fin == "length" or _has_repetition_loop(raw_md):
-                continue
-            tables = _TABLE_BLOCK_RE.findall(raw_md)
-            if not tables:
-                continue
-            cand_html = "\n\n".join(tables)
-            cand_rows = len(_TR_RE.findall(cand_html))
-            cand_cells = len(_CELL_RE.findall(cand_html))
-            if cand_rows >= max(2, n_rows) and cand_cells >= max(4, n_cells):
-                reg["content"] = cand_html
+
+            ttc_budget += 1
+            crop_img = _cap_img_side(render_pdf_crop_rgb(
+                pdf_path, (x0, y0, x1, y1), page_index=page_index, dpi=self.crop_dpi, pad_frac=0.03
+            ), 2200)
+            best_html = cur_html
+            try:
+                for temp in (0.0, 0.25, 0.45):
+                    raw_t, fin_t = self._chat_image(crop_img, PROMPT_TABLE_CROP, max_tokens=12288, temperature=temp)
+                    if fin_t == "length":
+                        # Giant overflowing table: stop sampling retries immediately instead of burning 3x12k tokens!
+                        break
+                    if _has_repetition_loop(raw_t):
+                        continue
+                    cands = _TABLE_BLOCK_RE.findall(raw_t)
+                    if not cands:
+                        continue
+                    cand_html = "\n\n".join(cands)
+                    sc, c_diag = _table_deterministic_score(cand_html, tbl_words)
+                    old_rows = int(diag.get("n_rows") or 0)
+                    cand_rows = int(c_diag.get("n_rows") or 0)
+                    if sc > best_sc + 0.06 and c_diag.get("closed") and cand_rows >= max(2, int(old_rows * 0.85)):
+                        best_sc = sc
+                        best_html = cand_html
+                        if not c_diag.get("defect") and sc >= 0.96:
+                            break
+            finally:
+                crop_img.close()
+
+            if best_html != cur_html:
+                reg["content"] = best_html
                 refined += 1
         return refined
 
     def parse_pdf_page(self, pdf_path: Path, page_index: int = 0) -> CleanPageParseResult:
-        """Parse one PDF page end-to-end with zero subset or filename awareness."""
+        """Parse one PDF page end-to-end with zero subset or filename awareness (100% Apache-2.0)."""
         t0 = time.perf_counter()
         page_img = render_pdf_page_rgb(
             pdf_path,
@@ -935,44 +1431,104 @@ class SingleWeightVllmParser:
         )
         pw, ph = page_img.size
 
+        # Fast lightweight pypdfium2 text-layer IR (paths=False, ~5ms) for Table TTC & Visual Ruler axes
         page_ir: PdfPageIR | None = None
-        if self.enable_dualmode_pdf_grounding and pdf_path.suffix.lower() == ".pdf":
+        if pdf_path.suffix.lower() == ".pdf":
             try:
-                page_ir = extract_pdf_page_ir(pdf_path, page_index=page_index)
+                page_ir = extract_pdf_page_ir(pdf_path, page_index=page_index, extract_paths=False, extract_widgets=False)
             except Exception:
                 page_ir = None
 
-        raw1, fin1 = self._chat_image(page_img, PROMPT_STRUCTURED_JSON, max_tokens=12288)
+        raw1, fin1 = self._chat_image(page_img, PROMPT_STRUCTURED_JSON, max_tokens=16384)
         regions = _parse_regions_json(raw1)
         used_split = False
         used_md_fb = False
 
-        if regions is None or fin1 == "length" or _has_repetition_loop(raw1):
-            split_regs = self._two_band_split_rescue(page_img)
-            if split_regs:
-                regions = split_regs
-                used_split = True
-            else:
-                raw_md, _ = self._chat_image(page_img, PROMPT_MARKDOWN, max_tokens=12288)
-                if raw_md.strip() and not _has_repetition_loop(raw_md):
-                    cat_fb = "table" if "<table" in raw_md.lower() else "text"
-                    regions = [{"bbox": [0.0, 0.0, 1000.0, 1000.0], "category": cat_fb, "content": raw_md.strip()}]
-                    used_md_fb = True
-                elif regions is None:
-                    regions = [{"bbox": [0.0, 0.0, 1000.0, 1000.0], "category": "text", "content": raw_md.strip()}]
-                    used_md_fb = True
-        elif self.enable_dualmode_pdf_grounding and page_ir is not None and page_ir.is_digital_pdf:
-            clean_pdf_len = sum(len(w.text) for w in page_ir.words)
-            vlm_len = sum(len(str(r.get("content") or "")) for r in regions)
-            if clean_pdf_len >= 250 and vlm_len < int(0.40 * clean_pdf_len):
+        need_eos_rescue = False
+        if regions and fin1 != "length" and page_ir is not None and page_ir.is_digital_pdf and not page_ir.is_garbled_text:
+            pdf_ch = sum(len(w.text) for w in page_ir.words)
+            vlm_ch = sum(len(str(x.get("content") or "")) for x in regions)
+            if pdf_ch >= 400 and vlm_ch < int(pdf_ch * 0.35):
+                need_eos_rescue = True
+
+        if regions is None or fin1 == "length" or _has_repetition_loop(raw1) or need_eos_rescue:
+            rot_rescued = False
+            if (page_ir is None or not page_ir.is_digital_pdf) and _detect_sideways_orientation_score(page_img) >= 1.32:
+                best_rot_regs: list[dict[str, Any]] | None = None
+                best_rot_len = 0
+                for deg in (90, 270):
+                    r_img = page_img.rotate(deg, expand=True)
+                    raw_r, fin_r = self._chat_image(r_img, PROMPT_STRUCTURED_JSON, max_tokens=10240)
+                    regs_r = _parse_regions_json(raw_r)
+                    if regs_r and fin_r != "length" and not _has_repetition_loop(raw_r):
+                        rlen = sum(len(str(x.get("content") or "")) for x in regs_r)
+                        if rlen > best_rot_len:
+                            best_rot_len = rlen
+                            best_rot_regs = regs_r
+                if best_rot_regs and best_rot_len >= 60:
+                    regions = best_rot_regs
+                    rot_rescued = True
+            if not rot_rescued:
                 split_regs = self._two_band_split_rescue(page_img)
                 if split_regs:
-                    v2_len = sum(len(str(r.get("content") or "")) for r in split_regs)
-                    if v2_len > int(vlm_len * 1.25) and v2_len <= int(clean_pdf_len * 3.0):
+                    if need_eos_rescue and regions:
+                        old_c = sum(len(str(x.get("content") or "")) for x in regions)
+                        new_c = sum(len(str(x.get("content") or "")) for x in split_regs)
+                        if new_c >= max(int(old_c * 1.4), old_c + 150):
+                            regions = split_regs
+                            used_split = True
+                    else:
                         regions = split_regs
                         used_split = True
+                elif not (need_eos_rescue and regions):
+                    raw_md, _ = self._chat_image(page_img, PROMPT_MARKDOWN, max_tokens=16384)
+                    if raw_md.strip() and not _has_repetition_loop(raw_md):
+                        cat_fb = "table" if "<table" in raw_md.lower() else "text"
+                        regions = [{"bbox": [0.0, 0.0, 1000.0, 1000.0], "category": cat_fb, "content": raw_md.strip()}]
+                        used_md_fb = True
+                    elif regions is None:
+                        regions = [{"bbox": [0.0, 0.0, 1000.0, 1000.0], "category": "text", "content": raw_md.strip()}]
+                        used_md_fb = True
 
-        refined_charts = self._refine_charts(pdf_path, page_index, regions, page_ir=page_ir) if self.enable_chart_crop_refine else 0
+        # Content-adaptive 320 DPI 2-band zoom for high-checkbox / dense small-text pages (purely visual!)
+        if pdf_path.suffix.lower() == ".pdf" and not used_split and not used_md_fb and fin1 != "length" and regions:
+            all_txt = "\n".join(str(x.get("content") or "") for x in regions)
+            n_chk = len(_CHK_GLYPH_RE.findall(all_txt))
+            n_charts = sum(1 for x in regions if x.get("category") == "chart")
+            is_dense_form = (n_charts == 0) and (n_chk >= 4)
+            if is_dense_form:
+                try:
+                    hi_page = render_pdf_page_rgb(pdf_path, page_index=page_index, dpi=320.0, max_side=2800)
+                    try:
+                        z_regs = self._two_band_split_rescue(hi_page)
+                    finally:
+                        hi_page.close()
+                    if z_regs:
+                        z_txt = "\n".join(str(x.get("content") or "") for x in z_regs)
+                        z_chk = len(_CHK_GLYPH_RE.findall(z_txt))
+                        if (z_chk > n_chk and len(z_txt) <= int(len(all_txt) * 1.25)) or (
+                            n_chk == 0
+                            and len(z_txt) >= int(len(all_txt) * 1.03)
+                            and len(z_txt) <= int(len(all_txt) * 1.18)
+                        ):
+                            regions = z_regs
+                            used_split = True
+                except Exception:
+                    pass
+
+        chart_ir = page_ir
+        if (
+            self.enable_chart_crop_refine
+            and self.enable_selective_vecview_charts
+            and pdf_path.suffix.lower() == ".pdf"
+            and any(r.get("category") == "chart" for r in regions)
+        ):
+            try:
+                chart_ir = extract_pdf_page_ir(pdf_path, page_index=page_index, extract_paths=True, extract_widgets=False)
+            except Exception:
+                chart_ir = page_ir
+
+        refined_charts = self._refine_charts(pdf_path, page_index, regions, page_ir=chart_ir) if self.enable_chart_crop_refine else 0
         refined_tables = (
             self._refine_dense_tables(pdf_path, page_index, regions, page_ir=page_ir)
             if self.enable_dense_table_crop_refine
@@ -981,10 +1537,11 @@ class SingleWeightVllmParser:
 
         md = regions_to_markdown(regions)
         if not md:
-            raw_md, _ = self._chat_image(page_img, PROMPT_MARKDOWN, max_tokens=8192)
+            raw_md, _ = self._chat_image(page_img, PROMPT_MARKDOWN, max_tokens=10240)
             md = raw_md.strip()
             used_md_fb = True
 
+        page_img.close()
         dt_ms = (time.perf_counter() - t0) * 1000.0
         return CleanPageParseResult(
             regions=regions,

@@ -1,18 +1,26 @@
-"""Universal Apache-2.0 ISO-32000 Vector Chart Geometry Calibration Engine (`pypdfium2` only).
+"""Universal Apache-2.0 ISO-32000 Vector Chart Geometry Calibration Engine v2 (`pypdfium2` only).
 
 Zero PyMuPDF/fitz, zero subset routing, zero benchmark-specific labels or phrases.
 Supports:
-  1. Direct printed data-label verification against PDFium text words inside the chart bbox.
-  2. Linear vertical & horizontal axis tick regression (`R^2 >= 0.998`).
-  3. Single-series, grouped, and stacked vertical/horizontal vector bar calibration (`PdfRect`).
-  4. Vector polyline / line-chart vertex calibration (`PdfPolyline`).
+  1. Pure JSON autoregressive repetition-loop & empty-key hygiene (`_prune_chart_json_loops`).
+  2. Dual-Y (`Y_LEFT` + `Y_RIGHT`) & `X_AXIS` linear/log10 tick regression with `k`/`M`/`B`
+     suffixes and ISO-32000 vector gridline tick snapping (`R^2 >= 0.996`).
+  3. Per-axis spurious `%` stripping (handles dual-axis charts cleanly).
+  4. Direct printed interior data-label verification against PDFium text words.
+  5. Single-series, grouped, bipolar, and stacked vertical/horizontal vector bar calibration
+     (`PdfRect` + 4-vertex filled `PdfPolyline`), up to 80 categories.
+  6. Native stroked polylines, chained 2-point stroked segments (Excel/PPT line charts),
+     filled area polygons, and small same-color marker clusters (dots/diamonds/squares).
+  7. Spatial X-tick / Y-tick coordinate alignment & dense polyline X-interpolation
+     (handles dense monthly/weekly curves and 1-2 skipped X-axis labels cleanly).
 """
 
 from __future__ import annotations
 
 import math
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -20,27 +28,98 @@ import numpy as np
 from .pdf_page_ir import PdfPageIR, PdfPolyline, PdfRect, PdfWord
 from .single_weight_client import chart_json_to_html_markdown
 
-_NUM_TOKEN_RE = re.compile(r"^[+-]?(?:\$|\u20ac|\u00a3)?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?$")
+_NUM_TOKEN_RE = re.compile(r"^[+-]?(?:\$|\u20ac|\u00a3|\u00a5)?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?[kKmMbB]?%?$")
+_PLAIN_NUM_RE = re.compile(r"^[-+]?\d+(?:[.,]\d+)?$")
+_PCT_NUM_RE = re.compile(r"^\s*[-+]?\d+(?:[.,]\d+)?\s*%$")
+_YEAR_KEY_RE = re.compile(r"^(?:19|20|21)\d{2}$")
 
 
-def _parse_num(s: str) -> float | None:
+@dataclass(frozen=True)
+class _AxisFit:
+    orientation: str  # "y" | "x"
+    side: str  # "left" | "right" | "bottom" | "top"
+    slope: float
+    intercept: float
+    r2: float
+    min_coord: float
+    max_coord: float
+    min_val: float
+    max_val: float
+    tick_coords: tuple[float, ...]
+    tick_vals: tuple[float, ...]
+    is_percent: bool = False
+    currency: str = ""
+    anchor_orth: float = 0.0
+    is_log10: bool = False
+
+    @property
+    def val_span(self) -> float:
+        return max(1e-6, self.max_val - self.min_val)
+
+    def val_at(self, coord: float) -> float:
+        raw = self.slope * coord + self.intercept
+        if self.is_log10:
+            return float(10.0 ** max(-12.0, min(12.0, raw)))
+        return raw
+
+    def coord_at(self, val: float) -> float:
+        if abs(self.slope) < 1e-12:
+            return self.min_coord
+        if self.is_log10:
+            if val <= 0.0:
+                return self.min_coord
+            return (math.log10(val) - self.intercept) / self.slope
+        return (val - self.intercept) / self.slope
+
+
+@dataclass(frozen=True)
+class _VectorCandidate:
+    kind: str  # "vbar" | "vbar_stacked" | "hbar" | "hbar_stacked" | "polyline" | "marker" | "area"
+    color_key: tuple[int, int, int]
+    coords: tuple[float, ...]  # sorted category-axis coordinates (x for y-axis, y for x-axis)
+    values: tuple[float, ...]  # calibrated axis values
+    axis: _AxisFit
+
+
+def _parse_num(s: str, *, allow_magnitude: bool = False) -> float | None:
     raw = s.strip()
-    if not raw:
+    if not raw or len(raw) > 24:
         return None
     neg = False
     if raw.startswith("(") and raw.endswith(")"):
         neg = True
         raw = raw[1:-1].strip()
-    clean = raw.replace(",", "").replace("$", "").replace("€", "").replace("£", "").replace("%", "").strip()
+    mult = 1.0
+    clean = raw.replace(",", "").replace("$", "").replace("€", "").replace("£", "").replace("¥", "").replace("%", "").strip()
+    if allow_magnitude and clean and clean[-1] in "kKmMbB":
+        suf = clean[-1].lower()
+        mult = {"k": 1e3, "m": 1e6, "b": 1e9}[suf]
+        clean = clean[:-1].strip()
     if not clean:
         return None
     try:
-        v = float(clean)
+        v = float(clean) * mult
         if not math.isfinite(v):
             return None
         return -abs(v) if neg else v
     except Exception:
         return None
+
+
+def _parse_tick(s: str) -> tuple[float, bool, str] | None:
+    raw = s.strip()
+    if not raw or len(raw) > 20:
+        return None
+    is_pct = raw.endswith("%")
+    cur = ""
+    for c in ("$", "€", "£", "¥"):
+        if c in raw:
+            cur = c
+            break
+    v = _parse_num(raw, allow_magnitude=True)
+    if v is None:
+        return None
+    return v, is_pct, cur
 
 
 def _edit_dist(a: str, b: str) -> int:
@@ -67,113 +146,533 @@ def _box_contains_center(
     return (outer[0] - pad) <= cx <= (outer[2] + pad) and (outer[1] - pad) <= cy <= (outer[3] + pad)
 
 
-def _format_calibrated_value(geo_val: float, template: str) -> str:
+def _format_calibrated_value(geo_val: float, template: str, axis_span: float = 100.0) -> str:
+    """Precision-preserving scalar formatter: never drops significant template decimals."""
     t = template.strip()
     prefix = ""
-    for sym in ("$", "€", "£"):
-        if t.startswith(sym):
+    for sym in ("$", "€", "£", "¥"):
+        if sym in t[:2]:
             prefix = sym
             break
     suffix = "%" if t.endswith("%") else ""
-    body = t.lstrip("$€£+-").rstrip("%")
-    if "." in body:
-        dec = min(3, len(body.split(".")[1]))
+    body = t.lstrip("$€£¥+-").rstrip("%")
+    tmpl_has_dec = "." in body
+    if tmpl_has_dec:
+        dec = min(6, len(body.split(".")[1]))
     else:
-        dec = 0 if abs(geo_val - round(geo_val)) < 0.08 else 1
+        if axis_span >= 50.0:
+            dec = 0 if abs(geo_val - round(geo_val)) < 0.12 else 1
+        elif axis_span >= 5.0:
+            dec = 0 if abs(geo_val - round(geo_val)) < 0.06 else 1
+        elif axis_span <= 0.2:
+            dec = 4
+        elif axis_span <= 2.0:
+            dec = 3
+        else:
+            dec = 2
+    if abs(geo_val) < 1e-9:
+        geo_val = 0.0
+    rounded = round(geo_val, dec)
+    if abs(rounded) < 1e-9:
+        rounded = 0.0
+    sign = "-" if rounded < 0 else ""
+    mag = abs(rounded)
     if dec == 0:
-        num_s = str(int(round(geo_val)))
+        num_s = f"{int(round(mag)):,}" if ("," in body or mag >= 10000) else str(int(round(mag)))
     else:
-        num_s = f"{round(geo_val, dec):.{dec}f}"
-    if "," in body and abs(geo_val) >= 1000:
-        parts = num_s.split(".")
-        sign = "-" if parts[0].startswith("-") else ""
-        digits = parts[0].lstrip("-")
-        digits = f"{int(digits):,}"
-        num_s = sign + digits + (("." + parts[1]) if len(parts) > 1 else "")
-    return f"{prefix}{num_s}{suffix}"
+        num_s = f"{mag:,.{dec}f}" if "," in body else f"{mag:.{dec}f}"
+        if not tmpl_has_dec and num_s.endswith("." + "0" * dec):
+            num_s = num_s[: -(dec + 1)]
+    if prefix:
+        if t.startswith("-"):
+            return f"{sign}{prefix}{num_s}{suffix}"
+        return f"{prefix}{sign}{num_s}{suffix}"
+    return f"{sign}{num_s}{suffix}"
 
 
-def _fit_axis_ticks(
-    cands: list[tuple[float, float, float]],  # (align_coord, scale_coord, value)
-    align_tol: float = 18.0,
-) -> tuple[float, float, float] | None:
-    """Fit `value = a * scale_coord + b` on the strongest strictly monotonic collinear tick cluster."""
-    if len(cands) < 3:
+# ---------------------------------------------------------------------------
+# 1. Pure JSON Repetition-Loop & Empty-Key Hygiene
+# ---------------------------------------------------------------------------
+def _prune_value_dict(node: Any) -> tuple[Any, int]:
+    if isinstance(node, list):
+        changed = 0
+        out_l = []
+        for x in node:
+            nx, c = _prune_value_dict(x)
+            out_l.append(nx)
+            changed += c
+        return out_l, changed
+    if not isinstance(node, dict):
+        return node, 0
+
+    changed = 0
+    items = list(node.items())
+    # Strip empty-key spam when >= 4 empty keys exist
+    n_empty = sum(1 for k, _ in items if str(k).strip() == "")
+    if n_empty >= 4:
+        items = [(k, v) for k, v in items if str(k).strip() != ""]
+        changed += n_empty
+
+    # Detect genuine autoregressive repetition tail of identical NON-ZERO scalar values
+    # (NEVER chop valid time-series years 1900..2099 or valid zero-baseline runs like "0" / "0.0" / "0%"!)
+    pruned: list[tuple[str, Any]] = []
+    run_val: str | None = None
+    run_len = 0
+    for k, v in items:
+        ks = str(k).strip()
+        if ks.isdigit() and len(ks) == 4 and int(ks) > 2100:
+            changed += 1
+            break
+        if isinstance(v, (dict, list)):
+            nv, c = _prune_value_dict(v)
+            changed += c
+            pruned.append((k, nv))
+            run_val = None
+            run_len = 0
+        else:
+            vs = str(v).strip()
+            is_valid_year_key = bool(_YEAR_KEY_RE.match(ks))
+            vn = _parse_num(vs)
+            is_zero_like = (vn is not None and abs(vn) < 1e-9) or vs in ("", "-", "—", "N/A", "n/a", "None")
+            if (not is_valid_year_key) and (not is_zero_like) and vs == run_val:
+                run_len += 1
+            else:
+                run_val = None if (is_valid_year_key or is_zero_like) else vs
+                run_len = 0 if (is_valid_year_key or is_zero_like) else 1
+            if run_len >= 22 and len(pruned) >= 18:
+                pruned = pruned[: -(run_len - 2)]
+                changed += run_len - 1
+                break
+            pruned.append((k, v))
+    return dict(pruned), changed
+
+
+def _prune_chart_json_loops(chart_obj: dict[str, Any]) -> int:
+    total = 0
+    if isinstance(chart_obj.get("values"), dict):
+        nv, c = _prune_value_dict(chart_obj["values"])
+        if c > 0 and isinstance(nv, dict) and nv:
+            chart_obj["values"] = nv
+            total += c
+    if isinstance(chart_obj.get("panels"), dict):
+        for _pk, pv in list(chart_obj["panels"].items()):
+            if isinstance(pv, dict):
+                total += _prune_chart_json_loops(pv)
+    return total
+
+
+def sanitize_chart_json_loops(chart_obj: dict[str, Any]) -> bool:
+    """Public helper returning True iff any empty-key spam or autoregressive loop tail was pruned."""
+    # Also strip isolated empty-string keys alongside impossible years (>2100)
+    def _strip_empty_and_future(node: Any) -> tuple[Any, int]:
+        if isinstance(node, list):
+            tot = 0
+            out = []
+            for x in node:
+                nx, c = _strip_empty_and_future(x)
+                out.append(nx)
+                tot += c
+            return out, tot
+        if not isinstance(node, dict):
+            return node, 0
+        tot = 0
+        out_d: dict[str, Any] = {}
+        for k, v in node.items():
+            ks = str(k).strip()
+            if ks == "" and not isinstance(v, dict):
+                tot += 1
+                continue
+            if ks.isdigit() and len(ks) == 4 and int(ks) > 2100:
+                tot += 1
+                break
+            nv, c = _strip_empty_and_future(v)
+            tot += c
+            out_d[k] = nv
+        return out_d, tot
+
+    cnt = _prune_chart_json_loops(chart_obj)
+    if isinstance(chart_obj.get("values"), dict):
+        nv, c2 = _strip_empty_and_future(chart_obj["values"])
+        if c2 > 0 and isinstance(nv, dict) and nv:
+            chart_obj["values"] = nv
+            cnt += c2
+    return cnt > 0
+
+
+# ---------------------------------------------------------------------------
+# 2. Dual-Y & X-Axis Linear Tick Regression + Vector Gridline Tick Snapping
+# ---------------------------------------------------------------------------
+def _ols_fit(coords: list[float], vals: list[float]) -> tuple[float, float, float, float] | None:
+    if len(coords) < 3:
         return None
-    best_fit: tuple[float, float, float] | None = None
-    best_n = 0
-    for anchor, _, _ in cands:
-        col = [c for c in cands if abs(c[0] - anchor) <= align_tol]
-        if len(col) < 3:
-            continue
-        col.sort(key=lambda c: c[1])
-        # Deduplicate near-identical scale positions
-        dedup: list[tuple[float, float, float]] = [col[0]]
-        for item in col[1:]:
-            if abs(item[1] - dedup[-1][1]) >= 4.0:
-                dedup.append(item)
-        if len(dedup) < 3:
-            continue
-        xs = np.array([c[1] for c in dedup], dtype=np.float64)
-        vs = np.array([c[2] for c in dedup], dtype=np.float64)
-        diffs = np.diff(vs)
-        if not (np.all(diffs < -1e-9) or np.all(diffs > 1e-9)):
-            continue
-        # True chart axis ticks have strictly uniform numeric spacing (rejects random data labels!)
-        abs_diffs = np.abs(diffs)
-        step_mean = float(np.mean(abs_diffs))
-        if step_mean <= 1e-9 or float(np.max(np.abs(abs_diffs - step_mean))) > step_mean * 0.02:
-            continue
-        # Reject calendar-year sequences (e.g. 2019, 2020, 2021, 2022, 2023) as numeric value axes
-        if abs(step_mean - 1.0) < 1e-6 and float(np.min(vs)) >= 1950.0 and float(np.max(vs)) <= 2050.0:
-            continue
-        a, b = np.polyfit(xs, vs, 1)
-        pred = a * xs + b
-        ss_res = float(np.sum((vs - pred) ** 2))
-        ss_tot = float(np.sum((vs - np.mean(vs)) ** 2))
-        r2 = 1.0 - (ss_res / max(1e-12, ss_tot))
-        if r2 >= 0.998 and len(dedup) > best_n:
-            best_n = len(dedup)
-            best_fit = (float(a), float(b), float(r2))
-    return best_fit
+    xs = np.array(coords, dtype=np.float64)
+    vs = np.array(vals, dtype=np.float64)
+    if float(np.std(xs)) < 1e-6 or float(np.std(vs)) < 1e-9:
+        return None
+    slope, intercept = np.polyfit(xs, vs, 1)
+    pred = slope * xs + intercept
+    ss_res = float(np.sum((vs - pred) ** 2))
+    ss_tot = float(np.sum((vs - np.mean(vs)) ** 2))
+    r2 = 1.0 - (ss_res / max(1e-12, ss_tot))
+    span = max(1e-6, float(np.max(vs) - np.min(vs)))
+    max_res = float(np.max(np.abs(vs - pred))) / span
+    return float(slope), float(intercept), float(r2), float(max_res)
 
 
-def _fit_vertical_axis(words: list[PdfWord], box: tuple[float, float, float, float]) -> tuple[float, float, float] | None:
-    cx0, _, cx1, _ = box
-    cw = max(1.0, cx1 - cx0)
-    left_c: list[tuple[float, float, float]] = []
-    right_c: list[tuple[float, float, float]] = []
-    for w in words:
-        v = _parse_num(w.text)
-        if v is None:
-            continue
-        wx = 0.5 * (w.bbox[0] + w.bbox[2])
-        wy = 0.5 * (w.bbox[1] + w.bbox[3])
-        if wx <= cx0 + cw * 0.28:
-            left_c.append((wx, wy, v))
-        elif wx >= cx1 - cw * 0.28:
-            right_c.append((wx, wy, v))
-    return _fit_axis_ticks(left_c) or _fit_axis_ticks(right_c)
+def _is_year_sequence(vals: list[float]) -> bool:
+    if len(vals) < 3:
+        return False
+    if not all(1900.0 <= v <= 2100.0 and abs(v - round(v)) < 1e-6 for v in vals):
+        return False
+    diffs = [abs(vals[i + 1] - vals[i]) for i in range(len(vals) - 1)]
+    return all(d in (1.0, 2.0, 5.0, 10.0) for d in diffs) and min(vals) >= 1950.0
 
 
-def _fit_horizontal_axis(words: list[PdfWord], box: tuple[float, float, float, float]) -> tuple[float, float, float] | None:
-    _, cy0, _, cy1 = box
-    ch = max(1.0, cy1 - cy0)
-    bot_c: list[tuple[float, float, float]] = []
-    top_c: list[tuple[float, float, float]] = []
-    for w in words:
-        v = _parse_num(w.text)
-        if v is None:
-            continue
-        wx = 0.5 * (w.bbox[0] + w.bbox[2])
-        wy = 0.5 * (w.bbox[1] + w.bbox[3])
-        if wy >= cy1 - ch * 0.28:
-            bot_c.append((wy, wx, v))
-        elif wy <= cy0 + ch * 0.28:
-            top_c.append((wy, wx, v))
-    return _fit_axis_ticks(bot_c) or _fit_axis_ticks(top_c)
+def _longest_uniform_tick_run(
+    uniq: list[tuple[float, float, float, bool, str]],  # (orth_coord, scale_coord, val, is_pct, cur)
+    *,
+    descending_vals: bool,
+    min_step_coord: float = 6.0,
+    min_r2: float = 0.996,
+) -> list[tuple[float, float, float, bool, str]]:
+    n = len(uniq)
+    if n < 3:
+        return []
+
+    def _valid(seq: list[tuple[float, float, float, bool, str]]) -> bool:
+        if len(seq) < 3:
+            return False
+        vals = [c[2] for c in seq]
+        cs = [c[1] for c in seq]
+        dv = [vals[i] - vals[i + 1] if descending_vals else vals[i + 1] - vals[i] for i in range(len(vals) - 1)]
+        dc = [cs[i + 1] - cs[i] for i in range(len(cs) - 1)]
+        span_v = max(1.0, abs(vals[0] - vals[-1]))
+        if not all(d > 0.0 for d in dv):
+            return False
+        if (max(dv) - min(dv)) > 1e-3 * span_v + 1e-5:
+            return False
+        med_dc = sorted(dc)[len(dc) // 2]
+        if med_dc <= min_step_coord:
+            return False
+        if any(abs(d - med_dc) > max(3.5, 0.14 * med_dc) for d in dc):
+            return False
+        fit = _ols_fit(cs, vals)
+        if fit is None:
+            return False
+        slope, _, r2, max_res = fit
+        if descending_vals and slope >= 0.0:
+            return False
+        if not descending_vals and slope <= 0.0:
+            return False
+        return r2 >= min_r2 and max_res <= 0.015
+
+    if _valid(uniq):
+        return uniq
+
+    best: list[tuple[float, float, float, bool, str]] = []
+    for i in range(n):
+        for j in range(i + 1, n):
+            dv0 = (uniq[i][2] - uniq[j][2]) if descending_vals else (uniq[j][2] - uniq[i][2])
+            dc0 = uniq[j][1] - uniq[i][1]
+            if dv0 <= 0.0 or dc0 <= min_step_coord:
+                continue
+            seq = [uniq[i], uniq[j]]
+            lv, lc = uniq[j][2], uniq[j][1]
+            for k in range(j + 1, n):
+                ev = (lv - dv0) if descending_vals else (lv + dv0)
+                ec = lc + dc0
+                if abs(uniq[k][2] - ev) <= max(1e-4, 1e-3 * abs(dv0)) and abs(uniq[k][1] - ec) <= max(3.5, 0.14 * dc0):
+                    seq.append(uniq[k])
+                    lv, lc = uniq[k][2], uniq[k][1]
+            if len(seq) > len(best) and _valid(seq):
+                best = seq
+    return best
 
 
+def _snap_axis_to_gridlines(ax: _AxisFit, ir: PdfPageIR, rb: tuple[float, float, float, float]) -> _AxisFit:
+    """Eliminate 1-3pt font-bbox center offset by snapping ticks to exact ISO-32000 gridlines."""
+    cw, ch = max(1.0, rb[2] - rb[0]), max(1.0, rb[3] - rb[1])
+    if ax.orientation == "y":
+        min_len = 0.22 * cw
+        grids = sorted(
+            {
+                round(s.y0, 2)
+                for s in ir.h_lines
+                if (s.x1 - s.x0) >= min_len
+                and s.x1 >= rb[0] - 10.0
+                and s.x0 <= rb[2] + 10.0
+                and (rb[1] - 10.0) <= s.y0 <= (rb[3] + 10.0)
+            }
+        )
+    else:
+        min_len = 0.22 * ch
+        grids = sorted(
+            {
+                round(s.x0, 2)
+                for s in ir.v_lines
+                if (s.y1 - s.y0) >= min_len
+                and s.y1 >= rb[1] - 10.0
+                and s.y0 <= rb[3] + 10.0
+                and (rb[0] - 10.0) <= s.x0 <= (rb[2] + 10.0)
+            }
+        )
+    if len(grids) < 3:
+        return ax
+
+    snapped_cs: list[float] = []
+    snapped_vs: list[float] = []
+    tol = max(3.5, min(9.0, 0.30 * (ax.max_coord - ax.min_coord) / max(2, len(ax.tick_coords) - 1)))
+    for tc, tv in zip(ax.tick_coords, ax.tick_vals, strict=True):
+        best_g = min(grids, key=lambda g: abs(g - tc))
+        if abs(best_g - tc) <= tol:
+            snapped_cs.append(best_g)
+            snapped_vs.append(tv)
+    if len(snapped_cs) < 3 or len(snapped_cs) < int(len(ax.tick_coords) * 0.65):
+        return ax
+    fit = _ols_fit(snapped_cs, snapped_vs)
+    if fit is None:
+        return ax
+    slope, intercept, r2, max_res = fit
+    if r2 < 0.998 or max_res > 0.01:
+        return ax
+    # Verify shift is physically small (pure font ascender/baseline offset, never wrong gridline!)
+    shifts = [abs(sc - tc) for sc, tc in zip(snapped_cs, ax.tick_coords[: len(snapped_cs)], strict=False)]
+    if max(shifts) > tol:
+        return ax
+    return _AxisFit(
+        orientation=ax.orientation,
+        side=ax.side,
+        slope=slope,
+        intercept=intercept,
+        r2=r2,
+        min_coord=min(snapped_cs),
+        max_coord=max(snapped_cs),
+        min_val=ax.min_val,
+        max_val=ax.max_val,
+        tick_coords=tuple(snapped_cs),
+        tick_vals=tuple(snapped_vs),
+        is_percent=ax.is_percent,
+        currency=ax.currency,
+        anchor_orth=ax.anchor_orth,
+        is_log10=ax.is_log10,
+    )
+
+
+def _detect_dual_axes_norm(
+    words: list[PdfWord],
+    ir: PdfPageIR,
+    rb: tuple[float, float, float, float],
+) -> tuple[_AxisFit | None, _AxisFit | None, _AxisFit | None]:
+    """Detect `(y_left, y_right, x_axis)` strictly inside `rb` (tight pad first to avoid neighbor bleed)."""
+    rx0, ry0, rx1, ry1 = rb
+    cw, ch = max(1.0, rx1 - rx0), max(1.0, ry1 - ry0)
+
+    def _run_with_pad(pad: float) -> tuple[_AxisFit | None, _AxisFit | None, _AxisFit | None]:
+        nums: list[tuple[float, float, float, float, float, float, float, bool, str]] = []
+        for w in words:
+            wb = w.ink_bbox if w.ink_bbox is not None else w.bbox
+            cx, cy = 0.5 * (wb[0] + wb[2]), 0.5 * (wb[1] + wb[3])
+            if not ((rx0 - pad) <= cx <= (rx1 + pad) and (ry0 - pad) <= cy <= (ry1 + pad)):
+                continue
+            pt = _parse_tick(w.text)
+            if pt is not None:
+                val, is_pct, cur = pt
+                nums.append((wb[0], wb[1], wb[2], wb[3], cx, cy, val, is_pct, cur))
+        if len(nums) < 3:
+            return None, None, None
+
+        # Vertical Y-axes (align by right edge x1, left edge x0, or center cx)
+        align_x = max(7.0, min(18.0, 0.03 * cw))
+        min_step_y = max(6.0, 0.025 * ch)
+        y_cands: list[tuple[tuple[int, int, float], _AxisFit, float]] = []
+        for col_idx in (2, 0, 4):
+            for item in nums:
+                col = [n for n in nums if abs(n[col_idx] - item[col_idx]) <= align_x]
+                if len(col) < 3:
+                    continue
+                col.sort(key=lambda t: t[5])
+                uniq: list[tuple[float, float, float, bool, str]] = []
+                for c in col:
+                    if not uniq or abs(c[5] - uniq[-1][1]) > 4.5:
+                        uniq.append((c[4], c[5], c[6], c[7], c[8]))
+                run = _longest_uniform_tick_run(uniq, descending_vals=True, min_step_coord=min_step_y)
+                if not run or _is_year_sequence([c[2] for c in run]):
+                    continue
+                cs = [c[1] for c in run]
+                vs = [c[2] for c in run]
+                fit = _ols_fit(cs, vs)
+                if fit is None:
+                    continue
+                slope, intercept, r2, _ = fit
+                anc = float(np.median([c[0] for c in run]))
+                in_strict = int(rx0 - 2.0 <= anc <= rx1 + 2.0)
+                is_pct = sum(1 for c in run if c[3]) * 2 >= len(run)
+                curs = [c[4] for c in run if c[4]]
+                ax = _AxisFit(
+                    orientation="y",
+                    side="left" if anc <= rx0 + 0.5 * cw else "right",
+                    slope=slope,
+                    intercept=intercept,
+                    r2=r2,
+                    min_coord=min(cs),
+                    max_coord=max(cs),
+                    min_val=min(vs),
+                    max_val=max(vs),
+                    tick_coords=tuple(cs),
+                    tick_vals=tuple(vs),
+                    is_percent=is_pct,
+                    currency=curs[0] if curs else "",
+                    anchor_orth=anc,
+                )
+                y_cands.append(((in_strict, len(run), r2), ax, anc))
+
+        y_left: _AxisFit | None = None
+        y_right: _AxisFit | None = None
+        if y_cands:
+            y_cands.sort(key=lambda t: (-t[0][0], -t[0][1], -t[0][2], t[2]))
+            prim_ax, prim_x = y_cands[0][1], y_cands[0][2]
+            sel = [(prim_x, prim_ax)]
+            min_sep = max(60.0, 0.25 * cw)
+            for _sc, c_ax, c_x in y_cands[1:]:
+                if abs(c_x - prim_x) >= min_sep:
+                    ov_lo = max(c_ax.min_coord, prim_ax.min_coord)
+                    ov_hi = min(c_ax.max_coord, prim_ax.max_coord)
+                    sp_min = max(1.0, min(c_ax.max_coord - c_ax.min_coord, prim_ax.max_coord - prim_ax.min_coord))
+                    if (ov_hi - ov_lo) >= 0.45 * sp_min:
+                        sel.append((c_x, c_ax))
+                        break
+            if len(sel) == 2:
+                sel.sort(key=lambda t: t[0])
+                y_left = _snap_axis_to_gridlines(sel[0][1], ir, rb)
+                y_right = _snap_axis_to_gridlines(sel[1][1], ir, rb)
+            else:
+                y_left = _snap_axis_to_gridlines(sel[0][1], ir, rb)
+
+        # Horizontal X-axis numeric ticks (for horizontal bar charts)
+        align_y = max(6.0, min(16.0, 0.03 * ch))
+        min_step_x = max(9.0, 0.025 * cw)
+        best_x: _AxisFit | None = None
+        best_xk = (0, 0, 0.0)
+        for item in nums:
+            row = [n for n in nums if abs(n[5] - item[5]) <= align_y]
+            if len(row) < 3:
+                continue
+            row.sort(key=lambda t: t[4])
+            uniq_x: list[tuple[float, float, float, bool, str]] = []
+            for c in row:
+                if not uniq_x or abs(c[4] - uniq_x[-1][1]) > 7.0:
+                    uniq_x.append((c[5], c[4], c[6], c[7], c[8]))
+            run_x = _longest_uniform_tick_run(uniq_x, descending_vals=False, min_step_coord=min_step_x)
+            if not run_x or _is_year_sequence([c[2] for c in run_x]):
+                continue
+            cs = [c[1] for c in run_x]
+            vs = [c[2] for c in run_x]
+            fit = _ols_fit(cs, vs)
+            if fit is None:
+                continue
+            slope, intercept, r2, _ = fit
+            anc = float(np.median([c[0] for c in run_x]))
+            in_strict = int(ry0 - 2.0 <= anc <= ry1 + 2.0)
+            is_pct = sum(1 for c in run_x if c[3]) * 2 >= len(run_x)
+            curs = [c[4] for c in run_x if c[4]]
+            ck = (in_strict, len(run_x), r2)
+            if ck > best_xk:
+                best_xk = ck
+                best_x = _AxisFit(
+                    orientation="x",
+                    side="bottom" if anc >= ry0 + 0.5 * ch else "top",
+                    slope=slope,
+                    intercept=intercept,
+                    r2=r2,
+                    min_coord=min(cs),
+                    max_coord=max(cs),
+                    min_val=min(vs),
+                    max_val=max(vs),
+                    tick_coords=tuple(cs),
+                    tick_vals=tuple(vs),
+                    is_percent=is_pct,
+                    currency=curs[0] if curs else "",
+                    anchor_orth=anc,
+                )
+        if best_x is not None:
+            best_x = _snap_axis_to_gridlines(best_x, ir, rb)
+        return y_left, y_right, best_x
+
+    # Strict bbox first (prevents side-by-side chart axis bleed!), fallback to padded if nothing found
+    yl, yr, xa = _run_with_pad(6.0)
+    if yl is None and yr is None and xa is None:
+        yl, yr, xa = _run_with_pad(20.0)
+    return yl, yr, xa
+
+
+# ---------------------------------------------------------------------------
+# 3. Per-Axis Spurious `%` Unit Hygiene
+# ---------------------------------------------------------------------------
+def _strip_pct_in_series(smap: dict[str, Any]) -> int:
+    changed = 0
+    for k, v in list(smap.items()):
+        if isinstance(v, str) and _PCT_NUM_RE.match(v):
+            smap[k] = v.rstrip().rstrip("%").rstrip()
+            changed += 1
+    return changed
+
+
+def _apply_axis_pct_hygiene(
+    chart_obj: dict[str, Any],
+    c_words: list[PdfWord],
+    y_left: _AxisFit | None,
+    y_right: _AxisFit | None,
+) -> int:
+    vals = chart_obj.get("values")
+    if not isinstance(vals, dict) or not vals:
+        return 0
+    fixed = 0
+    # Global check: zero `%` anywhere in chart words & title/y_title
+    joined_w = " ".join(w.text for w in c_words)
+    plain_n = sum(1 for w in c_words if _PLAIN_NUM_RE.match(w.text.strip()))
+    pct_n = sum(1 for w in c_words if _PCT_NUM_RE.match(w.text.strip()))
+    title_low = (str(chart_obj.get("title") or "") + " " + str(chart_obj.get("y_title") or "")).lower()
+
+    if plain_n >= 4 and pct_n == 0 and "%" not in joined_w and "percent" not in joined_w.lower() and "%" not in title_low and "percent" not in title_low:
+        for v in vals.values():
+            if isinstance(v, dict) and all(not isinstance(sv, dict) for sv in v.values()):
+                n_p = sum(1 for sv in v.values() if isinstance(sv, str) and _PCT_NUM_RE.match(sv))
+                if n_p >= 3 and n_p >= 0.7 * max(1, len(v)):
+                    fixed += _strip_pct_in_series(v)
+        if all(not isinstance(v, dict) for v in vals.values()):
+            n_p = sum(1 for sv in vals.values() if isinstance(sv, str) and _PCT_NUM_RE.match(sv))
+            if n_p >= 3 and n_p >= 0.7 * max(1, len(vals)):
+                fixed += _strip_pct_in_series(vals)
+        return fixed
+
+    # Dual-axis per-series hygiene: if one axis is non-% and the other is %, OR chart has zero `%`
+    # tick words while an explicit `(right)` series mentions `%`/`percentage`, strip `%` from `(left)` series
+    if y_left is not None and y_right is not None:
+        right_mentions_pct = any(
+            isinstance(sn, str) and ("(right" in sn.lower() or "rhs" in sn.lower()) and ("%" in sn or "percent" in sn.lower())
+            for sn in vals.keys()
+        )
+        left_mentions_pct = any(
+            isinstance(sn, str) and ("(left" in sn.lower() or "lhs" in sn.lower()) and ("%" in sn or "percent" in sn.lower())
+            for sn in vals.keys()
+        )
+        for sname, smap in vals.items():
+            if not isinstance(smap, dict) or not all(not isinstance(sv, dict) for sv in smap.values()):
+                continue
+            sl = str(sname).lower()
+            is_left_hint = "(left" in sl or "lhs" in sl or "left axis" in sl
+            is_right_hint = "(right" in sl or "rhs" in sl or "right axis" in sl
+            if is_left_hint and not y_left.is_percent and (y_right.is_percent or (pct_n == 0 and right_mentions_pct and "%" not in sl and "percent" not in sl)):
+                fixed += _strip_pct_in_series(smap)
+            elif is_right_hint and not y_right.is_percent and (y_left.is_percent or (pct_n == 0 and left_mentions_pct and "%" not in sl and "percent" not in sl)):
+                fixed += _strip_pct_in_series(smap)
+    return fixed
+
+
+# ---------------------------------------------------------------------------
+# 4. Universal Vector Candidate Extraction (Bars, Stacked Bars, HBars,
+#    Stitched Polylines, Markers, Filled Area Polygons)
+# ---------------------------------------------------------------------------
 def _is_nonwhite_color(rgb: tuple[int, int, int] | None) -> bool:
     if rgb is None:
         return False
@@ -184,286 +683,1242 @@ def _quantize_rgb(rgb: tuple[int, int, int]) -> tuple[int, int, int]:
     return (rgb[0] // 12 * 12, rgb[1] // 12 * 12, rgb[2] // 12 * 12)
 
 
-def _try_calibrate_series_with_geo(
-    ser_map: dict[str, Any],
+def _stitch_stroked_polylines(
+    polylines: list[PdfPolyline],
+    rb: tuple[float, float, float, float],
+) -> list[tuple[tuple[int, int, int], list[tuple[float, float]]]]:
+    """Collect native polylines AND chain same-color 2-point stroked segments (Excel/PPT line charts)."""
+    out: list[tuple[tuple[int, int, int], list[tuple[float, float]]]] = []
+    segs_by_col: dict[tuple[int, int, int], list[tuple[tuple[float, float], tuple[float, float]]]] = defaultdict(list)
+
+    for pl in polylines:
+        if not pl.stroked or not _is_nonwhite_color(pl.stroke_color):
+            continue
+        assert pl.stroke_color is not None
+        ck = _quantize_rgb(pl.stroke_color)
+        pts = [p for p in pl.points if _box_contains_center(rb, (p[0], p[1], p[0], p[1]), pad=8.0)]
+        if len(pts) >= 3:
+            out.append((ck, pts))
+        elif len(pts) == 2:
+            p0, p1 = pts[0], pts[1]
+            # Keep non-trivial segments (including slightly sloped or horizontal chart line steps)
+            if abs(p1[0] - p0[0]) >= 1.5:
+                if p0[0] > p1[0]:
+                    p0, p1 = p1, p0
+                segs_by_col[ck].append((p0, p1))
+
+    # Chain connected 2-point segments left-to-right by matching endpoints within 2.8 norm units
+    for ck, segs in segs_by_col.items():
+        if len(segs) < 2:
+            continue
+        segs.sort(key=lambda s: (s[0][0], s[0][1]))
+        used = [False] * len(segs)
+        for i in range(len(segs)):
+            if used[i]:
+                continue
+            used[i] = True
+            chain = [segs[i][0], segs[i][1]]
+            extended = True
+            while extended:
+                extended = False
+                end = chain[-1]
+                best_j = -1
+                best_d = 3.2
+                for j in range(len(segs)):
+                    if used[j]:
+                        continue
+                    s0, s1 = segs[j]
+                    d = math.hypot(s0[0] - end[0], s0[1] - end[1])
+                    if d < best_d and s1[0] > end[0] + 0.5:
+                        best_d = d
+                        best_j = j
+                if best_j >= 0:
+                    used[best_j] = True
+                    chain.append(segs[best_j][1])
+                    extended = True
+            if len(chain) >= 3:
+                out.append((ck, chain))
+    return out
+
+
+def _extract_chart_rects_and_markers(
+    ir: PdfPageIR,
+    rb: tuple[float, float, float, float],
+) -> tuple[list[PdfRect], dict[tuple[int, int, int], list[tuple[float, float]]]]:
+    cw, ch = max(1.0, rb[2] - rb[0]), max(1.0, rb[3] - rb[1])
+    rects: list[PdfRect] = []
+    markers_by_col: dict[tuple[int, int, int], list[tuple[float, float]]] = defaultdict(list)
+
+    for r in ir.rects:
+        if not _box_contains_center(rb, (r.x0, r.y0, r.x1, r.y1), pad=6.0):
+            continue
+        if r.width >= cw * 0.85 or r.height >= ch * 0.85:
+            continue
+        if r.filled and _is_nonwhite_color(r.fill_color) and (
+            (r.width >= 2.0 and r.height >= 0.4) or (r.height >= 2.0 and r.width >= 0.4)
+        ):
+            rects.append(r)
+        # Small square/dot marker candidate
+        col = r.fill_color if (r.filled and _is_nonwhite_color(r.fill_color)) else (r.stroke_color if r.stroked else None)
+        if col is not None and _is_nonwhite_color(col) and 2.5 <= r.width <= 15.0 and 2.5 <= r.height <= 15.0:
+            if 0.65 <= r.width / max(0.1, r.height) <= 1.55:
+                markers_by_col[_quantize_rgb(col)].append((0.5 * (r.x0 + r.x1), 0.5 * (r.y0 + r.y1)))
+
+    # Also collect filled 4-vertex closed polygons (axis-aligned bars emitted as paths) & small diamond/circle markers
+    for pl in ir.polylines:
+        if len(pl.points) < 3:
+            continue
+        xs = [p[0] for p in pl.points]
+        ys = [p[1] for p in pl.points]
+        x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+        bw, bh = x1 - x0, y1 - y0
+        if not _box_contains_center(rb, (x0, y0, x1, y1), pad=6.0):
+            continue
+        col = pl.fill_color if (pl.filled and _is_nonwhite_color(pl.fill_color)) else (pl.stroke_color if pl.stroked else None)
+        if col is None or not _is_nonwhite_color(col):
+            continue
+        if 2.5 <= bw <= 15.0 and 2.5 <= bh <= 15.0 and 0.60 <= bw / max(0.1, bh) <= 1.65:
+            markers_by_col[_quantize_rgb(col)].append((0.5 * (x0 + x1), 0.5 * (y0 + y1)))
+        elif pl.filled and 4 <= len(pl.points) <= 6 and bw < cw * 0.85 and bh < ch * 0.85 and (
+            (bw >= 2.0 and bh >= 0.4) or (bh >= 2.0 and bw >= 0.4)
+        ):
+            is_box = all((abs(p[0] - x0) <= 2.2 or abs(p[0] - x1) <= 2.2) and (abs(p[1] - y0) <= 2.2 or abs(p[1] - y1) <= 2.2) for p in pl.points)
+            if is_box:
+                rects.append(PdfRect(x0=x0, y0=y0, x1=x1, y1=y1, filled=True, fill_color=pl.fill_color))
+
+    return rects, markers_by_col
+
+
+def _extract_vector_candidates(
+    ir: PdfPageIR,
+    rb: tuple[float, float, float, float],
+    y_axes: list[_AxisFit],
+    x_axis: _AxisFit | None,
+) -> list[_VectorCandidate]:
+    cands: list[_VectorCandidate] = []
+    chart_rects, markers_by_col = _extract_chart_rects_and_markers(ir, rb)
+    by_color: dict[tuple[int, int, int], list[PdfRect]] = defaultdict(list)
+    for r in chart_rects:
+        if r.fill_color is not None:
+            by_color[_quantize_rgb(r.fill_color)].append(r)
+
+    # 1. Vertical bars against every detected Y-axis (supports dual-Y!)
+    for yax in y_axes:
+        y_zero = yax.coord_at(0.0) if (yax.min_val <= 0.0 <= yax.max_val) else yax.max_coord
+        for ck, rlist in by_color.items():
+            # Filter rects within vertical plot range (plus small margin)
+            pl_rects = [
+                r
+                for r in rlist
+                if (yax.min_coord - 25.0) <= min(r.y0, r.y1) and max(r.y0, r.y1) <= (yax.max_coord + 25.0)
+            ]
+            # Deduplicate identical overlapping rects
+            pl_rects.sort(key=lambda r: (round(r.x0, 1), round(r.y0, 1)))
+            dedup: list[PdfRect] = []
+            for r in pl_rects:
+                if not dedup or abs(r.x0 - dedup[-1].x0) > 1.5 or abs(r.y0 - dedup[-1].y0) > 1.5:
+                    dedup.append(r)
+            if not (3 <= len(dedup) <= 85):
+                continue
+            # Also exclude tiny legend swatches separated far below/above plot
+            srects = sorted(dedup, key=lambda r: 0.5 * (r.x0 + r.x1))
+            cxs = tuple(0.5 * (r.x0 + r.x1) for r in srects)
+            y1s = [r.y1 for r in srects]
+            y0s = [r.y0 for r in srects]
+            same_bot = (max(y1s) - min(y1s)) <= 4.5
+            same_top = (max(y0s) - min(y0s)) <= 4.5
+            if same_bot:
+                cands.append(_VectorCandidate("vbar", ck, cxs, tuple(yax.val_at(r.y0) for r in srects), yax))
+            elif same_top:
+                cands.append(_VectorCandidate("vbar", ck, cxs, tuple(yax.val_at(r.y1) for r in srects), yax))
+            elif all(min(abs(r.y1 - y_zero), abs(r.y0 - y_zero)) <= 5.5 for r in srects):
+                vals = tuple(
+                    yax.val_at(r.y0) if abs(r.y1 - y_zero) <= abs(r.y0 - y_zero) else yax.val_at(r.y1)
+                    for r in srects
+                )
+                cands.append(_VectorCandidate("vbar", ck, cxs, vals, yax))
+            else:
+                # Stacked bar segments touching adjacent rects vertically
+                touching = sum(
+                    1
+                    for r in srects
+                    if any(
+                        o is not r
+                        and abs(o.x0 - r.x0) <= 4.0
+                        and abs(o.x1 - r.x1) <= 4.0
+                        and (abs(o.y1 - r.y0) <= 3.0 or abs(r.y1 - o.y0) <= 3.0)
+                        for o in chart_rects
+                    )
+                )
+                if touching >= max(2, int(len(srects) * 0.65)):
+                    cands.append(
+                        _VectorCandidate(
+                            "vbar_stacked", ck, cxs, tuple(abs(yax.slope) * (r.y1 - r.y0) for r in srects), yax
+                        )
+                    )
+
+        # 1b. Color-agnostic baseline-aligned vertical bars (unifies charts with 1-3 accent-highlighted bars!)
+        all_pl_rects = [
+            r
+            for r in chart_rects
+            if (yax.min_coord - 25.0) <= min(r.y0, r.y1)
+            and max(r.y0, r.y1) <= (yax.max_coord + 25.0)
+            and min(abs(r.y1 - y_zero), abs(r.y0 - y_zero)) <= 5.5
+        ]
+        if 3 <= len(all_pl_rects) <= 85:
+            all_pl_rects.sort(key=lambda r: 0.5 * (r.x0 + r.x1))
+            # Keep only when bars occupy strictly distinct non-overlapping x columns (not grouped multi-series!)
+            distinct_x: list[PdfRect] = []
+            for r in all_pl_rects:
+                if not distinct_x or (0.5 * (r.x0 + r.x1) - 0.5 * (distinct_x[-1].x0 + distinct_x[-1].x1)) >= max(
+                    2.5, 0.55 * min(r.width, distinct_x[-1].width)
+                ):
+                    distinct_x.append(r)
+            if len(distinct_x) == len(all_pl_rects) and len(distinct_x) > max((len(v) for v in by_color.values()), default=0):
+                cxs = tuple(0.5 * (r.x0 + r.x1) for r in distinct_x)
+                vals = tuple(
+                    yax.val_at(r.y0) if abs(r.y1 - y_zero) <= abs(r.y0 - y_zero) else yax.val_at(r.y1)
+                    for r in distinct_x
+                )
+                cands.append(_VectorCandidate("vbar", (0, 0, 0), cxs, vals, yax))
+
+    # 2. Horizontal bars (grounded, bipolar, AND stacked!) against X-axis
+    if x_axis is not None:
+        x_zero = x_axis.coord_at(0.0) if (x_axis.min_val <= 0.0 <= x_axis.max_val) else x_axis.min_coord
+        for ck, rlist in by_color.items():
+            pl_rects = [
+                r
+                for r in rlist
+                if (x_axis.min_coord - 25.0) <= min(r.x0, r.x1) and max(r.x0, r.x1) <= (x_axis.max_coord + 25.0)
+            ]
+            if not (3 <= len(pl_rects) <= 85):
+                continue
+            srects = sorted(pl_rects, key=lambda r: 0.5 * (r.y0 + r.y1))
+            cys = tuple(0.5 * (r.y0 + r.y1) for r in srects)
+            x0s = [r.x0 for r in srects]
+            if (max(x0s) - min(x0s)) <= 4.5:
+                cands.append(_VectorCandidate("hbar", ck, cys, tuple(x_axis.val_at(r.x1) for r in srects), x_axis))
+            elif all(min(abs(r.x0 - x_zero), abs(r.x1 - x_zero)) <= 5.5 for r in srects):
+                vals = tuple(
+                    x_axis.val_at(r.x1) if abs(r.x0 - x_zero) <= abs(r.x1 - x_zero) else x_axis.val_at(r.x0)
+                    for r in srects
+                )
+                cands.append(_VectorCandidate("hbar", ck, cys, vals, x_axis))
+            else:
+                touching = sum(
+                    1
+                    for r in srects
+                    if any(
+                        o is not r
+                        and abs(o.y0 - r.y0) <= 4.0
+                        and abs(o.y1 - r.y1) <= 4.0
+                        and (abs(o.x1 - r.x0) <= 3.0 or abs(r.x1 - o.x0) <= 3.0)
+                        for o in chart_rects
+                    )
+                )
+                if touching >= max(2, int(len(srects) * 0.65)):
+                    cands.append(
+                        _VectorCandidate(
+                            "hbar_stacked", ck, cys, tuple(abs(x_axis.slope) * (r.x1 - r.x0) for r in srects), x_axis
+                        )
+                    )
+
+    # 3. Native + Stitched Stroked Polylines against every Y-axis
+    if y_axes:
+        stitched = _stitch_stroked_polylines(ir.polylines, rb)
+        for ck, pts in stitched:
+            # Ensure monotonic x progression (allowing reversed order)
+            xs = [p[0] for p in pts]
+            if all(xs[i] > xs[i + 1] + 0.3 for i in range(len(xs) - 1)):
+                pts = list(reversed(pts))
+                xs = [p[0] for p in pts]
+            # Filter strictly non-decreasing x
+            clean_pts: list[tuple[float, float]] = [pts[0]]
+            for p in pts[1:]:
+                if p[0] > clean_pts[-1][0] + 0.5:
+                    clean_pts.append(p)
+            if len(clean_pts) < 3:
+                continue
+            if (clean_pts[-1][0] - clean_pts[0][0]) < 0.14 * max(1.0, rb[2] - rb[0]):
+                continue
+            cxs = tuple(p[0] for p in clean_pts)
+            for yax in y_axes:
+                vals = tuple(yax.val_at(p[1]) for p in clean_pts)
+                lo, hi = yax.min_val - 0.25 * yax.val_span, yax.max_val + 0.25 * yax.val_span
+                if all(lo <= v <= hi for v in vals):
+                    cands.append(_VectorCandidate("polyline", ck, cxs, vals, yax))
+
+        # 4. Small same-color Marker Clusters (dots/diamonds/squares)
+        for ck, mpts in markers_by_col.items():
+            # Deduplicate close markers and restrict to plot vertical span
+            for yax in y_axes:
+                in_plot = [
+                    p for p in mpts if (yax.min_coord - 15.0) <= p[1] <= (yax.max_coord + 15.0)
+                ]
+                in_plot.sort(key=lambda p: p[0])
+                dedup_m: list[tuple[float, float]] = []
+                for p in in_plot:
+                    if not dedup_m or abs(p[0] - dedup_m[-1][0]) > 2.5:
+                        dedup_m.append(p)
+                if 3 <= len(dedup_m) <= 85:
+                    cxs = tuple(p[0] for p in dedup_m)
+                    vals = tuple(yax.val_at(p[1]) for p in dedup_m)
+                    cands.append(_VectorCandidate("marker", ck, cxs, vals, yax))
+
+        # 5. Filled Area Polygons (single AND stacked area charts!)
+        cw = max(1.0, rb[2] - rb[0])
+        area_polys: list[tuple[tuple[int, int, int], list[tuple[float, float, float]]]] = []  # (ck, [(x, y_top, y_bot)])
+        for pl in ir.polylines:
+            if not pl.filled or not _is_nonwhite_color(pl.fill_color) or len(pl.points) < 5:
+                continue
+            pts = [p for p in pl.points if _box_contains_center(rb, (p[0], p[1], p[0], p[1]), pad=8.0)]
+            if len(pts) < 5:
+                continue
+            # Group vertices by x-column (within 1.5 norm units)
+            pts.sort(key=lambda p: p[0])
+            cols: list[list[tuple[float, float]]] = []
+            for p in pts:
+                if not cols or (p[0] - cols[-1][0][0]) > 1.5:
+                    cols.append([p])
+                else:
+                    cols[-1].append(p)
+            if len(cols) < 3 or (cols[-1][0][0] - cols[0][0][0]) < 0.25 * cw:
+                continue
+            # Reject background chart box (only 2 distinct x columns)
+            col_summary = [
+                (
+                    sum(p[0] for p in g) / len(g),
+                    min(p[1] for p in g),
+                    max(p[1] for p in g),
+                )
+                for g in cols
+            ]
+            assert pl.fill_color is not None
+            ck = _quantize_rgb(pl.fill_color)
+            area_polys.append((ck, col_summary))
+            # Check if every x-column has a flat bottom baseline (unstacked) vs varying bottom (stacked polygon!)
+            cxs = tuple(t[0] for t in col_summary)
+            y_tops = [t[1] for t in col_summary]
+            y_bots = [t[2] for t in col_summary]
+            # Endpoints on baseline have 2 vertices; interior columns on bottom-baseline polygon have 1 vertex (y_top==y_bot)
+            is_stacked_band = sum(1 for t in col_summary if (t[2] - t[1]) >= 2.0) >= max(3, int(len(col_summary) * 0.75))
+            for yax in y_axes:
+                lo, hi = yax.min_val - 0.15 * yax.val_span, yax.max_val + 0.15 * yax.val_span
+                if is_stacked_band:
+                    # Direct vertical thickness of stacked band at each x-column!
+                    thick_vals = tuple(abs(yax.slope) * (yb - yt) for yt, yb in zip(y_tops, y_bots, strict=True))
+                    if all(-0.05 * yax.val_span <= v <= yax.max_val + 0.15 * yax.val_span for v in thick_vals):
+                        cands.append(_VectorCandidate("area", ck, cxs, thick_vals, yax))
+                # Also emit upper-envelope value directly against y_axis
+                top_vals = tuple(yax.val_at(yt) for yt in y_tops)
+                if all(lo <= v <= hi for v in top_vals):
+                    cands.append(_VectorCandidate("area", ck, cxs, top_vals, yax))
+
+        # Stacked difference between two area polygons sharing the same x-grid (e.g. bottom polygon + cumulative polygon)
+        for i in range(len(area_polys)):
+            for j in range(i + 1, len(area_polys)):
+                ck_a, ca = area_polys[i]
+                ck_b, cb = area_polys[j]
+                if len(ca) != len(cb) or len(ca) < 3:
+                    continue
+                if all(abs(ca[k][0] - cb[k][0]) <= 2.0 for k in range(len(ca))):
+                    cxs = tuple(0.5 * (ca[k][0] + cb[k][0]) for k in range(len(ca)))
+                    for yax in y_axes:
+                        # Whichever sits higher (smaller y_top) minus the lower one gives the upper stacked layer!
+                        mean_a = sum(t[1] for t in ca) / len(ca)
+                        mean_b = sum(t[1] for t in cb) / len(cb)
+                        upper, lower, uck = (ca, cb, ck_a) if mean_a < mean_b else (cb, ca, ck_b)
+                        diff_vals = tuple(max(0.0, abs(yax.slope) * (lower[k][1] - upper[k][1])) for k in range(len(ca)))
+                        if any(v > 0.02 * yax.val_span for v in diff_vals):
+                            cands.append(_VectorCandidate("area", uck, cxs, diff_vals, yax))
+
+    return cands
+
+
+# ---------------------------------------------------------------------------
+# 5. Spatial Coordinate Alignment & Strict Candidate Scoring
+# ---------------------------------------------------------------------------
+def _parse_numeric_key_seq(keys: list[str]) -> list[float] | None:
+    """Parse monotonic numeric / 4-digit year / 2-digit year category keys (handles '98,'99,'00,'01 wrap!)."""
+    raw_nums: list[float] = []
+    two_digit_cnt = 0
+    for k in keys:
+        ks = str(k).strip().lstrip("'’")
+        if re.fullmatch(r"\d{2}", ks):
+            two_digit_cnt += 1
+        if not re.fullmatch(r"-?\d+(?:\.\d+)?", ks):
+            return None
+        raw_nums.append(float(ks))
+    if len(raw_nums) < 4:
+        return None
+    # Unwrap 2-digit year sequences like 81, 82, ..., 99, 00, 01 -> 1981..2001
+    if two_digit_cnt >= int(len(raw_nums) * 0.85):
+        unwrapped: list[float] = []
+        century = 1900.0 if raw_nums[0] >= 30.0 else 2000.0
+        for v in raw_nums:
+            if unwrapped and (century + v) < unwrapped[-1] - 50.0:
+                century += 100.0
+            unwrapped.append(century + v)
+        if all(unwrapped[i] < unwrapped[i + 1] for i in range(len(unwrapped) - 1)):
+            return unwrapped
+    if all(raw_nums[i] < raw_nums[i + 1] for i in range(len(raw_nums) - 1)):
+        return raw_nums
+    return None
+
+
+def _locate_category_coords(
+    keys: list[str],
+    c_words: list[PdfWord],
+    rb: tuple[float, float, float, float],
+    orientation: str,
+) -> list[float | None]:
+    """Find physical x (for y-axis charts) or y (for x-axis charts) coordinates for VLM category keys."""
+    rx0, ry0, rx1, ry1 = rb
+    ch = max(1.0, ry1 - ry0)
+    cw = max(1.0, rx1 - rx0)
+    if orientation == "y":
+        strip = [w for w in c_words if 0.5 * (w.bbox[1] + w.bbox[3]) >= ry0 + 0.55 * ch]
+    else:
+        strip = [w for w in c_words if 0.5 * (w.bbox[0] + w.bbox[2]) <= rx0 + 0.45 * cw]
+
+    out: list[float | None] = []
+    for k in keys:
+        ktoks = [t.lower() for t in re.findall(r"[0-9A-Za-z]+", str(k)) if len(t) >= 2]
+        if not ktoks:
+            out.append(None)
+            continue
+        best_c: float | None = None
+        for w in strip:
+            wt = w.text.strip().lower().lstrip("'’")
+            kl = str(k).strip().lower().lstrip("'’")
+            if wt == kl or (len(ktoks) == 1 and wt == ktoks[0]):
+                best_c = 0.5 * (w.bbox[0] + w.bbox[2]) if orientation == "y" else 0.5 * (w.bbox[1] + w.bbox[3])
+                break
+        out.append(best_c)
+
+    # Universal linear numeric/year X-tick interpolation when axis prints ticks every 2/5/10 years!
+    if orientation == "y" and sum(1 for c in out if c is not None) < int(len(keys) * 0.85):
+        key_nums = _parse_numeric_key_seq(keys)
+        if key_nums is not None:
+            # Collect printed numeric ticks from the bottom strip whose values lie near key_nums range
+            lo_k, hi_k = min(key_nums) - 5.0, max(key_nums) + 5.0
+            two_d = all(len(str(k).strip().lstrip("'’")) == 2 for k in keys)
+            tick_pts: list[tuple[float, float]] = []  # (num_val, x_coord)
+            for w in strip:
+                wt = w.text.strip().lstrip("'’")
+                if not re.fullmatch(r"\d{2,4}", wt):
+                    continue
+                nv = float(wt)
+                if two_d and len(wt) == 2:
+                    nv = (1900.0 + nv) if nv >= 30.0 else (2000.0 + nv)
+                if lo_k <= nv <= hi_k:
+                    tick_pts.append((nv, 0.5 * (w.bbox[0] + w.bbox[2])))
+            # Group by y-row in bottom strip and pick longest monotonic linear tick row
+            if len(tick_pts) >= 3:
+                # Deduplicate by numeric value (keep bottom-most / median x)
+                by_val: dict[float, list[float]] = defaultdict(list)
+                for nv, xc in tick_pts:
+                    by_val[nv].append(xc)
+                uniq_t = sorted((nv, float(np.median(xs))) for nv, xs in by_val.items())
+                if len(uniq_t) >= 3:
+                    vs_t = [t[0] for t in uniq_t]
+                    xs_t = [t[1] for t in uniq_t]
+                    if all(xs_t[i] < xs_t[i + 1] for i in range(len(xs_t) - 1)):
+                        fit = _ols_fit(vs_t, xs_t)
+                        if fit is not None and fit[0] > 0.0 and fit[2] >= 0.995 and fit[3] <= 0.025:
+                            slope, intercept = fit[0], fit[1]
+                            return [slope * kv + intercept for kv in key_nums]
+    return out
+
+
+def _score_alignment(
+    vlm_vals: list[float],
     geo_vals: list[float],
-    min_corr: float = 0.985,
-) -> int:
-    """Calibrate one `{category: value}` series ONLY when `geo_vals` tightly matches VLM scale & order."""
-    if len(geo_vals) != len(ser_map) or len(geo_vals) < 3:
-        return 0
-    keys = list(ser_map.keys())
-    orig_strs = [str(ser_map[k]).strip() for k in keys]
-    vlm_nums = [_parse_num(s) for s in orig_strs]
-    if any(v is None for v in vlm_nums):
-        return 0
-    vv = np.array(vlm_nums, dtype=np.float64)
+    axis_span: float,
+    *,
+    min_corr: float = 0.970,
+    max_med_span: float = 0.08,
+    max_pt_span: float = 0.22,
+) -> tuple[bool, float]:
+    """Return `(accepted, loss_score)` checking correlation + span-normalized error + nonconst + sym25 guards."""
+    if len(vlm_vals) != len(geo_vals) or len(vlm_vals) < 3:
+        return False, 1e9
+    vv = np.array(vlm_vals, dtype=np.float64)
     gv = np.array(geo_vals, dtype=np.float64)
-    if np.std(vv) < 1e-6 or np.std(gv) < 1e-6:
-        return 0
+    # Non-degenerate variance guard: never replace a non-constant VLM series with a constant vector track
+    if float(np.std(vv)) < 1e-6 or float(np.std(gv)) < 1e-6:
+        return False, 1e9
+    if len({round(v, 5) for v in vlm_vals}) >= 2 and len({round(v, 5) for v in geo_vals}) < 2:
+        return False, 1e9
+    # Upper 2.5x blow-up guard (sym25): block extreme asymmetric calibration blow-ups (e.g. 246 -> 1060)
+    span_safe = max(1e-6, axis_span)
+    for lv, ev in zip(vlm_vals, geo_vals, strict=True):
+        if abs(lv) >= 0.05 * span_safe and abs(ev) > max(2.5 * abs(lv), abs(lv) + 0.40 * span_safe):
+            return False, 1e9
     corr = float(np.corrcoef(vv, gv)[0, 1])
-    if corr < min_corr:
-        return 0
-    # Guard strictly against scale/baseline/stacked-bar mismatches: every point must be within +/-18% of VLM read
-    rel_errs = np.abs(gv - vv) / np.maximum(1.0, np.abs(vv))
-    if float(np.median(rel_errs)) > 0.08 or float(np.max(rel_errs)) > 0.20:
-        return 0
-    updated = 0
-    for k, g_val, orig_s in zip(keys, geo_vals, orig_strs, strict=True):
-        fmt = _format_calibrated_value(g_val, orig_s)
-        if fmt != orig_s:
-            ser_map[k] = fmt
-            updated += 1
-    return updated
+    if not math.isfinite(corr) or corr < min_corr:
+        return False, 1e9
+    span_errs = np.abs(gv - vv) / span_safe
+    rel_floor = max(1.0, 0.12 * span_safe)
+    rel_errs = np.abs(gv - vv) / np.maximum(rel_floor, np.abs(vv))
+    med_span = float(np.median(span_errs))
+    max_span = float(np.max(span_errs))
+    med_rel = float(np.median(rel_errs))
+    if med_span <= max_med_span and max_span <= max_pt_span:
+        if not (med_rel > max(0.16, max_med_span * 2.0) and med_span > 0.05):
+            return True, med_span + 0.25 * max_span + (1.0 - corr)
+    # Robust 1-2 outlier trimmed check for n >= 7 (rescues series where VLM had 1-2 single-point blunders!)
+    n = len(vv)
+    if n >= 7:
+        trim_k = 1 if n < 14 else 2
+        order = np.argsort(span_errs)
+        keep = order[: n - trim_k]
+        vv_k, gv_k, se_k = vv[keep], gv[keep], span_errs[keep]
+        if float(np.std(vv_k)) >= 1e-6 and float(np.std(gv_k)) >= 1e-6:
+            corr_k = float(np.corrcoef(vv_k, gv_k)[0, 1])
+            ms_k = float(np.median(se_k))
+            mx_k = float(np.max(se_k))
+            if math.isfinite(corr_k) and corr_k >= max(min_corr, 0.965) and ms_k <= min(max_med_span, 0.065) and mx_k <= min(max_pt_span, 0.18):
+                return True, ms_k + 0.25 * mx_k + (1.0 - corr_k) + 0.015
+    return False, 1e9
 
 
+def _match_candidate_to_series(
+    smap: dict[str, Any],
+    cand: _VectorCandidate,
+    c_words: list[PdfWord],
+    rb: tuple[float, float, float, float],
+    shared_cat_xs: list[float] | None = None,
+) -> tuple[bool, float, dict[str, float]]:
+    """Try aligning `cand` to `smap` via exact count (with clipped-outlier trim), polyline X-interp, or X-tick/shared-grid binding."""
+    keys = list(smap.keys())
+    n_cat = len(keys)
+    if not (3 <= n_cat <= 85):
+        return False, 1e9, {}
+    vlm_nums: list[float] = []
+    for k in keys:
+        vn = _parse_num(str(smap[k]))
+        if vn is None:
+            return False, 1e9, {}
+        vlm_nums.append(vn)
+
+    n_geo = len(cand.values)
+    min_corr = 0.880 if cand.kind == "area" else (0.945 if cand.kind == "polyline" else 0.970)
+    ax_lo = cand.axis.min_val - 0.05 * cand.axis.val_span
+    ax_hi = cand.axis.max_val + 0.05 * cand.axis.val_span
+
+    # Mode A: Exact count match (with automatic in-range outlier trimming for charts with clipped peaks!)
+    if n_geo == n_cat:
+        max_ms = 0.18 if cand.kind == "area" else 0.08
+        max_ps = 0.36 if cand.kind == "area" else 0.22
+        ok, loss = _score_alignment(
+            vlm_nums, list(cand.values), cand.axis.val_span, min_corr=min_corr, max_med_span=max_ms, max_pt_span=max_ps
+        )
+        if ok:
+            return True, loss, {k: v for k, v in zip(keys, cand.values, strict=True)}
+        in_idx = [i for i, v in enumerate(vlm_nums) if ax_lo <= v <= ax_hi]
+        if 4 <= len(in_idx) < n_cat and len(in_idx) >= int(n_cat * 0.70):
+            in_vlm = [vlm_nums[i] for i in in_idx]
+            in_geo = [cand.values[i] for i in in_idx]
+            ok2, loss2 = _score_alignment(
+                in_vlm, in_geo, cand.axis.val_span, min_corr=min_corr, max_med_span=max_ms, max_pt_span=max_ps
+            )
+            if ok2:
+                return True, loss2 + 0.005, {keys[i]: cand.values[i] for i in in_idx}
+        return False, 1e9, {}
+
+    # Mode B: Dense polyline interpolation at category X coordinates (or shared_cat_xs / uniform X endpoints)
+    if cand.kind == "polyline" and n_geo > n_cat and cand.axis.orientation == "y":
+        cat_xs = (
+            [float(x) for x in shared_cat_xs]
+            if (shared_cat_xs is not None and len(shared_cat_xs) == n_cat)
+            else _locate_category_coords(keys, c_words, rb, "y")
+        )
+        valid_xs = [(idx, cx) for idx, cx in enumerate(cat_xs) if cx is not None]
+        exact_x_matched = len(valid_xs) >= max(3, int(n_cat * 0.85)) and all(
+            valid_xs[i][1] < valid_xs[i + 1][1] for i in range(len(valid_xs) - 1)
+        )
+        ols_x_matched = False
+        if exact_x_matched:
+            known_i = np.array([t[0] for t in valid_xs], dtype=np.float64)
+            known_x = np.array([t[1] for t in valid_xs], dtype=np.float64)
+            target_xs = np.interp(np.arange(n_cat, dtype=np.float64), known_i, known_x)
+        else:
+            # Try exact OLS linear fit over sparse numeric/year X-ticks (e.g., 1970, 1975, 1980, ... -> exact sub-pixel X for every year!)
+            num_keys = _parse_numeric_key_seq(keys)
+            if num_keys is not None and len(valid_xs) >= 3 and all(
+                valid_xs[i][1] < valid_xs[i + 1][1] for i in range(len(valid_xs) - 1)
+            ):
+                fit_kv = [num_keys[idx] for idx, _ in valid_xs]
+                fit_kx = [cx for _, cx in valid_xs]
+                ols = _ols_fit(fit_kv, fit_kx)
+                if ols is not None and ols[2] >= 0.996 and ols[0] > 0.0:
+                    slope_x, inter_x, _, _ = ols
+                    cand_tx = np.array([slope_x * nk + inter_x for nk in num_keys], dtype=np.float64)
+                    # Sanity: endpoints must lie close to polyline span (no wildly out-of-range extrapolation)
+                    c_lo, c_hi = float(cand.coords[0]), float(cand.coords[-1])
+                    span_x = max(1.0, c_hi - c_lo)
+                    if float(cand_tx[0]) >= c_lo - 0.25 * span_x and float(cand_tx[-1]) <= c_hi + 0.25 * span_x:
+                        target_xs = cand_tx
+                        ols_x_matched = True
+            if not ols_x_matched:
+                target_xs = np.linspace(cand.coords[0], cand.coords[-1], n_cat)
+        geo_interp = np.interp(target_xs, np.array(cand.coords, dtype=np.float64), np.array(cand.values, dtype=np.float64))
+        ok, loss = _score_alignment(
+            vlm_nums,
+            list(geo_interp),
+            cand.axis.val_span,
+            min_corr=0.945 if (exact_x_matched or ols_x_matched) else 0.965,
+            max_med_span=0.14 if (exact_x_matched or ols_x_matched) else 0.08,
+            max_pt_span=0.28 if (exact_x_matched or ols_x_matched) else 0.22,
+        )
+        if ok:
+            return True, loss + 0.01, {k: float(v) for k, v in zip(keys, geo_interp, strict=True)}
+
+    # Mode C: Spatial X-tick OR OLS-year-axis OR Shared-X-Grid binding when VLM skipped bars or chart has zero/clipped bars
+    if cand.kind in ("vbar", "vbar_stacked", "marker") and 1 <= abs(n_geo - n_cat) <= 20 and cand.axis.orientation == "y":
+        cat_xs = (
+            [float(x) for x in shared_cat_xs]
+            if (shared_cat_xs is not None and len(shared_cat_xs) == n_cat)
+            else _locate_category_coords(keys, c_words, rb, "y")
+        )
+        valid_pairs = [(i, cx) for i, cx in enumerate(cat_xs) if cx is not None]
+        if len(valid_pairs) < max(4, int(min(n_cat, n_geo) * 0.75)) and len(valid_pairs) >= 3:
+            num_keys = _parse_numeric_key_seq(keys)
+            if num_keys is not None and all(valid_pairs[i][1] < valid_pairs[i + 1][1] for i in range(len(valid_pairs) - 1)):
+                ols = _ols_fit([num_keys[idx] for idx, _ in valid_pairs], [cx for _, cx in valid_pairs])
+                if ols is not None and ols[2] >= 0.996 and ols[0] > 0.0:
+                    valid_pairs = [(idx, ols[0] * nk + ols[1]) for idx, nk in enumerate(num_keys)]
+        if len(valid_pairs) >= max(4, int(min(n_cat, n_geo) * 0.75)):
+            spacings = [cand.coords[i + 1] - cand.coords[i] for i in range(n_geo - 1) if cand.coords[i + 1] > cand.coords[i]]
+            med_sp = float(np.median(spacings)) if spacings else 20.0
+            matched_idx: list[int] = []
+            matched_vals: list[float] = []
+            used_gi: set[int] = set()
+            for ki, cx in valid_pairs:
+                if not (ax_lo <= vlm_nums[ki] <= ax_hi):
+                    continue
+                bi = min(range(n_geo), key=lambda idx: abs(cand.coords[idx] - cx))
+                if abs(cand.coords[bi] - cx) <= max(6.0, 0.55 * med_sp) and bi not in used_gi:
+                    used_gi.add(bi)
+                    matched_idx.append(ki)
+                    matched_vals.append(cand.values[bi])
+            if len(matched_idx) >= max(4, int(min(n_cat, n_geo) * 0.65)):
+                ok, loss = _score_alignment(
+                    [vlm_nums[i] for i in matched_idx],
+                    matched_vals,
+                    cand.axis.val_span,
+                    min_corr=0.955,
+                    max_med_span=0.12,
+                    max_pt_span=0.26,
+                )
+                if ok:
+                    return True, loss + 0.015, {keys[i]: v for i, v in zip(matched_idx, matched_vals, strict=True)}
+
+    return False, 1e9, {}
+
+
+# ---------------------------------------------------------------------------
+# Public Entry Point
+# ---------------------------------------------------------------------------
 def calibrate_charts_universal(regions: list[dict[str, Any]], ir: PdfPageIR) -> int:
-    """Apply universal ISO-32000 PDFium chart verification & geometric calibration."""
-    if not ir.is_digital_pdf or not ir.words:
-        return 0
+    """Apply universal ISO-32000 PDFium chart hygiene, verification & geometric calibration."""
     total_calibrated = 0
 
     for reg in regions:
         chart_obj = reg.get("chart_json")
         if not isinstance(chart_obj, dict) or not isinstance(chart_obj.get("values"), dict):
             continue
-        rb = tuple(float(v) for v in reg["bbox"])
-        c_words = [w for w in ir.words if _box_contains_center(rb, w.bbox, pad=20.0)]
-        if not c_words:
-            continue
-
-        # Identify axis tick coordinates first so axis tick numbers are never mistaken for direct data labels
-        v_fit = _fit_vertical_axis(c_words, rb)
-        h_fit = _fit_horizontal_axis(c_words, rb)
-        cw, ch = max(1.0, rb[2] - rb[0]), max(1.0, rb[3] - rb[1])
-
-        def _is_axis_tick_word(
-            w: PdfWord,
-            _vf: tuple[float, float, float] | None = v_fit,
-            _hf: tuple[float, float, float] | None = h_fit,
-            _rb: tuple[float, float, float, float] = rb,
-            _cw: float = cw,
-            _ch: float = ch,
-        ) -> bool:
-            wx = 0.5 * (w.bbox[0] + w.bbox[2])
-            wy = 0.5 * (w.bbox[1] + w.bbox[3])
-            if _vf is not None and (wx <= _rb[0] + _cw * 0.24 or wx >= _rb[2] - _cw * 0.24):
-                return True
-            if _hf is not None and (wy >= _rb[3] - _ch * 0.24 or wy <= _rb[1] + _ch * 0.24):
-                return True
-            return False
-
-        # 1) Direct PDF data-label exact snapping (excludes axis tick labels!)
-        all_phys_nums = {w.text.strip() for w in c_words if _NUM_TOKEN_RE.match(w.text.strip())}
-        all_phys_stripped = {s.rstrip("%").lstrip("$€£") for s in all_phys_nums}
-        phys_nums = [w.text.strip() for w in c_words if not _is_axis_tick_word(w) and _NUM_TOKEN_RE.match(w.text.strip())]
-        phys_floats = [(pn, _parse_num(pn)) for pn in phys_nums]
         changed = False
 
-        def _is_round_axis_tick(s: str) -> bool:
-            fv = _parse_num(s)
-            if fv is None or "." in s:
-                return False
-            return abs(fv) <= 1000 and (fv % 10 == 0 or fv % 5 == 0)
+        # 0) Pure JSON repetition-loop & empty-key pruning (works even on scanned charts!)
+        n_pruned = _prune_chart_json_loops(chart_obj)
+        if n_pruned > 0:
+            total_calibrated += n_pruned
+            changed = True
 
-        def snap_direct(
-            node: Any,
-            _all_phys: set[str] = all_phys_nums,
-            _pfloats: list[tuple[str, float | None]] = phys_floats,
-        ) -> Any:
-            nonlocal total_calibrated, changed
-            if isinstance(node, dict):
-                return {k: snap_direct(v, _all_phys, _pfloats) for k, v in node.items()}
-            if isinstance(node, str):
-                s = node.strip()
-                # Never snap short 1-2 digit integers against axis grid multiples (e.g. 69 -> 60!)
-                if not s or s in _all_phys or not _NUM_TOKEN_RE.match(s):
-                    return node
-                if "." not in s and len(s.lstrip("+-").rstrip("%")) < 3:
-                    return node
-                fv = _parse_num(s)
-                if fv is None:
-                    return node
-                cands = [
-                    pn
-                    for pn, pfv in _pfloats
-                    if pfv is not None
-                    and not _is_round_axis_tick(pn)
-                    and len(pn) == len(s)
-                    and pn.endswith("%") == s.endswith("%")
-                    and _edit_dist(s, pn) == 1
-                    and abs(pfv - fv) <= max(1.0, abs(fv) * 0.12)
-                ]
-                if len(set(cands)) == 1:
-                    total_calibrated += 1
+        if ir.is_digital_pdf and ir.words:
+            rb = tuple(float(v) for v in reg["bbox"])
+            c_words = [w for w in ir.words if _box_contains_center(rb, w.bbox, pad=18.0)]
+            if c_words:
+                y_left, y_right, x_axis = _detect_dual_axes_norm(ir.words, ir, rb)
+                y_axes = [ax for ax in (y_left, y_right) if ax is not None]
+
+                # 1) Per-axis spurious `%` strip
+                n_pct = _apply_axis_pct_hygiene(chart_obj, c_words, y_left, y_right)
+                if n_pct > 0:
+                    total_calibrated += n_pct
                     changed = True
-                    return cands[0]
-            return node
 
-        values = snap_direct(chart_obj["values"])
+                # 2) Direct interior PDF data-label snapping (excludes exact axis tick strips!)
+                def _is_axis_tick_pt(
+                    wx: float,
+                    wy: float,
+                    _yl: _AxisFit | None = y_left,
+                    _yr: _AxisFit | None = y_right,
+                    _xa: _AxisFit | None = x_axis,
+                    _rb_y1: float = rb[3],
+                ) -> bool:
+                    if _yl is not None and abs(wx - _yl.anchor_orth) <= 22.0:
+                        return True
+                    if _yr is not None and abs(wx - _yr.anchor_orth) <= 22.0:
+                        return True
+                    if _xa is not None and (
+                        (_yl is None and _yr is None) or _xa.anchor_orth >= _rb_y1 - 28.0
+                    ) and abs(wy - _xa.anchor_orth) <= 14.0:
+                        return True
+                    return False
 
-        # Normalize to flat series dict `{series_name: {cat: val}}` where applicable
-        series_maps: list[dict[str, Any]] = []
-        if all(isinstance(v, dict) and all(not isinstance(sv, dict) for sv in v.values()) for v in values.values()):
-            series_maps = [v for v in values.values() if isinstance(v, dict)]
-        elif all(not isinstance(v, dict) for v in values.values()):
-            series_maps = [values]
+                def _is_axis_tick_word(w: PdfWord) -> bool:
+                    wx = 0.5 * (w.bbox[0] + w.bbox[2])
+                    wy = 0.5 * (w.bbox[1] + w.bbox[3])
+                    return _is_axis_tick_pt(wx, wy)
 
-        def _series_has_printed_labels(
-            smap: dict[str, Any],
-            _all_phys: set[str] = all_phys_nums,
-            _all_strip: set[str] = all_phys_stripped,
-        ) -> bool:
-            """Return True if this series already matches printed numeric labels anywhere in the chart."""
-            vals = [str(v).strip() for v in smap.values() if str(v).strip()]
-            if not vals:
-                return True
-            hits = sum(
-                1
-                for s in vals
-                if s in _all_phys or s.rstrip("%").lstrip("$€£") in _all_strip
-            )
-            return (hits / len(vals)) >= 0.30
-
-        # Only run geometric bar/polyline calibration on series WITHOUT printed PDF data labels!
-        unlabeled_series = [smap for smap in series_maps if not _series_has_printed_labels(smap)]
-
-        # 2) Vector Bar Geometry (vertical & horizontal, single-series & color-grouped)
-        if unlabeled_series:
-
-            chart_rects = [
-                r
-                for r in ir.rects
-                if r.filled
-                and _is_nonwhite_color(r.fill_color)
-                and _box_contains_center(rb, (r.x0, r.y0, r.x1, r.y1), pad=6.0)
-                and r.width < cw * 0.85
-                and r.height < ch * 0.85
-                and r.width >= 3.0
-                and r.height >= 3.0
-            ]
-            by_color: dict[tuple[int, int, int], list[PdfRect]] = defaultdict(list)
-            for r in chart_rects:
-                if r.fill_color is not None:
-                    by_color[_quantize_rgb(r.fill_color)].append(r)
-
-            if v_fit is not None:
-                a, b, _ = v_fit
-                y_zero = (-b / a) if abs(a) > 1e-9 else None
-                used_colors: set[tuple[int, int, int]] = set()
-                for smap in unlabeled_series:
-                    n_cat = len(smap)
-                    if not (3 <= n_cat <= 32):
-                        continue
-                    for col_key, rects in by_color.items():
-                        if col_key in used_colors or len(rects) != n_cat:
-                            continue
-                        srects = sorted(rects, key=lambda r: r.x0)
-                        y1s = [r.y1 for r in srects]
-                        y0s = [r.y0 for r in srects]
-                        same_bottom = (max(y1s) - min(y1s)) <= 4.0
-                        same_top = (max(y0s) - min(y0s)) <= 4.0
-                        # Candidate values: baseline-anchored, bipolar around y_zero, or stacked segment height
-                        cand_sets: list[list[float]] = []
-                        if same_bottom:
-                            cand_sets.append([a * r.y0 + b for r in srects])
-                        elif same_top:
-                            cand_sets.append([a * r.y1 + b for r in srects])
-                        elif y_zero is not None and all(min(abs(r.y1 - y_zero), abs(r.y0 - y_zero)) <= 4.5 for r in srects):
-                            cand_sets.append([
-                                (a * r.y0 + b) if abs(r.y1 - y_zero) <= abs(r.y0 - y_zero) else (a * r.y1 + b)
-                                for r in srects
-                            ])
-                        else:
-                            # Accept stacked segments ONLY when each bar actually touches another colored rect vertically
-                            touching = sum(
-                                1
-                                for r in srects
-                                if any(
-                                    o is not r
-                                    and abs(o.x0 - r.x0) <= 3.5
-                                    and abs(o.x1 - r.x1) <= 3.5
-                                    and (abs(o.y1 - r.y0) <= 2.5 or abs(r.y1 - o.y0) <= 2.5)
-                                    for o in chart_rects
-                                )
-                            )
-                            if touching >= max(2, int(len(srects) * 0.7)):
-                                cand_sets.append([abs(a) * (r.y1 - r.y0) for r in srects])
-
-                        applied = 0
-                        for gvals in cand_sets:
-                            applied = _try_calibrate_series_with_geo(smap, gvals)
-                            if applied > 0:
-                                break
-                        if applied > 0:
-                            used_colors.add(col_key)
-                            total_calibrated += applied
-                            changed = True
-                            break
-
-            if h_fit is not None:
-                a, b, _ = h_fit
-                x_zero = (-b / a) if abs(a) > 1e-9 else None
-                used_colors_h: set[tuple[int, int, int]] = set()
-                for smap in unlabeled_series:
-                    n_cat = len(smap)
-                    if not (3 <= n_cat <= 32):
-                        continue
-                    for col_key, rects in by_color.items():
-                        if col_key in used_colors_h or len(rects) != n_cat:
-                            continue
-                        srects = sorted(rects, key=lambda r: r.y0)
-                        x0s = [r.x0 for r in srects]
-                        if (max(x0s) - min(x0s)) <= 4.0:
-                            gvals = [a * r.x1 + b for r in srects]
-                        elif x_zero is not None and all(min(abs(r.x0 - x_zero), abs(r.x1 - x_zero)) <= 4.5 for r in srects):
-                            gvals = [
-                                (a * r.x1 + b) if abs(r.x0 - x_zero) <= abs(r.x1 - x_zero) else (a * r.x0 + b)
-                                for r in srects
-                            ]
-                        else:
-                            continue
-                        u = _try_calibrate_series_with_geo(smap, gvals)
-                        if u > 0:
-                            used_colors_h.add(col_key)
-                            total_calibrated += u
-                            changed = True
-                            break
-
-            # 3) Vector Polyline / Line-Chart Calibration
-            if v_fit is not None:
-                a, b, _ = v_fit
-                cand_polys: list[PdfPolyline] = [
-                    pl
-                    for pl in ir.polylines
-                    if pl.stroked
-                    and _is_nonwhite_color(pl.stroke_color)
-                    and 3 <= len(pl.points) <= 40
-                    and all(_box_contains_center(rb, (p[0], p[1], p[0], p[1]), pad=8.0) for p in pl.points)
+                all_phys_nums = {w.text.strip() for w in c_words if _NUM_TOKEN_RE.match(w.text.strip())}
+                axis_tick_nums = [
+                    w.text.strip()
+                    for w in c_words
+                    if _is_axis_tick_word(w) and _NUM_TOKEN_RE.match(w.text.strip())
                 ]
-                used_poly_idx: set[int] = set()
-                for smap in unlabeled_series:
-                    n_cat = len(smap)
-                    if not (3 <= n_cat <= 40):
-                        continue
-                    for pi, pl in enumerate(cand_polys):
-                        if pi in used_poly_idx or len(pl.points) != n_cat:
-                            continue
-                        # Points must progress monotonically left-to-right
-                        xs = [p[0] for p in pl.points]
-                        if not all(xs[i + 1] > xs[i] + 1.0 for i in range(len(xs) - 1)):
-                            continue
-                        gvals = [a * p[1] + b for p in pl.points]
-                        u = _try_calibrate_series_with_geo(smap, gvals, min_corr=0.975)
-                        if u > 0:
-                            used_poly_idx.add(pi)
-                            total_calibrated += u
+                interior_nums = [
+                    w.text.strip()
+                    for w in c_words
+                    if not _is_axis_tick_word(w) and _NUM_TOKEN_RE.match(w.text.strip())
+                ]
+                phys_floats = [(pn, _parse_num(pn)) for pn in interior_nums]
+
+                # Reconstruct rotated/kerned interior numeric labels from BOTH `c_words` single-char runs AND `ir.lines[*].chars`
+                # (handles PDFs where Illustrator/Excel emits 90°-rotated or kerned single-char words like '5','7',',','4','0','2' or '2','.','9')
+                _LBL_CH_SET = frozenset("0123456789.,+-%\u2212\u2013$€£¥")
+                char_reconstructed_nums: list[str] = []
+
+                def _glue_char_runs(
+                    seq: list[tuple[str, tuple[float, float, float, float], float]],
+                    out_list: list[str],
+                ) -> None:
+                    if not seq:
+                        return
+                    run_chars: list[str] = [seq[0][0]]
+                    _, prev_bb, prev_fs = seq[0]
+                    for cur_ch, cur_bb, cur_fs in seq[1:]:
+                        px, py = 0.5 * (prev_bb[0] + prev_bb[2]), 0.5 * (prev_bb[1] + prev_bb[3])
+                        cx, cy = 0.5 * (cur_bb[0] + cur_bb[2]), 0.5 * (cur_bb[1] + cur_bb[3])
+                        fs = max(6.0, prev_fs, cur_fs)
+                        same_row = abs(cy - py) <= max(4.5, 0.65 * fs) and 0.0 <= (cx - px) <= max(14.0, 2.0 * fs)
+                        same_col = abs(cx - px) <= max(4.5, 0.65 * fs) and 0.0 < abs(cy - py) <= max(14.0, 2.0 * fs)
+                        if same_row or same_col:
+                            run_chars.append(cur_ch)
+                        else:
+                            tok = "".join(run_chars).strip()
+                            if any(ch.isdigit() for ch in tok):
+                                out_list.append(tok)
+                            run_chars = [cur_ch]
+                        prev_bb, prev_fs = cur_bb, cur_fs
+                    tok = "".join(run_chars).strip()
+                    if any(ch.isdigit() for ch in tok):
+                        out_list.append(tok)
+
+                # Pass A: single-char PdfWords inside chart bbox (captures 90°-rotated vertical data labels omitted from horizontal `ir.lines`)
+                single_w_chars: list[tuple[str, tuple[float, float, float, float], float]] = []
+                for w in c_words:
+                    wt = w.text.strip()
+                    if len(wt) == 1 and wt in _LBL_CH_SET and not _is_axis_tick_word(w):
+                        single_w_chars.append((wt, w.bbox, float(w.font_size or 8.0)))
+                _glue_char_runs(single_w_chars, char_reconstructed_nums)
+
+                # Pass B: `ir.lines[*].chars` (captures kerned horizontal data labels)
+                line_c_chars: list[tuple[str, tuple[float, float, float, float], float]] = []
+                for ln in ir.lines:
+                    if ln.chars and _box_contains_center(rb, ln.bbox, pad=22.0):
+                        for c in ln.chars:
+                            if (
+                                c.ch in _LBL_CH_SET
+                                and _box_contains_center(rb, c.bbox, pad=18.0)
+                                and not _is_axis_tick_pt(0.5 * (c.bbox[0] + c.bbox[2]), 0.5 * (c.bbox[1] + c.bbox[3]))
+                            ):
+                                line_c_chars.append((c.ch, c.bbox, float(c.font_size_norm or ln.font_size or 8.0)))
+                _glue_char_runs(line_c_chars, char_reconstructed_nums)
+
+                def _is_round_tick(s: str) -> bool:
+                    fv = _parse_num(s)
+                    return fv is not None and "." not in s and abs(fv) <= 1000 and (fv % 10 == 0 or fv % 5 == 0)
+
+                def snap_direct(
+                    node: Any,
+                    _all_phys: set[str] = all_phys_nums,
+                    _pfloats: list[tuple[str, float | None]] = phys_floats,
+                ) -> Any:
+                    nonlocal total_calibrated, changed
+                    if isinstance(node, dict):
+                        return {k: snap_direct(v, _all_phys, _pfloats) for k, v in node.items()}
+                    if isinstance(node, str):
+                        s = node.strip()
+                        if not s or s in _all_phys or not _NUM_TOKEN_RE.match(s):
+                            return node
+                        if "." not in s and len(s.lstrip("+-").rstrip("%")) < 3:
+                            return node
+                        fv = _parse_num(s)
+                        if fv is None:
+                            return node
+                        cands = [
+                            pn
+                            for pn, pfv in _pfloats
+                            if pfv is not None
+                            and not _is_round_tick(pn)
+                            and len(pn) == len(s)
+                            and pn.endswith("%") == s.endswith("%")
+                            and _edit_dist(s, pn) == 1
+                            and abs(pfv - fv) <= max(1.0, abs(fv) * 0.12)
+                        ]
+                        if len(set(cands)) == 1:
+                            total_calibrated += 1
                             changed = True
-                            break
+                            return cands[0]
+                    return node
+
+                values = snap_direct(chart_obj["values"])
+                chart_obj["values"] = values
+
+                # Normalize to flat series list (supports flat, multi-series, AND nested multi-panel values!)
+                series_maps: list[dict[str, Any]] = []
+                if all(isinstance(v, dict) and all(not isinstance(sv, dict) for sv in v.values()) for v in values.values()):
+                    series_maps = [v for v in values.values() if isinstance(v, dict)]
+                elif all(not isinstance(v, dict) for v in values.values()):
+                    series_maps = [values]
+                else:
+                    for pv in values.values():
+                        if isinstance(pv, dict):
+                            for sv in pv.values():
+                                if isinstance(sv, dict) and all(not isinstance(x, dict) for x in sv.values()):
+                                    series_maps.append(sv)
+
+                def _is_collapsed_mode_series(vals_s: list[str]) -> bool:
+                    if len(vals_s) < 5:
+                        return False
+                    if len(set(vals_s)) <= 2:
+                        return True
+                    top_cnt = Counter(vals_s).most_common(1)[0][1]
+                    return len(vals_s) >= 8 and (top_cnt / len(vals_s)) >= 0.80
+
+                def _norm_lbl_num(s: str) -> str:
+                    return (
+                        s.strip()
+                        .replace("\u2212", "-")
+                        .replace("\u2013", "-")
+                        .replace(",", "")
+                        .rstrip("%")
+                        .lstrip("$€£¥")
+                    )
+
+                int_lbl_set = frozenset(_norm_lbl_num(s) for s in (interior_nums + char_reconstructed_nums) if s)
+                axis_tick_set = frozenset(_norm_lbl_num(s) for s in axis_tick_nums if s)
+                # Non-tick distinctive printed labels (decimal or >=2 digits, never matching an axis tick value)
+                distinct_printed_lbls = frozenset(
+                    t
+                    for t in int_lbl_set
+                    if t not in axis_tick_set and ("." in t or len(t.lstrip("+-")) >= 2)
+                )
+
+                def _series_has_printed_labels(
+                    smap: dict[str, Any],
+                    _int_set: frozenset[str] = int_lbl_set,
+                ) -> bool:
+                    vals_s = [str(v).strip() for v in smap.values() if str(v).strip()]
+                    if not vals_s:
+                        return True
+                    # A collapsed mode-stuck VLM series (e.g. "100" repeated >=80% of 25 points) is NEVER printed labels!
+                    if _is_collapsed_mode_series(vals_s):
+                        return False
+                    hits = sum(1 for s in vals_s if _norm_lbl_num(s) in _int_set)
+                    return (hits / len(vals_s)) >= 0.42
+
+                def _is_point_printed_locked(orig_s: str, _dset: frozenset[str] = distinct_printed_lbls) -> bool:
+                    return _norm_lbl_num(orig_s) in _dset
+
+                unlabeled = [smap for smap in series_maps if not _series_has_printed_labels(smap)]
+
+                # 3) Universal ISO-32000 Vector Calibration (Two-Pass: Exact + Shared-X-Grid + Dual-Axis Elimination)
+                if unlabeled and (y_axes or x_axis is not None):
+                    cands = _extract_vector_candidates(ir, rb, y_axes, x_axis)
+                    used_cand_idxs: set[int] = set()
+                    used_val_sigs: set[tuple[float, ...]] = set()
+                    matched_series_ids: set[int] = set()
+                    matched_axes_used: set[str] = set()
+                    shared_x_by_len: dict[int, list[float]] = {}
+
+                    def _val_sig(mp: dict[str, float]) -> tuple[float, ...]:
+                        return tuple(round(v, 2) for v in mp.values())
+
+                    # Pass 3a: Exact / direct X-tick matches (also learns shared exact X-grid for combo charts!)
+                    for si, smap in enumerate(unlabeled):
+                        scored: list[tuple[float, int, dict[str, float], _VectorCandidate]] = []
+                        for ci, cand in enumerate(cands):
+                            if ci in used_cand_idxs:
+                                continue
+                            ok, loss, mapping = _match_candidate_to_series(smap, cand, c_words, rb)
+                            if ok and _val_sig(mapping) not in used_val_sigs:
+                                scored.append((loss, ci, mapping, cand))
+                        if not scored:
+                            continue
+                        scored.sort(key=lambda t: t[0])
+                        best_loss, best_ci, best_map, best_cand = scored[0]
+                        if len(scored) >= 2:
+                            sec_loss, _, sec_map, _ = scored[1]
+                            if (sec_loss - best_loss) < 0.020:
+                                diffs = [abs(best_map[k] - sec_map[k]) for k in best_map if k in sec_map]
+                                if diffs and (sum(diffs) / len(diffs)) > 0.025 * best_cand.axis.val_span:
+                                    continue
+                        # Cross-series ownership guard: reject if best_map is strictly much closer to another series in the same chart!
+                        stolen = False
+                        my_errs = [abs(best_map[k] - (_parse_num(str(smap[k])) or 0.0)) for k in best_map if _parse_num(str(smap[k])) is not None]
+                        my_med = float(np.median(my_errs)) if my_errs else 1e9
+                        if my_med > 1e-6:
+                            for other_smap in series_maps:
+                                if other_smap is smap:
+                                    continue
+                                oth_errs = [abs(best_map[k] - (_parse_num(str(other_smap[k])) or 0.0)) for k in best_map if k in other_smap and _parse_num(str(other_smap[k])) is not None]
+                                if len(oth_errs) >= max(3, int(len(best_map) * 0.7)):
+                                    if float(np.median(oth_errs)) < 0.55 * my_med:
+                                        stolen = True
+                                        break
+                        if stolen:
+                            continue
+                        if len(best_cand.coords) == len(smap) and best_cand.axis.orientation == "y":
+                            shared_x_by_len[len(smap)] = list(best_cand.coords)
+                        matched_series_ids.add(si)
+                        matched_axes_used.add(best_cand.axis.side)
+                        used_cand_idxs.add(best_ci)
+                        used_val_sigs.add(_val_sig(best_map))
+                        updated = 0
+                        for k, gval in best_map.items():
+                            orig_s = str(smap[k]).strip()
+                            if _is_point_printed_locked(orig_s):
+                                continue
+                            fmt = _format_calibrated_value(gval, orig_s, axis_span=best_cand.axis.val_span)
+                            if fmt != orig_s:
+                                smap[k] = fmt
+                                updated += 1
+                        if updated > 0:
+                            total_calibrated += updated
+                            changed = True
+
+                    # Pass 3b: Retry remaining unmatched series using learned shared X-grid from Pass 3a!
+                    for si, smap in enumerate(unlabeled):
+                        if si in matched_series_ids:
+                            continue
+                        sgrid = shared_x_by_len.get(len(smap))
+                        if sgrid is None:
+                            continue
+                        scored = []
+                        for ci, cand in enumerate(cands):
+                            if ci in used_cand_idxs:
+                                continue
+                            ok, loss, mapping = _match_candidate_to_series(smap, cand, c_words, rb, shared_cat_xs=sgrid)
+                            if ok and _val_sig(mapping) not in used_val_sigs:
+                                scored.append((loss, ci, mapping, cand))
+                        if not scored:
+                            continue
+                        scored.sort(key=lambda t: t[0])
+                        _, best_ci, best_map, best_cand = scored[0]
+                        matched_series_ids.add(si)
+                        matched_axes_used.add(best_cand.axis.side)
+                        used_cand_idxs.add(best_ci)
+                        used_val_sigs.add(_val_sig(best_map))
+                        updated = 0
+                        for k, gval in best_map.items():
+                            orig_s = str(smap[k]).strip()
+                            if _is_point_printed_locked(orig_s):
+                                continue
+                            fmt = _format_calibrated_value(gval, orig_s, axis_span=best_cand.axis.val_span)
+                            if fmt != orig_s:
+                                smap[k] = fmt
+                                updated += 1
+                        if updated > 0:
+                            total_calibrated += updated
+                            changed = True
+
+                    # Pass 3b-area: Unique Stacked-Area Companion Pairing!
+                    # When Pass 3a matched a filled `area` base layer on `ax` (exact N X-coords), and there is
+                    # a stacked-diff `area` candidate on the same axis & exact N X-coords whose median span
+                    # distance to a remaining unmatched series is <= 0.08 (with >= 60% of points within 0.12*span),
+                    # pair them cleanly (handles stacked upper bands where VLM misreads 1-2 peak heights!).
+                    matched_area_axes = {
+                        cands[ci].axis.side for ci in used_cand_idxs if cands[ci].kind == "area"
+                    }
+                    if matched_area_axes:
+                        for si, smap in enumerate(unlabeled):
+                            if si in matched_series_ids:
+                                continue
+                            keys = list(smap.keys())
+                            vnums = [_parse_num(str(smap[k])) for k in keys]
+                            if len(keys) < 4 or any(v is None for v in vnums):
+                                continue
+                            vf = np.array([float(v) for v in vnums if v is not None], dtype=np.float64)
+                            area_scored: list[tuple[float, int, _VectorCandidate]] = []
+                            for ci, cand in enumerate(cands):
+                                if ci in used_cand_idxs or cand.kind != "area" or len(cand.values) != len(keys):
+                                    continue
+                                if cand.axis.side not in matched_area_axes:
+                                    continue
+                                gv = np.array(cand.values, dtype=np.float64)
+                                errs = np.abs(gv - vf) / max(1e-6, cand.axis.val_span)
+                                med_s = float(np.median(errs))
+                                in_frac = float(np.mean(errs <= 0.12))
+                                corr = float(np.corrcoef(vf, gv)[0, 1]) if (np.std(vf) > 1e-6 and np.std(gv) > 1e-6) else 0.0
+                                if med_s <= 0.08 and in_frac >= 0.60 and corr >= 0.40:
+                                    area_scored.append((med_s + 0.1 * (1.0 - corr), ci, cand))
+                            if len(area_scored) == 1:
+                                _, best_ci, best_cand = area_scored[0]
+                                matched_series_ids.add(si)
+                                matched_axes_used.add(best_cand.axis.side)
+                                used_cand_idxs.add(best_ci)
+                                for k, gval in zip(keys, best_cand.values, strict=True):
+                                    orig_s = str(smap[k]).strip()
+                                    fmt = _format_calibrated_value(gval, orig_s, axis_span=best_cand.axis.val_span)
+                                    if fmt != orig_s:
+                                        smap[k] = fmt
+                                        total_calibrated += 1
+                                        changed = True
+
+                    # Pass 3c: Unique Dual-Axis Bipartite Elimination (rescues degenerate mode-stuck VLM reads!)
+                    # Fires ONLY when: both Y_LEFT & Y_RIGHT exist, ONE series remains unmatched, ONE axis remains unused,
+                    # that remaining series has collapsed/mode-dominated VLM values, AND there is a unique
+                    # unused polyline OR vbar/marker candidate on that unused axis with >= 85% category X-coords!
+                    rem_series = [(si, unlabeled[si]) for si in range(len(unlabeled)) if si not in matched_series_ids]
+                    if y_left is not None and y_right is not None and len(rem_series) == 1 and len(matched_axes_used) == 1:
+                        _, smap = rem_series[0]
+                        unused_ax = y_right if "left" in matched_axes_used else y_left
+                        keys = list(smap.keys())
+                        vlm_strs = [str(smap[k]).strip() for k in keys]
+                        vlm_nums = [_parse_num(s) for s in vlm_strs]
+                        if len(keys) >= 5 and all(v is not None for v in vlm_nums):
+                            vf = [float(v) for v in vlm_nums if v is not None]
+                            used_ax = y_left if "left" in matched_axes_used else y_right
+                            is_collapsed_const = _is_collapsed_mode_series(vlm_strs) or (
+                                float(np.std(vf)) <= max(0.02 * unused_ax.val_span, 0.02 * used_ax.val_span)
+                            )
+                            if is_collapsed_const:
+                                cat_xs = _locate_category_coords(keys, c_words, rb, "y")
+                                valid_xs = [(idx, cx) for idx, cx in enumerate(cat_xs) if cx is not None]
+                                if len(valid_xs) >= int(len(keys) * 0.85) and all(
+                                    valid_xs[i][1] < valid_xs[i + 1][1] for i in range(len(valid_xs) - 1)
+                                ):
+                                    known_i = np.array([t[0] for t in valid_xs], dtype=np.float64)
+                                    known_x = np.array([t[1] for t in valid_xs], dtype=np.float64)
+                                    txs = np.interp(np.arange(len(keys), dtype=np.float64), known_i, known_x)
+
+                                    # Option 1: Unique unused polyline on unused_ax
+                                    poly_cands = [
+                                        c for ci, c in enumerate(cands)
+                                        if ci not in used_cand_idxs
+                                        and c.kind == "polyline"
+                                        and c.axis is unused_ax
+                                        and len(c.values) >= len(keys)
+                                    ]
+                                    if len(poly_cands) == 1:
+                                        pc = poly_cands[0]
+                                        gvals = np.interp(txs, np.array(pc.coords, dtype=np.float64), np.array(pc.values, dtype=np.float64))
+                                        for k, gv in zip(keys, gvals, strict=True):
+                                            orig_s = str(smap[k]).strip()
+                                            fmt = _format_calibrated_value(float(gv), orig_s, axis_span=unused_ax.val_span)
+                                            if fmt != orig_s:
+                                                smap[k] = fmt
+                                                total_calibrated += 1
+                                                changed = True
+                                    else:
+                                        # Option 2: Unique unused vbar/marker on unused_ax (with zero imputation at empty ticks!)
+                                        bar_cands = [
+                                            c for ci, c in enumerate(cands)
+                                            if ci not in used_cand_idxs
+                                            and c.kind in ("vbar", "marker")
+                                            and c.axis is unused_ax
+                                            and 3 <= len(c.values) <= len(keys)
+                                        ]
+                                        # Prefer vbar if unique vbar exists
+                                        vbar_only = [c for c in bar_cands if c.kind == "vbar"]
+                                        chosen_list = vbar_only if len(vbar_only) == 1 else bar_cands
+                                        if len(chosen_list) == 1:
+                                            bc = chosen_list[0]
+                                            step_x = float(np.median(np.diff(txs))) if len(txs) >= 2 else 15.0
+                                            used_bi: set[int] = set()
+                                            for ki, k in enumerate(keys):
+                                                tx = float(txs[ki])
+                                                bi = min(range(len(bc.coords)), key=lambda idx: abs(bc.coords[idx] - tx))
+                                                if abs(bc.coords[bi] - tx) <= max(4.5, 0.45 * step_x) and bi not in used_bi:
+                                                    used_bi.add(bi)
+                                                    gv = float(bc.values[bi])
+                                                elif unused_ax.min_val <= 0.0 <= unused_ax.max_val:
+                                                    gv = 0.0
+                                                else:
+                                                    continue
+                                                orig_s = str(smap[k]).strip()
+                                                fmt = _format_calibrated_value(gv, orig_s, axis_span=unused_ax.val_span)
+                                                if fmt != orig_s:
+                                                    smap[k] = fmt
+                                                    total_calibrated += 1
+                                                    changed = True
+
+                    # Pass 3d: Transposed Stacked-Bar Matrix Calibration!
+                    # Handles stacked charts where VLM encoded `{bar_period: {stacked_segment: val}}`
+                    # so each vector stacked-bar color corresponds to a column slice across `series_maps`!
+                    if (
+                        len(series_maps) >= 3
+                        and len(matched_series_ids) == 0
+                        and isinstance(values, dict)
+                        and len(values) == len(series_maps)
+                        and all(
+                            isinstance(v, dict) and all(not isinstance(sv, dict) for sv in v.values())
+                            for v in values.values()
+                        )
+                    ):
+                        s_keys = list(values.keys())
+                        first_subkeys = list(series_maps[0].keys())
+                        if len(first_subkeys) >= 3 and all(list(values[sk].keys()) == first_subkeys for sk in s_keys[1:]):
+                            bar_cands = [
+                                (ci, c)
+                                for ci, c in enumerate(cands)
+                                if ci not in used_cand_idxs
+                                and c.kind in ("hbar", "hbar_stacked", "vbar", "vbar_stacked")
+                                and len(c.values) == len(s_keys)
+                            ]
+                            if bar_cands:
+                                used_t_cands: set[int] = set()
+                                for sub_k in first_subkeys:
+                                    # Build transposed slice {s_key: values[s_key][sub_k]}
+                                    t_slice = {sk: values[sk][sub_k] for sk in s_keys}
+                                    t_scored: list[tuple[float, int, dict[str, float], _VectorCandidate]] = []
+                                    for ci, cand in bar_cands:
+                                        if ci in used_t_cands:
+                                            continue
+                                        ok, loss, mapping = _match_candidate_to_series(t_slice, cand, c_words, rb)
+                                        if ok:
+                                            t_scored.append((loss, ci, mapping, cand))
+                                    if not t_scored:
+                                        continue
+                                    t_scored.sort(key=lambda t: t[0])
+                                    best_loss, best_ci, best_map, best_cand = t_scored[0]
+                                    if len(t_scored) >= 2 and (t_scored[1][0] - best_loss) < 0.008:
+                                        continue
+                                    used_t_cands.add(best_ci)
+                                    for sk, gval in best_map.items():
+                                        orig_s = str(values[sk][sub_k]).strip()
+                                        fmt = _format_calibrated_value(gval, orig_s, axis_span=best_cand.axis.val_span)
+                                        if fmt != orig_s:
+                                            values[sk][sub_k] = fmt
+                                            total_calibrated += 1
+                                            changed = True
 
         if changed:
-            chart_obj["values"] = values
             reg["chart_json"] = chart_obj
             reg["chart_markdown"] = chart_json_to_html_markdown(chart_obj)
 
+    total_calibrated += ground_chart_titles_from_adjacent_figure_title(regions)
     return total_calibrated
+
+
+def ground_chart_titles_from_adjacent_figure_title(regions: list[dict[str, Any]]) -> int:
+    """Populate missing chart `title` from an immediately adjacent `figure_title` region."""
+    fig_titles: list[tuple[list[float], str]] = []
+    for r in regions:
+        if str(r.get("category") or "").lower() != "figure_title":
+            continue
+        bb = r.get("bbox")
+        raw_t = re.sub(r"<[^>]+>", "", str(r.get("content") or ""))
+        txt = re.sub(r"^#{1,6}\s*", "", raw_t.strip()).strip("*_~ ")
+        if isinstance(bb, (list, tuple)) and len(bb) == 4 and 4 <= len(txt) <= 220:
+            fig_titles.append(([float(v) for v in bb], txt))
+    if not fig_titles:
+        return 0
+
+    updated = 0
+    for r in regions:
+        chart_obj = r.get("chart_json")
+        if not isinstance(chart_obj, dict):
+            continue
+        cur_t = str(chart_obj.get("title") or "").strip()
+        if cur_t and cur_t.lower() not in ("none", "null", "n/a", "untitled"):
+            continue
+        bb = r.get("bbox")
+        if not isinstance(bb, (list, tuple)) or len(bb) != 4:
+            continue
+        cx0, cy0, cx1, cy1 = (float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3]))
+        best_txt: str | None = None
+        best_dist = 85.0
+        for fbb, ftxt in fig_titles:
+            fx0, fy0, fx1, fy1 = fbb
+            x_ov = min(cx1, fx1) - max(cx0, fx0)
+            min_w = max(1.0, min(cx1 - cx0, fx1 - fx0))
+            if x_ov < 0.25 * min_w:
+                continue
+            # Immediately above (preferred) or immediately below
+            if fy1 <= cy0 + 18.0 and (cy0 - fy1) < best_dist:
+                best_dist = max(0.0, cy0 - fy1)
+                best_txt = ftxt
+            elif fy0 >= cy1 - 12.0 and (fy0 - cy1) + 15.0 < best_dist:
+                best_dist = max(0.0, fy0 - cy1) + 15.0
+                best_txt = ftxt
+        if best_txt:
+            chart_obj["title"] = best_txt
+            r["chart_json"] = chart_obj
+            r["chart_markdown"] = chart_json_to_html_markdown(chart_obj)
+            updated += 1
+    return updated
+
+
+def score_chart_vector_lock(
+    chart_obj: dict[str, Any],
+    bbox: tuple[float, float, float, float],
+    ir: PdfPageIR | None,
+) -> tuple[dict[str, Any], int, int, bool]:
+    """Return `(calibrated_obj_copy, matched_points, matched_series, has_vector_axes)` using pure `PdfPageIR`."""
+    import copy
+
+    obj_cp = copy.deepcopy(chart_obj)
+    if ir is None or not ir.is_digital_pdf or not ir.words or not isinstance(obj_cp.get("values"), dict):
+        return obj_cp, 0, 0, False
+    c_words = [w for w in ir.words if _box_contains_center(bbox, w.bbox, pad=18.0)]
+    if not c_words:
+        return obj_cp, 0, 0, False
+    y_left, y_right, x_axis = _detect_dual_axes_norm(ir.words, ir, bbox)
+    y_axes = [ax for ax in (y_left, y_right) if ax is not None]
+    if not y_axes and x_axis is None:
+        return obj_cp, 0, 0, False
+    cands = _extract_vector_candidates(ir, bbox, y_axes, x_axis)
+    if not cands:
+        return obj_cp, 0, 0, False
+
+    values = obj_cp["values"]
+    series_maps: list[dict[str, Any]] = []
+    if all(isinstance(v, dict) and all(not isinstance(sv, dict) for sv in v.values()) for v in values.values()):
+        series_maps = [v for v in values.values() if isinstance(v, dict)]
+    elif all(not isinstance(v, dict) for v in values.values()):
+        series_maps = [values]
+    else:
+        for pv in values.values():
+            if isinstance(pv, dict):
+                for sv in pv.values():
+                    if isinstance(sv, dict) and all(not isinstance(x, dict) for x in sv.values()):
+                        series_maps.append(sv)
+
+    used_cands: set[int] = set()
+    matched_pts = 0
+    matched_ser = 0
+    for smap in series_maps:
+        scored: list[tuple[float, int, dict[str, float], _VectorCandidate]] = []
+        for ci, cand in enumerate(cands):
+            if ci in used_cands:
+                continue
+            ok, loss, mapping = _match_candidate_to_series(smap, cand, c_words, bbox)
+            if ok:
+                scored.append((loss, ci, mapping, cand))
+        if not scored:
+            continue
+        scored.sort(key=lambda t: t[0])
+        _, best_ci, best_map, best_cand = scored[0]
+        used_cands.add(best_ci)
+        matched_ser += 1
+        matched_pts += len(best_map)
+        for k, gval in best_map.items():
+            orig_s = str(smap[k]).strip()
+            smap[k] = _format_calibrated_value(gval, orig_s, axis_span=best_cand.axis.val_span)
+    return obj_cp, matched_pts, matched_ser, True

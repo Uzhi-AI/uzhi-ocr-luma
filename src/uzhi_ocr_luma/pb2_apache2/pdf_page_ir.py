@@ -15,6 +15,7 @@ Zero PyMuPDF (`fitz`) or GPL/AGPL dependencies.
 from __future__ import annotations
 
 import ctypes
+import re as _re
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,7 +35,9 @@ except Exception:  # pragma: no cover - runtime PDFium dependency
 _PDFIUM_LOCK = threading.Lock()
 
 # PDFium constants (Apache-2.0 PDFium headers)
+_FPDF_PAGEOBJ_TEXT = 1
 _FPDF_PAGEOBJ_PATH = 2
+_FPDF_PAGEOBJ_IMAGE = 3
 _FPDF_PAGEOBJ_FORM = 5
 _FPDF_SEGMENT_LINETO = 0
 _FPDF_SEGMENT_BEZIERTO = 1
@@ -47,6 +50,33 @@ _FPDF_FORMFIELD_COMBOBOX = 4
 _FPDF_FORMFIELD_LISTBOX = 5
 _FPDF_FORMFIELD_TEXTFIELD = 6
 
+_BULLET_MARKER_CHARS = frozenset("•▪■□●○◦◆◇►▸‣⁃–—-*·✓✔☑☐➢➤➔→")
+
+
+@dataclass(frozen=True)
+class PdfChar:
+    ch: str
+    bbox: tuple[float, float, float, float]  # tight ink normalized [0, 1000) top-down
+    baseline_y: float = 0.0
+    font_size_norm: float = 0.0
+    font_size: float = 0.0
+    font_name: str = ""
+    is_bold: bool = False
+    is_italic: bool = False
+    is_horiz: bool = True
+    is_light: bool = False
+
+
+@dataclass(frozen=True)
+class PdfMarker:
+    text: str
+    bbox: tuple[float, float, float, float]  # normalized [0, 1000) top-down
+
+
+@dataclass(frozen=True)
+class PdfImageBox:
+    bbox: tuple[float, float, float, float]  # normalized [0, 1000) top-down
+
 
 @dataclass(frozen=True)
 class PdfWord:
@@ -57,6 +87,11 @@ class PdfWord:
     font_name: str = ""
     is_bold: bool = False
     is_italic: bool = False
+    baseline_y: float = 0.0
+    font_size_norm: float = 0.0
+    is_horiz: bool = True
+    is_light: bool = False
+    ink_bbox: tuple[float, float, float, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -67,6 +102,7 @@ class PdfLine:
     font_size: float = 0.0
     is_bold: bool = False
     is_italic: bool = False
+    chars: tuple[PdfChar, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -77,6 +113,9 @@ class PdfSegment:
     y1: float
     thickness: float
     color: tuple[int, int, int] = (0, 0, 0)
+    seqno: int = 0
+    is_dashed: bool = False
+    is_white: bool = False
 
 
 @dataclass(frozen=True)
@@ -89,6 +128,7 @@ class PdfRect:
     stroked: bool = False
     fill_color: tuple[int, int, int] | None = None
     stroke_color: tuple[int, int, int] | None = None
+    seqno: int = 0
 
     @property
     def width(self) -> float:
@@ -106,6 +146,8 @@ class PdfPolyline:
     fill_color: tuple[int, int, int] | None = None
     filled: bool = False
     stroked: bool = False
+    is_dashed: bool = False
+    stroke_width_pt: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -131,6 +173,10 @@ class PdfPageIR:
     polylines: list[PdfPolyline] = field(default_factory=list)
     widgets: list[PdfFormWidget] = field(default_factory=list)
     median_font_size: float = 0.0
+    markers: list[PdfMarker] = field(default_factory=list)
+    images: list[PdfImageBox] = field(default_factory=list)
+    white_masks: list[tuple[int, float, float, float, float]] = field(default_factory=list)
+    tounicode_clean: bool = True
 
 
 def render_pdf_page_rgb(
@@ -284,6 +330,28 @@ def _is_garbled_text(text: str) -> bool:
     return False
 
 
+_ITAL_FONT_NAME_RE = _re.compile(
+    r"(?:italic|oblique|slant|ital\b|[-_]it\b|[-_]it(?=[0-9]|mt$|ps$|std$|pro$)|boldit|cmti)"
+)
+_MOJI_INTRA_RE = _re.compile(r'[A-Za-z\u00c0-\u024f][!%"#$][A-Za-z\u00c0-\u024f]')
+_OVERSTRIKE_DIAC_RE = _re.compile(r"[A-Za-z][\u00af\u00b4\u00a8\u02c6\u02dc\u02c7\u02d8\u02d9\u02da\u02db\u02dd][A-Za-z]")
+
+
+def _is_tounicode_clean(text: str) -> bool:
+    """ISO-32000 /ToUnicode integrity check preventing legacy Type1 mojibake from corrupting VLM text."""
+    s = " ".join(text.split())
+    if len(s) < 20:
+        return True
+    bad = sum(1 for ch in s if ch == "\ufffd" or (0xE000 <= ord(ch) <= 0xF8FF))
+    if bad / len(s) >= 0.015:
+        return False
+    if len(_OVERSTRIKE_DIAC_RE.findall(s)) >= 3:
+        return False
+    if len(_MOJI_INTRA_RE.findall(s)) >= 3:
+        return False
+    return True
+
+
 def _get_font_info(textpage_raw: Any, char_idx: int) -> tuple[str, int, float, bool, bool]:
     size = float(pdfium_c.FPDFText_GetFontSize(textpage_raw, char_idx))
     weight = int(pdfium_c.FPDFText_GetFontWeight(textpage_raw, char_idx))
@@ -295,39 +363,79 @@ def _get_font_info(textpage_raw: Any, char_idx: int) -> tuple[str, int, float, b
         pdfium_c.FPDFText_GetFontInfo(textpage_raw, char_idx, buf, nbytes, ctypes.byref(flags))
         name = buf.value.decode("utf-8", errors="ignore")
     lname = name.lower()
-    is_bold = (weight >= 600) or ("bold" in lname) or ("black" in lname) or ("heavy" in lname) or bool(flags.value & (1 << 18))
-    is_italic = ("italic" in lname) or ("oblique" in lname) or bool(flags.value & (1 << 6))
+    is_bold = (
+        (weight >= 600)
+        or ("bold" in lname)
+        or ("black" in lname)
+        or ("heavy" in lname)
+        or ("semibold" in lname)
+        or ("demibold" in lname)
+        or bool(flags.value & (1 << 18))
+    )
+    is_italic = bool(_ITAL_FONT_NAME_RE.search(lname)) or bool(flags.value & (1 << 6))
     return name, weight, size, is_bold, is_italic
+
+
+def _clamp_visual_ink_y(
+    y0: float,
+    y1: float,
+    baseline_y: float,
+    fs_norm: float,
+    *,
+    ascent_ratio: float = 0.94,
+    descent_ratio: float = 0.28,
+) -> tuple[float, float]:
+    """Clamp bloated font `/FontBBox` vertical extents to baseline-anchored typographic ink bounds."""
+    if fs_norm <= 0.5 or baseline_y <= 0.0:
+        return y0, y1
+    iy0 = max(y0, baseline_y - ascent_ratio * fs_norm)
+    iy1 = min(y1, baseline_y + descent_ratio * fs_norm)
+    if iy1 <= iy0 + 0.2:
+        return y0, y1
+    return round(iy0, 2), round(iy1, 2)
 
 
 def _extract_words_and_lines(
     page: pdfium.PdfPage,
-) -> tuple[list[PdfWord], list[PdfLine], bool]:
-    """Extract PDFium characters grouped into words and reading lines with font attributes."""
+) -> tuple[list[PdfWord], list[PdfLine], list[PdfMarker], bool, bool]:
+    """Extract PDFium characters grouped into words, bullet markers, and reading lines with baseline metrics."""
     tp = page.get_textpage()
     try:
         tp_raw = tp.raw
         n_chars = int(pdfium_c.FPDFText_CountChars(tp_raw))
         if n_chars <= 0:
-            return [], [], False
+            return [], [], [], False, True
 
         full_text = tp.get_text_bounded() or ""
         garbled = _is_garbled_text(full_text)
+        tu_clean = _is_tounicode_clean(full_text)
+
+        w_pt, h_pt = page.get_size()
+        disp_h_pt = max(1.0, float(h_pt))
 
         words: list[PdfWord] = []
+        markers: list[PdfMarker] = []
+        all_chars: list[PdfChar] = []
+
         cur_chars: list[str] = []
         cur_boxes: list[tuple[float, float, float, float]] = []
+        cur_ink_boxes: list[tuple[float, float, float, float]] = []
         cur_sizes: list[float] = []
+        cur_fs_norms: list[float] = []
+        cur_baselines: list[float] = []
         cur_weights: list[int] = []
         cur_bold = 0
         cur_italic = 0
+        cur_horiz = 0
+        cur_light = 0
         cur_font = ""
 
         def flush_word() -> None:
-            nonlocal cur_chars, cur_boxes, cur_sizes, cur_weights, cur_bold, cur_italic, cur_font
+            nonlocal cur_chars, cur_boxes, cur_ink_boxes, cur_sizes, cur_fs_norms, cur_baselines
+            nonlocal cur_weights, cur_bold, cur_italic, cur_horiz, cur_light, cur_font
             if not cur_chars or not cur_boxes:
-                cur_chars, cur_boxes, cur_sizes, cur_weights = [], [], [], []
-                cur_bold = cur_italic = 0
+                cur_chars, cur_boxes, cur_ink_boxes, cur_sizes, cur_fs_norms, cur_baselines, cur_weights = [], [], [], [], [], [], []
+                cur_bold = cur_italic = cur_horiz = cur_light = 0
                 cur_font = ""
                 return
             wtext = "".join(cur_chars).strip()
@@ -336,8 +444,16 @@ def _extract_words_and_lines(
                 y0 = min(b[1] for b in cur_boxes)
                 x1 = max(b[2] for b in cur_boxes)
                 y1 = max(b[3] for b in cur_boxes)
+                ix0 = min(b[0] for b in cur_ink_boxes)
+                iy0 = min(b[1] for b in cur_ink_boxes)
+                ix1 = max(b[2] for b in cur_ink_boxes)
+                iy1 = max(b[3] for b in cur_ink_boxes)
                 msize = float(np.median(cur_sizes)) if cur_sizes else 0.0
+                mfsn = float(np.median(cur_fs_norms)) if cur_fs_norms else 0.0
+                mbase = float(np.median(cur_baselines)) if cur_baselines else 0.0
                 mwt = int(np.median(cur_weights)) if cur_weights else 400
+                n_c = len(cur_chars)
+                ink_b = (round(ix0, 2), round(iy0, 2), round(ix1, 2), round(iy1, 2))
                 words.append(
                     PdfWord(
                         text=wtext,
@@ -345,20 +461,37 @@ def _extract_words_and_lines(
                         font_size=round(msize, 2),
                         font_weight=mwt,
                         font_name=cur_font,
-                        is_bold=(cur_bold * 2 >= len(cur_chars)),
-                        is_italic=(cur_italic * 2 >= len(cur_chars)),
+                        is_bold=(cur_bold * 2 >= n_c),
+                        is_italic=(cur_italic * 2 >= n_c),
+                        baseline_y=round(mbase, 2),
+                        font_size_norm=round(mfsn, 2),
+                        is_horiz=(cur_horiz * 2 >= n_c),
+                        is_light=(cur_light * 2 >= n_c),
+                        ink_bbox=ink_b,
                     )
                 )
-            cur_chars, cur_boxes, cur_sizes, cur_weights = [], [], [], []
-            cur_bold = cur_italic = 0
+                if not any(ch.isalnum() for ch in wtext) and (
+                    any(ch in _BULLET_MARKER_CHARS for ch in wtext) or len(wtext) <= 3
+                ):
+                    markers.append(PdfMarker(text=wtext, bbox=ink_b))
+            cur_chars, cur_boxes, cur_ink_boxes, cur_sizes, cur_fs_norms, cur_baselines, cur_weights = [], [], [], [], [], [], []
+            cur_bold = cur_italic = cur_horiz = cur_light = 0
             cur_font = ""
 
         left = ctypes.c_double()
         right = ctypes.c_double()
         bottom = ctypes.c_double()
         top = ctypes.c_double()
+        ox = ctypes.c_double()
+        oy = ctypes.c_double()
+        char_mat = pdfium_c.FS_MATRIX()
         loose_rect = pdfium_c.FS_RECTF()
         has_loose = hasattr(pdfium_c, "FPDFText_GetLooseCharBox")
+        has_origin = hasattr(pdfium_c, "FPDFText_GetCharOrigin")
+        has_angle = hasattr(pdfium_c, "FPDFText_GetCharAngle")
+        has_matrix = hasattr(pdfium_c, "FPDFText_GetMatrix")
+        has_fill_col = hasattr(pdfium_c, "FPDFText_GetFillColor")
+        cr, cg, cb_c, ca = ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint()
 
         prev_box: tuple[float, float, float, float] | None = None
         for i in range(n_chars):
@@ -372,38 +505,122 @@ def _extract_words_and_lines(
                 flush_word()
                 prev_box = None
                 continue
-            # Prefer LooseCharBox (full em-box height matching visual line boxes); fallback to tight CharBox
-            if has_loose and pdfium_c.FPDFText_GetLooseCharBox(tp_raw, i, ctypes.byref(loose_rect)):
-                nb = _box_pt_to_norm_page(page.raw, loose_rect.left, loose_rect.bottom, loose_rect.right, loose_rect.top)
-            else:
-                ok = pdfium_c.FPDFText_GetCharBox(
+            # Extract tight CharBox AND LooseCharBox (em-box matching PDFium/ISO-32000 glyph metrics)
+            has_tight = bool(
+                pdfium_c.FPDFText_GetCharBox(
                     tp_raw, i, ctypes.byref(left), ctypes.byref(right), ctypes.byref(bottom), ctypes.byref(top)
                 )
-                if not ok:
-                    continue
-                nb = _box_pt_to_norm_page(page.raw, left.value, bottom.value, right.value, top.value)
+            )
+            if has_loose and pdfium_c.FPDFText_GetLooseCharBox(tp_raw, i, ctypes.byref(loose_rect)):
+                em_box = _box_pt_to_norm_page(page.raw, loose_rect.left, loose_rect.bottom, loose_rect.right, loose_rect.top)
+            elif has_tight:
+                em_box = _box_pt_to_norm_page(page.raw, left.value, bottom.value, right.value, top.value)
+            else:
+                continue
+            tight_box = (
+                _box_pt_to_norm_page(page.raw, left.value, bottom.value, right.value, top.value)
+                if has_tight
+                else em_box
+            )
+
+            fname, fwt, fsz_raw, is_b, is_i = _get_font_info(tp_raw, i)
+            # Apply text-rendering matrix scale (ISO-32000 `1 Tf` + `[S 0 0 S x y] Tm` PDFs!)
+            fsz = fsz_raw
+            if has_matrix and pdfium_c.FPDFText_GetMatrix(tp_raw, i, ctypes.byref(char_mat)):
+                mat_scale_y = (char_mat.c ** 2 + char_mat.d ** 2) ** 0.5
+                mat_scale_x = (char_mat.a ** 2 + char_mat.b ** 2) ** 0.5
+                mat_scale = mat_scale_y if mat_scale_y > 1e-4 else mat_scale_x
+                if mat_scale > 1e-4:
+                    # PDFium GetFontSize may already include matrix scale OR return raw Tf=1.0;
+                    # verify against rendered em_box height so we never double-scale!
+                    em_h_pt = max(0.0, (em_box[3] - em_box[1]) * disp_h_pt / 1000.0)
+                    cand_scaled = fsz_raw * mat_scale
+                    if em_h_pt > 1.5 and abs(cand_scaled - em_h_pt) < abs(fsz_raw - em_h_pt):
+                        fsz = cand_scaled
+
+            is_h = True
+            if has_angle:
+                ang = abs(float(pdfium_c.FPDFText_GetCharAngle(tp_raw, i)))
+                is_h = (ang <= 0.12) or (abs(ang - 6.283185) <= 0.12)
+
+            em_h_norm = max(1.0, em_box[3] - em_box[1])
+            base_y = 0.0
+            fs_norm = round(fsz * 1000.0 / disp_h_pt, 2) if fsz > 0.0 else em_h_norm
+            if has_origin and pdfium_c.FPDFText_GetCharOrigin(tp_raw, i, ctypes.byref(ox), ctypes.byref(oy)):
+                _, base_y = _pt_to_norm_page(page.raw, ox.value, oy.value)
+                if fsz > 0.5 and is_h:
+                    _, by_up = _pt_to_norm_page(page.raw, ox.value, oy.value + fsz)
+                    fs_d = abs(base_y - by_up)
+                    if fs_d > 0.5:
+                        fs_norm = round(fs_d, 2)
+            else:
+                base_y = round(em_box[3] - 0.2 * fs_norm, 2)
+
+            # Final sanity guard: rendered typographic font size cannot be < 45% of its own tight glyph height
+            tight_h_norm = max(0.5, tight_box[3] - tight_box[1])
+            if fs_norm < max(tight_h_norm * 0.90, em_h_norm * 0.42):
+                fs_norm = round(em_h_norm * 0.85, 2)
+                fsz = round(fs_norm * disp_h_pt / 1000.0, 2)
+
+            # Clamp bloated `/FontBBox` em-box vertically to baseline-anchored typographic ink bounds
+            # (never shrinks lowercase letters below em-box ascent/descent envelope)
+            if is_h:
+                iy0, iy1 = _clamp_visual_ink_y(em_box[1], em_box[3], base_y, fs_norm)
+                ink_box = (em_box[0], iy0, em_box[2], iy1)
+            else:
+                ink_box = em_box
+
+            is_light = False
+            if has_fill_col and pdfium_c.FPDFText_GetFillColor(
+                tp_raw, i, ctypes.byref(cr), ctypes.byref(cg), ctypes.byref(cb_c), ctypes.byref(ca)
+            ):
+                lum = 0.299 * cr.value + 0.587 * cg.value + 0.114 * cb_c.value
+                if lum >= 165.0:
+                    is_light = True
+
+            all_chars.append(
+                PdfChar(
+                    ch=ch,
+                    bbox=ink_box,
+                    baseline_y=round(base_y, 2),
+                    font_size_norm=fs_norm,
+                    font_size=round(fsz, 2),
+                    font_name=fname,
+                    is_bold=is_b,
+                    is_italic=is_i,
+                    is_horiz=is_h,
+                    is_light=is_light,
+                )
+            )
+
             # Split word if horizontal gap or line break is significant
             if prev_box is not None:
                 prev_h = max(2.0, prev_box[3] - prev_box[1])
-                y_diff = abs(((nb[1] + nb[3]) * 0.5) - ((prev_box[1] + prev_box[3]) * 0.5))
-                x_gap = nb[0] - prev_box[2]
+                y_diff = abs(((em_box[1] + em_box[3]) * 0.5) - ((prev_box[1] + prev_box[3]) * 0.5))
+                x_gap = em_box[0] - prev_box[2]
                 if y_diff > prev_h * 0.65 or x_gap > max(3.5, prev_h * 0.35) or x_gap < -prev_h * 1.5:
                     flush_word()
-            fname, fwt, fsz, is_b, is_i = _get_font_info(tp_raw, i)
             if not cur_font:
                 cur_font = fname
             cur_chars.append(ch)
-            cur_boxes.append(nb)
+            cur_boxes.append(em_box)
+            cur_ink_boxes.append(ink_box)
             cur_sizes.append(fsz)
+            cur_fs_norms.append(fs_norm)
+            cur_baselines.append(base_y)
             cur_weights.append(fwt)
             if is_b:
                 cur_bold += 1
             if is_i:
                 cur_italic += 1
-            prev_box = nb
+            if is_h:
+                cur_horiz += 1
+            if is_light:
+                cur_light += 1
+            prev_box = em_box
         flush_word()
 
-        # Group words into visual lines by vertical overlap
+        # Group words into visual lines by vertical overlap and attach character streams
         lines: list[PdfLine] = []
         if words:
             sorted_w = sorted(words, key=lambda w: (round((w.bbox[1] + w.bbox[3]) * 0.5, 1), w.bbox[0]))
@@ -421,6 +638,9 @@ def _extract_words_and_lines(
                         break
                 if not placed:
                     buckets.append([w])
+
+            # Index chars by vertical midpoint for fast line assignment
+            chars_by_y = sorted(all_chars, key=lambda c: (0.5 * (c.bbox[1] + c.bbox[3]), c.bbox[0]))
             for b in buckets:
                 b.sort(key=lambda w: w.bbox[0])
                 lx0 = min(w.bbox[0] for w in b)
@@ -428,9 +648,44 @@ def _extract_words_and_lines(
                 lx1 = max(w.bbox[2] for w in b)
                 ly1 = max(w.bbox[3] for w in b)
                 ltext = " ".join(w.text for w in b)
-                lsz = float(np.median([w.font_size for w in b if w.font_size > 0])) if any(w.font_size > 0 for w in b) else 0.0
+                lsz = (
+                    float(np.median([w.font_size for w in b if w.font_size > 0]))
+                    if any(w.font_size > 0 for w in b)
+                    else 0.0
+                )
                 lb = sum(len(w.text) for w in b if w.is_bold) * 2 >= max(1, sum(len(w.text) for w in b))
                 li = sum(len(w.text) for w in b if w.is_italic) * 2 >= max(1, sum(len(w.text) for w in b))
+                # Collect characters falling inside this line's y-band and x-span
+                lmid = 0.5 * (ly0 + ly1)
+                lh = max(3.0, ly1 - ly0)
+                raw_lc = [
+                    c
+                    for c in chars_by_y
+                    if abs(0.5 * (c.bbox[1] + c.bbox[3]) - lmid) <= lh * 0.60
+                    and (lx0 - 3.0) <= 0.5 * (c.bbox[0] + c.bbox[2]) <= (lx1 + 3.0)
+                ]
+                raw_lc.sort(key=lambda c: c.bbox[0])
+                # Insert synthetic spaces using word boundaries AND horizontal gap so large-font lines keep spaces!
+                word_starts = [w.bbox[0] for w in b]
+                lchars: list[PdfChar] = []
+                for idx_c, c in enumerate(raw_lc):
+                    if idx_c > 0:
+                        prev_c = raw_lc[idx_c - 1]
+                        gap = c.bbox[0] - prev_c.bbox[2]
+                        ref_fs = max(2.5, prev_c.font_size_norm or lh)
+                        crossed_word = any((prev_c.bbox[2] - 0.5) <= ws <= (c.bbox[0] + 0.5) for ws in word_starts[1:])
+                        if crossed_word or gap > max(1.2, ref_fs * 0.14):
+                            lchars.append(
+                                PdfChar(
+                                    ch=" ",
+                                    bbox=(prev_c.bbox[2], prev_c.bbox[1], c.bbox[0], prev_c.bbox[3]),
+                                    baseline_y=prev_c.baseline_y,
+                                    font_size_norm=prev_c.font_size_norm,
+                                    font_size=prev_c.font_size,
+                                    is_horiz=prev_c.is_horiz,
+                                )
+                            )
+                    lchars.append(c)
                 lines.append(
                     PdfLine(
                         text=ltext,
@@ -439,10 +694,11 @@ def _extract_words_and_lines(
                         font_size=round(lsz, 2),
                         is_bold=lb,
                         is_italic=li,
+                        chars=tuple(lchars),
                     )
                 )
             lines.sort(key=lambda ln: (ln.bbox[1], ln.bbox[0]))
-        return words, lines, garbled
+        return words, lines, markers, garbled, tu_clean
     finally:
         tp.close()
 
@@ -473,14 +729,41 @@ def _apply_matrix(
 
 def _extract_vector_paths(
     page_raw: Any,
-) -> tuple[list[PdfSegment], list[PdfSegment], list[PdfRect], list[PdfPolyline]]:
-    """Extract horizontal/vertical rules, rectangles, and polylines via Apache-2.0 PDFium."""
+) -> tuple[
+    list[PdfSegment],
+    list[PdfSegment],
+    list[PdfRect],
+    list[PdfPolyline],
+    list[PdfImageBox],
+    list[tuple[int, float, float, float, float]],
+]:
+    """Extract horizontal/vertical rules, rectangles, polylines, images, and white masks via Apache-2.0 PDFium."""
     h_lines: list[PdfSegment] = []
     v_lines: list[PdfSegment] = []
     rects: list[PdfRect] = []
     polylines: list[PdfPolyline] = []
+    images: list[PdfImageBox] = []
+    white_masks: list[tuple[int, float, float, float, float]] = []
+    seq_counter = 0
+
+    has_stroke_w = hasattr(pdfium_c, "FPDFPageObj_GetStrokeWidth")
+    has_dash_c = hasattr(pdfium_c, "FPDFPageObj_GetDashCount")
+    has_bounds = hasattr(pdfium_c, "FPDFPageObj_GetBounds")
+
+    def process_image_obj(obj: Any) -> None:
+        if not has_bounds:
+            return
+        l_f, b_f, r_f, t_f = ctypes.c_float(), ctypes.c_float(), ctypes.c_float(), ctypes.c_float()
+        if pdfium_c.FPDFPageObj_GetBounds(obj, ctypes.byref(l_f), ctypes.byref(b_f), ctypes.byref(r_f), ctypes.byref(t_f)):
+            nb = _box_pt_to_norm_page(page_raw, l_f.value, b_f.value, r_f.value, t_f.value)
+            if (nb[2] - nb[0]) >= 6.0 and (nb[3] - nb[1]) >= 6.0:
+                images.append(PdfImageBox(bbox=nb))
 
     def process_path_obj(obj: Any, parent_mat: tuple[float, float, float, float, float, float]) -> None:
+        nonlocal seq_counter
+        seq_counter += 1
+        seqno = seq_counter
+
         mat_s = pdfium_c.FS_MATRIX()
         if pdfium_c.FPDFPageObj_GetMatrix(obj, ctypes.byref(mat_s)):
             obj_mat = (mat_s.a, mat_s.b, mat_s.c, mat_s.d, mat_s.e, mat_s.f)
@@ -500,7 +783,9 @@ def _extract_vector_paths(
         sr, sg, sb, sa = ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint()
         fill_rgb: tuple[int, int, int] | None = None
         stroke_rgb: tuple[int, int, int] | None = None
+        fill_alpha = 255
         if filled and pdfium_c.FPDFPageObj_GetFillColor(obj, ctypes.byref(fr), ctypes.byref(fg), ctypes.byref(fb), ctypes.byref(fa)):
+            fill_alpha = int(fa.value)
             if fa.value > 10:
                 fill_rgb = (int(fr.value), int(fg.value), int(fb.value))
             else:
@@ -513,12 +798,27 @@ def _extract_vector_paths(
         if not filled and not stroked:
             return
 
+        stroke_w_pt = 1.0
+        if stroked and has_stroke_w:
+            sw_c = ctypes.c_float(1.0)
+            if pdfium_c.FPDFPageObj_GetStrokeWidth(obj, ctypes.byref(sw_c)) and sw_c.value > 0.0:
+                # Scale stroke width by CTM scale factor
+                ctm_scale = max(0.01, (ctm[0] ** 2 + ctm[1] ** 2) ** 0.5)
+                stroke_w_pt = float(sw_c.value) * ctm_scale
+        is_dashed = False
+        if stroked and has_dash_c:
+            dc = int(pdfium_c.FPDFPageObj_GetDashCount(obj))
+            if dc > 0:
+                is_dashed = True
+
         n_seg = int(pdfium_c.FPDFPath_CountSegments(obj))
         if n_seg <= 0 or n_seg > 4000:
             return
 
         subpaths: list[list[tuple[float, float]]] = []
+        has_bezier_sp: list[bool] = []
         cur: list[tuple[float, float]] = []
+        cur_bez = False
         px = ctypes.c_float()
         py = ctypes.c_float()
         for si in range(n_seg):
@@ -533,14 +833,31 @@ def _extract_vector_paths(
             if stype == _FPDF_SEGMENT_MOVETO:
                 if cur:
                     subpaths.append(cur)
+                    has_bezier_sp.append(cur_bez)
                 cur = [(round(nx, 2), round(ny, 2))]
+                cur_bez = False
             else:
+                if stype == _FPDF_SEGMENT_BEZIERTO:
+                    cur_bez = True
                 cur.append((round(nx, 2), round(ny, 2)))
         if cur:
             subpaths.append(cur)
+            has_bezier_sp.append(cur_bez)
 
         color = stroke_rgb or fill_rgb or (0, 0, 0)
-        for raw_sp in subpaths:
+        is_white_col = color[0] >= 240 and color[1] >= 240 and color[2] >= 240
+        is_white_fill = (
+            filled
+            and fill_rgb is not None
+            and fill_rgb[0] >= 240
+            and fill_rgb[1] >= 240
+            and fill_rgb[2] >= 240
+            and fill_alpha >= 235
+        )
+        # Skip thick stroke banners (> 3.5 pt) from thin text-rule extraction
+        thick_stroke_banner = stroked and (not filled) and stroke_w_pt > 3.5
+
+        for raw_sp, sp_has_bez in zip(subpaths, has_bezier_sp, strict=True):
             # Collapse consecutive duplicate vertices emitted by PDFium closed paths
             sp: list[tuple[float, float]] = [raw_sp[0]]
             for pt in raw_sp[1:]:
@@ -557,27 +874,119 @@ def _extract_vector_paths(
             bw, bh = x1 - x0, y1 - y0
             if bw < 0.2 and bh < 0.2:
                 continue
+
+            # Record opaque near-white filled masks for Painter's Algorithm Z-order occlusion
+            if is_white_fill and bh >= 6.0 and bw >= 6.0 and (bw < 960.0 or bh < 960.0):
+                white_masks.append((seqno, x0, y0, x1, y1))
+
             # Thin horizontal bar or horizontal stroke
-            if len(sp) == 2 and bh <= 1.8 and bw >= 4.0:
-                ym = round((y0 + y1) * 0.5, 2)
-                h_lines.append(PdfSegment(x0=x0, y0=ym, x1=x1, y1=ym, thickness=max(0.5, bh), color=color))
-            elif len(sp) == 2 and bw <= 1.8 and bh >= 4.0:
-                xm = round((x0 + x1) * 0.5, 2)
-                v_lines.append(PdfSegment(x0=xm, y0=y0, x1=xm, y1=y1, thickness=max(0.5, bw), color=color))
+            if len(sp) == 2 and bh <= 1.8 and bw >= 2.2:
+                if not thick_stroke_banner:
+                    ym = round((y0 + y1) * 0.5, 2)
+                    h_lines.append(
+                        PdfSegment(
+                            x0=x0,
+                            y0=ym,
+                            x1=x1,
+                            y1=ym,
+                            thickness=max(0.5, bh, stroke_w_pt),
+                            color=color,
+                            seqno=seqno,
+                            is_dashed=is_dashed,
+                            is_white=is_white_col,
+                        )
+                    )
+                if stroked:
+                    polylines.append(
+                        PdfPolyline(
+                            points=tuple(sp),
+                            stroke_color=stroke_rgb,
+                            fill_color=fill_rgb,
+                            filled=filled,
+                            stroked=stroked,
+                            is_dashed=is_dashed,
+                            stroke_width_pt=stroke_w_pt,
+                        )
+                    )
+            elif len(sp) == 2 and bw <= 1.8 and bh >= 2.2:
+                if not thick_stroke_banner:
+                    xm = round((x0 + x1) * 0.5, 2)
+                    v_lines.append(
+                        PdfSegment(
+                            x0=xm,
+                            y0=y0,
+                            x1=xm,
+                            y1=y1,
+                            thickness=max(0.5, bw, stroke_w_pt),
+                            color=color,
+                            seqno=seqno,
+                            is_dashed=is_dashed,
+                            is_white=is_white_col,
+                        )
+                    )
+                if stroked:
+                    polylines.append(
+                        PdfPolyline(
+                            points=tuple(sp),
+                            stroke_color=stroke_rgb,
+                            fill_color=fill_rgb,
+                            filled=filled,
+                            stroked=stroked,
+                            is_dashed=is_dashed,
+                            stroke_width_pt=stroke_w_pt,
+                        )
+                    )
+            elif len(sp) == 2:
+                # Diagonal 2-point stroked segment (used by Excel/PPT chained line charts!)
+                polylines.append(
+                    PdfPolyline(
+                        points=tuple(sp),
+                        stroke_color=stroke_rgb,
+                        fill_color=fill_rgb,
+                        filled=filled,
+                        stroked=stroked,
+                        is_dashed=is_dashed,
+                        stroke_width_pt=stroke_w_pt,
+                    )
+                )
             elif 4 <= len(sp) <= 6:
                 # Check if axis-aligned rectangle (including thin filled rules)
-                is_axis_rect = all(
+                is_axis_rect = (not sp_has_bez) and all(
                     (abs(p[0] - x0) <= 1.8 or abs(p[0] - x1) <= 1.8)
                     and (abs(p[1] - y0) <= 1.8 or abs(p[1] - y1) <= 1.8)
                     for p in sp
                 )
                 if is_axis_rect:
-                    if filled and bh <= 4.0 and bw >= 6.0:
+                    if filled and bh <= 4.0 and bw >= 2.5:
                         ym = round((y0 + y1) * 0.5, 2)
-                        h_lines.append(PdfSegment(x0=x0, y0=ym, x1=x1, y1=ym, thickness=bh, color=color))
-                    elif filled and bw <= 4.0 and bh >= 6.0:
+                        h_lines.append(
+                            PdfSegment(
+                                x0=x0,
+                                y0=ym,
+                                x1=x1,
+                                y1=ym,
+                                thickness=bh,
+                                color=color,
+                                seqno=seqno,
+                                is_dashed=False,
+                                is_white=is_white_col,
+                            )
+                        )
+                    elif filled and bw <= 4.0 and bh >= 2.5:
                         xm = round((x0 + x1) * 0.5, 2)
-                        v_lines.append(PdfSegment(x0=xm, y0=y0, x1=xm, y1=y1, thickness=bw, color=color))
+                        v_lines.append(
+                            PdfSegment(
+                                x0=xm,
+                                y0=y0,
+                                x1=xm,
+                                y1=y1,
+                                thickness=bw,
+                                color=color,
+                                seqno=seqno,
+                                is_dashed=False,
+                                is_white=is_white_col,
+                            )
+                        )
                     else:
                         rects.append(
                             PdfRect(
@@ -589,6 +998,7 @@ def _extract_vector_paths(
                                 stroked=stroked,
                                 fill_color=fill_rgb,
                                 stroke_color=stroke_rgb,
+                                seqno=seqno,
                             )
                         )
                 else:
@@ -599,16 +1009,47 @@ def _extract_vector_paths(
                             fill_color=fill_rgb,
                             filled=filled,
                             stroked=stroked,
+                            is_dashed=is_dashed,
+                            stroke_width_pt=stroke_w_pt,
                         )
                     )
-                    # Also extract embedded axis-aligned segments from multi-segment paths (e.g. grouped underlines/strikeouts)
-                    for si2 in range(len(sp) - 1):
-                        p_a, p_b = sp[si2], sp[si2 + 1]
-                        dx2, dy2 = abs(p_b[0] - p_a[0]), abs(p_b[1] - p_a[1])
-                        if dy2 <= 1.6 and dx2 >= 4.0:
-                            h_lines.append(PdfSegment(x0=min(p_a[0], p_b[0]), y0=round(0.5 * (p_a[1] + p_b[1]), 2), x1=max(p_a[0], p_b[0]), y1=round(0.5 * (p_a[1] + p_b[1]), 2), thickness=max(0.5, dy2), color=color))
-                        elif dx2 <= 1.6 and dy2 >= 4.0:
-                            v_lines.append(PdfSegment(x0=round(0.5 * (p_a[0] + p_b[0]), 2), y0=min(p_a[1], p_b[1]), x1=round(0.5 * (p_a[0] + p_b[0]), 2), y1=max(p_a[1], p_b[1]), thickness=max(0.5, dx2), color=color))
+                    # Skip complex curved/diagonal illustrations (>= 8 norm height with Beziers/diagonals)
+                    has_diag = sp_has_bez or any(
+                        abs(sp[k + 1][0] - sp[k][0]) > 2.5 and abs(sp[k + 1][1] - sp[k][1]) > 2.5
+                        for k in range(len(sp) - 1)
+                    )
+                    if not (has_diag and bh >= 8.0) and not thick_stroke_banner:
+                        for si2 in range(len(sp) - 1):
+                            p_a, p_b = sp[si2], sp[si2 + 1]
+                            dx2, dy2 = abs(p_b[0] - p_a[0]), abs(p_b[1] - p_a[1])
+                            if dy2 <= 1.6 and dx2 >= 3.0:
+                                h_lines.append(
+                                    PdfSegment(
+                                        x0=min(p_a[0], p_b[0]),
+                                        y0=round(0.5 * (p_a[1] + p_b[1]), 2),
+                                        x1=max(p_a[0], p_b[0]),
+                                        y1=round(0.5 * (p_a[1] + p_b[1]), 2),
+                                        thickness=max(0.5, dy2, stroke_w_pt),
+                                        color=color,
+                                        seqno=seqno,
+                                        is_dashed=is_dashed,
+                                        is_white=is_white_col,
+                                    )
+                                )
+                            elif dx2 <= 1.6 and dy2 >= 3.0:
+                                v_lines.append(
+                                    PdfSegment(
+                                        x0=round(0.5 * (p_a[0] + p_b[0]), 2),
+                                        y0=min(p_a[1], p_b[1]),
+                                        x1=round(0.5 * (p_a[0] + p_b[0]), 2),
+                                        y1=max(p_a[1], p_b[1]),
+                                        thickness=max(0.5, dx2, stroke_w_pt),
+                                        color=color,
+                                        seqno=seqno,
+                                        is_dashed=is_dashed,
+                                        is_white=is_white_col,
+                                    )
+                                )
             else:
                 polylines.append(
                     PdfPolyline(
@@ -617,15 +1058,46 @@ def _extract_vector_paths(
                         fill_color=fill_rgb,
                         filled=filled,
                         stroked=stroked,
+                        is_dashed=is_dashed,
+                        stroke_width_pt=stroke_w_pt,
                     )
                 )
-                for si2 in range(len(sp) - 1):
-                    p_a, p_b = sp[si2], sp[si2 + 1]
-                    dx2, dy2 = abs(p_b[0] - p_a[0]), abs(p_b[1] - p_a[1])
-                    if dy2 <= 1.6 and dx2 >= 4.0:
-                        h_lines.append(PdfSegment(x0=min(p_a[0], p_b[0]), y0=round(0.5 * (p_a[1] + p_b[1]), 2), x1=max(p_a[0], p_b[0]), y1=round(0.5 * (p_a[1] + p_b[1]), 2), thickness=max(0.5, dy2), color=color))
-                    elif dx2 <= 1.6 and dy2 >= 4.0:
-                        v_lines.append(PdfSegment(x0=round(0.5 * (p_a[0] + p_b[0]), 2), y0=min(p_a[1], p_b[1]), x1=round(0.5 * (p_a[0] + p_b[0]), 2), y1=max(p_a[1], p_b[1]), thickness=max(0.5, dx2), color=color))
+                has_diag = sp_has_bez or any(
+                    abs(sp[k + 1][0] - sp[k][0]) > 2.5 and abs(sp[k + 1][1] - sp[k][1]) > 2.5
+                    for k in range(len(sp) - 1)
+                )
+                if not (has_diag and bh >= 8.0) and not thick_stroke_banner:
+                    for si2 in range(len(sp) - 1):
+                        p_a, p_b = sp[si2], sp[si2 + 1]
+                        dx2, dy2 = abs(p_b[0] - p_a[0]), abs(p_b[1] - p_a[1])
+                        if dy2 <= 1.6 and dx2 >= 3.0:
+                            h_lines.append(
+                                PdfSegment(
+                                    x0=min(p_a[0], p_b[0]),
+                                    y0=round(0.5 * (p_a[1] + p_b[1]), 2),
+                                    x1=max(p_a[0], p_b[0]),
+                                    y1=round(0.5 * (p_a[1] + p_b[1]), 2),
+                                    thickness=max(0.5, dy2, stroke_w_pt),
+                                    color=color,
+                                    seqno=seqno,
+                                    is_dashed=is_dashed,
+                                    is_white=is_white_col,
+                                )
+                            )
+                        elif dx2 <= 1.6 and dy2 >= 3.0:
+                            v_lines.append(
+                                PdfSegment(
+                                    x0=round(0.5 * (p_a[0] + p_b[0]), 2),
+                                    y0=min(p_a[1], p_b[1]),
+                                    x1=round(0.5 * (p_a[0] + p_b[0]), 2),
+                                    y1=max(p_a[1], p_b[1]),
+                                    thickness=max(0.5, dx2, stroke_w_pt),
+                                    color=color,
+                                    seqno=seqno,
+                                    is_dashed=is_dashed,
+                                    is_white=is_white_col,
+                                )
+                            )
 
     def walk_form(form_obj: Any, parent_mat: tuple[float, float, float, float, float, float], depth: int) -> None:
         if depth > 4:
@@ -644,6 +1116,8 @@ def _extract_vector_paths(
             otype = int(pdfium_c.FPDFPageObj_GetType(sub))
             if otype == _FPDF_PAGEOBJ_PATH:
                 process_path_obj(sub, ctm)
+            elif otype == _FPDF_PAGEOBJ_IMAGE:
+                process_image_obj(sub)
             elif otype == _FPDF_PAGEOBJ_FORM:
                 walk_form(sub, ctm, depth + 1)
 
@@ -656,10 +1130,12 @@ def _extract_vector_paths(
         otype = int(pdfium_c.FPDFPageObj_GetType(obj))
         if otype == _FPDF_PAGEOBJ_PATH:
             process_path_obj(obj, ident)
+        elif otype == _FPDF_PAGEOBJ_IMAGE:
+            process_image_obj(obj)
         elif otype == _FPDF_PAGEOBJ_FORM:
             walk_form(obj, ident, 1)
 
-    return h_lines, v_lines, rects, polylines
+    return h_lines, v_lines, rects, polylines, images, white_masks
 
 
 def _read_utf16le_annot(fn: Any, *args: Any) -> str:
@@ -744,7 +1220,7 @@ def extract_pdf_page_ir(
             try:
                 w_pt, h_pt = page.get_size()
                 invisible_ocr = _page_has_invisible_ocr_layer(page.raw)
-                words, lines, garbled = _extract_words_and_lines(page)
+                words, lines, markers, garbled, tu_clean = _extract_words_and_lines(page)
                 non_ws_chars = sum(len(w.text) for w in words)
                 is_digital = (non_ws_chars >= 16) and (not garbled) and (not invisible_ocr)
 
@@ -752,8 +1228,10 @@ def extract_pdf_page_ir(
                 v_lines: list[PdfSegment] = []
                 rects: list[PdfRect] = []
                 polylines: list[PdfPolyline] = []
+                images: list[PdfImageBox] = []
+                white_masks: list[tuple[int, float, float, float, float]] = []
                 if extract_paths:
-                    h_lines, v_lines, rects, polylines = _extract_vector_paths(page.raw)
+                    h_lines, v_lines, rects, polylines, images, white_masks = _extract_vector_paths(page.raw)
 
                 widgets: list[PdfFormWidget] = []
                 if extract_widgets:
@@ -774,6 +1252,10 @@ def extract_pdf_page_ir(
                     polylines=polylines,
                     widgets=widgets,
                     median_font_size=med_sz,
+                    markers=markers,
+                    images=images,
+                    white_masks=white_masks,
+                    tounicode_clean=tu_clean,
                 )
             finally:
                 page.close()
