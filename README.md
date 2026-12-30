@@ -1,13 +1,14 @@
 <div align="center">
 
-# Uzhi-OCR-Luma-3.2 (v3.2.2)
+# Uzhi-OCR-Luma-3.2 (v3.2.3)
 
 **Developed by KingdomAI (优智科技) · Ultra-Compact 0.85B Apache-2.0 Single-Model `1.5-Stage` Document Parsing VLM**
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/Release-3.2.2-brightgreen.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Release-3.2.3-brightgreen.svg)](./CHANGELOG.md)
 [![GitHub](https://img.shields.io/badge/GitHub-Uzhi--AI%2Fuzhi--ocr--luma-black.svg)](https://github.com/Uzhi-AI/uzhi-ocr-luma)
-[![HuggingFace](https://img.shields.io/badge/HuggingFace-Uzhi--OCR--Luma--3.2-yellow.svg)](https://huggingface.co/Uzhi-AI/Uzhi-OCR-Luma-3.2)
+[![HuggingFace 3.2.3](https://img.shields.io/badge/HuggingFace-Uzhi--OCR--Luma--3.2.3-orange.svg)](https://huggingface.co/Uzhi-AI/Uzhi-OCR-Luma-3.2.3)
+[![HuggingFace 3.2](https://img.shields.io/badge/HuggingFace-Uzhi--OCR--Luma--3.2-yellow.svg)](https://huggingface.co/Uzhi-AI/Uzhi-OCR-Luma-3.2)
 [![HuggingFace 3.1](https://img.shields.io/badge/HuggingFace-Uzhi--OCR--Luma--3.1-lightgrey.svg)](https://huggingface.co/Uzhi-AI/Uzhi-OCR-Luma-3.1)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](./pyproject.toml)
 
@@ -19,9 +20,12 @@ English | [简体中文](./README_zh-CN.md)
 
 > **Uzhi-OCR** is a family of open-source document parsing models developed by **KingdomAI**. Uzhi (优智) is pronounced "YOU-jee".
 
-**Uzhi-OCR-Luma-3.2 (`v3.2.2`)** (`0.85B` BF16 single model, `1.7 GB`, zero LoRA) is an ultra-compact, Apache-2.0 licensed **`1.5-Stage` document parsing vision-language model** and lightweight serving SDK developed by **[KingdomAI (优智科技)](https://github.com/Uzhi-AI)**. Send any PDF, scan, financial filing, chart, or mobile camera photo via CLI (`uzhi-ocr-luma parse`) or HTTP API (`POST /parse`) to get clean Markdown, merged HTML tables, and LaTeX formulas — launched with one standard `vLLM` command on a single consumer GPU.
+**Uzhi-OCR-Luma-3.2 (`v3.2.3`)** (`0.85B` BF16 single model, `1.7 GB`, zero LoRA) is an ultra-compact, Apache-2.0 licensed document parsing vision-language model family and lightweight serving SDK developed by **[KingdomAI (优智科技)](https://github.com/Uzhi-AI)**.
 
-> **What's New in `Uzhi-OCR-Luma-3.2 (v3.2.2)`**: Updated `0.85B` BF16 weights (`ce63c710…`, zero benchmark leakage) + native pure-CPU zero-neural physical rectification (`physrect=ON(luma_rigid)`, strictly `uvdoc=OFF`) + lossless PNG IPC default + bounded loop guards & universal idempotent LaTeX/HTML canonicalization. On **Real5-OmniDocBench Full-6,775** (official `OmniDocBench v1.5` evaluator, `uvdoc=OFF`), `Uzhi-OCR-Luma-3.2` reaches **`95.25%`** overall (`+0.58 pp` over `PaddleOCR-VL-1.8 94.67%`, winning all 5 physical degradation scenarios) while reaching **`97.55%`** on **OmniDocBench v1.6 Full-1,651** (`Table TEDS 96.26%`, `Table Struct 98.29%`).
+> **What's New in `v3.2.3` (100% Apache-2.0 ParseBench-2 Open-Weight Release)**:
+> - **New Standalone Weight**: **[Uzhi-AI/Uzhi-OCR-Luma-3.2.3](https://huggingface.co/Uzhi-AI/Uzhi-OCR-Luma-3.2.3)** (`0.85B` BF16 single weight, `852,985,920` params, `0` LoRA, `model.safetensors` SHA-256 `5aef8eca4f4563293f4c8579942498d58141671975234daa9b2691dab923db3e`) + pure Apache-2.0 `pypdfium2` engine (`uzhi_ocr_luma.pb2_apache2`, zero PyMuPDF/fitz, zero subset routing).
+> - **Official ParseBench-2 Full-4,317 (`0` errors / `0` skipped, re-scored with unmodified `run-llama/ParseBench@1a16818` on `data_revision=03aebcbb`)**: **`81.15%`** overall (`Text 82.00 | Formatting 87.60 | Tables 82.62 | Charts 66.44 | Layout 84.94 | Forms 83.29`) — **`#2 Open Weight`** globally (`+0.64 pp` over `KDL-Frontier-Parser-nano-v2 80.51%`, `+2.00 pp` over `Chandra 2 79.15%`) and **`#1 Sub-1B Open Weight`** (`+3.63 pp` over `LightOnOCR-3 0.8B 77.52%`). Raw dual-mode VLM before `ow_v4` typography grounding scores **`79.78%`** (`v2.17`) / **`79.96%`** (`v2.19`).
+> - **`v3.2.2` Dual-Crown Untouched**: **[Uzhi-AI/Uzhi-OCR-Luma-3.2](https://huggingface.co/Uzhi-AI/Uzhi-OCR-Luma-3.2)** (`ce63c710…`, `physrect=ON(luma_rigid)`, `uvdoc=OFF`) remains intact for **Real5-OmniDocBench Full-6,775 (`95.25%`)** and **OmniDocBench v1.6 Full-1,651 (`97.55%`)**.
 
 > Looking for a `1.2B` two-stage specialist for ultra-dense merged tables, chemical SMILES, and **cell-level pixel traceability**? See our sister release **[Uzhi-OCR-Prism-3.2](https://github.com/Uzhi-AI/uzhi-ocr-prism)** ([Hugging Face](https://huggingface.co/Uzhi-AI/Uzhi-OCR-Prism-3.2)).
 

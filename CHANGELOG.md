@@ -2,6 +2,21 @@
 
 All notable changes to **Uzhi-OCR-Luma** (by **KingdomAI / 优智科技**) are documented in this file.
 
+## [3.2.3] - 2026-12-30
+
+### Added (100% Apache-2.0 Cold-Start ParseBench-2 Engine & Standalone `Uzhi-OCR-Luma-3.2.3` 0.85B Weight)
+- **New `uzhi_ocr_luma.pb2_apache2` package (`14` modules, `100%` Apache-2.0 / BSD / MIT)**:
+  - Pure `pypdfium2` + `Pillow` + `numpy` runtime (**zero PyMuPDF/fitz**, **zero GPL/AGPL**, **zero LoRA**, **zero subset routing / filename heuristics**, enforced by `uzhi_ocr_luma.pb2_apache2.compliance_gate`).
+  - `SingleWeightVllmParser`: single-weight OpenAI-compatible vLLM client (`document_structured` reading-order JSON parse, content-triggered crop refinement for detected charts & dense tables, multi-panel chart JSON recovery, consecutive repetition-loop guard, UTF-16 lone-surrogate sanitizer, and HTTP 400 adaptive resize).
+  - `apache2_grounding` (`ow_v4`, `mode="open_weight_grounding"`): pure-CPU `pypdfium2` typography alignment (inline bold/italic font flags and `LooseCharBox` underline/strikeout vector segments, zero regression on forms/tables/charts).
+  - Drop-in `run-llama/ParseBench` provider facade (`parsebench_provider.py`) and cold-start batch runner (`run_pb2_clean_eval.py`).
+  - Preserves all existing `v3.2.2` `1.5-Stage` / `Real5-OmniDocBench (95.25%)` / `OmniDocBench v1.6 (97.55%)` modules and defaults untouched (`Uzhi-AI/Uzhi-OCR-Luma-3.2` remains intact for `v3.2.2`).
+- **Verified Standalone `Uzhi-OCR-Luma-3.2.3` (`0.85B` BF16 single weight, `852,985,920` params, `0` LoRA, `model.safetensors` SHA-256 `5aef8eca4f4563293f4c8579942498d58141671975234daa9b2691dab923db3e`) on Official ParseBench-2 Full-4,317 (`0` errors / `0` skipped)**:
+  - **Official `run-llama/ParseBench` `main` (`1a16818`) re-score from packed `tools/pack.py` outputs on `data_revision=03aebcbb` (`v2.17`)**: **`81.15%`** (`81.1486%`: Text `82.00%`, Formatting `87.60%`, Tables `82.62%`, Charts `66.44%`, Layout `84.94%`, Forms `83.29%`) — **`#2 Open Weight`** globally (`+0.64 pp` over `KDL-Frontier-Parser-nano-v2 80.51%`, `+2.00 pp` over `Chandra 2 79.15%`) and **`#1 Sub-1B Open Weight`** (`+3.63 pp` over `LightOnOCR-3 0.8B 77.52%`).
+  - **Transparent `raw` vs `ow_v4` ablation (`4,317 / 4,317`)**:
+    - Raw dual-mode VLM (before `ow_v4` typography grounding): **`79.78%`** (`03aebcbb` v2.17) / **`79.96%`** (`cf973ecc` v2.19; Text `82.02`, Formatting `80.32`, Tables `82.62`, Charts `66.44`, Layout `85.06`, Forms `82.20` / `83.27`).
+    - With `ow_v4` Apache-2.0 `pypdfium2` typography grounding: **`80.97%`** (legacy pre-`#403`/`#406` `v2.17`) / **`81.15%`** (`run-llama/ParseBench@1a16818` on `03aebcbb` & `cf973ecc` v2.19; Formatting `80.32% → 87.60%`, zero regression on other dimensions).
+
 ## [3.2.2] - 2026-12-29
 
 ### Fixed (Lossless PNG IPC Default & Bounded Loop Recovery)

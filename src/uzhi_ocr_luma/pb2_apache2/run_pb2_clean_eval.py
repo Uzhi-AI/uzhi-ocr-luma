@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Clean, cold-start ParseBench-2 runner for `clean_apache2_parser` (100% Apache-2.0).
+
+Strictly passes ONLY `(pdf_path, page_index=0)` into the parser — never passes subset names,
+dataset names, or ground truth. Supports concurrent execution, atomic JSONL resume, and
+emits both raw single-weight outputs (`raw_pages.jsonl`) and ParseBench-2 canonical JSONL files.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any
+
+from .single_weight_client import (
+    CleanPageParseResult,
+    SingleWeightVllmParser,
+    build_parsebench2_record,
+)
+
+_DOC_EXTS = frozenset({".pdf", ".png", ".jpg", ".jpeg", ".webp", ".tiff", ".bmp"})
+
+
+def discover_dataset_pdfs(dataset_dir: Path, max_per_subset: int = 0) -> list[tuple[str, str, Path]]:
+    """Discover `(subset_dir_name, stem, doc_path)` across PDFs and raster images deterministically.
+
+    Note: `subset_dir_name` is used ONLY to place output records into the directory structure
+    expected by `parse-bench evaluation run`; it is NEVER passed to the parser!
+    """
+    items: list[tuple[str, str, Path]] = []
+    for sub_dir in sorted(p for p in dataset_dir.iterdir() if p.is_dir() and not p.name.startswith(".")):
+        docs = sorted(p for p in sub_dir.iterdir() if p.is_file() and p.suffix.lower() in _DOC_EXTS)
+        if max_per_subset > 0:
+            docs = docs[:max_per_subset]
+        for doc in docs:
+            items.append((sub_dir.name, doc.stem, doc))
+    return items
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Clean cold-start ParseBench-2 single-weight runner")
+    ap.add_argument("--dataset-dir", type=Path, required=True)
+    ap.add_argument("--output-dir", type=Path, required=True)
+    ap.add_argument("--endpoint-url", type=str, default="http://127.0.0.1:19555/v1")
+    ap.add_argument("--model-name", type=str, default="uzhi-ocr-luma-clean")
+    ap.add_argument("--pipeline-name", type=str, default="uzhi_ocr_luma_clean_ow")
+    ap.add_argument("--concurrency", type=int, default=20)
+    ap.add_argument("--max-per-subset", type=int, default=0, help="0 = full dataset (4,317)")
+    ap.add_argument("--full-page-dpi", type=float, default=200.0)
+    ap.add_argument("--full-page-max-side", type=int, default=4096)
+    ap.add_argument("--crop-dpi", type=float, default=350.0)
+    ap.add_argument("--timeout-sec", type=float, default=360.0)
+    ap.add_argument("--enable-dualmode-pdf-grounding", action="store_true")
+    ap.add_argument("--multiview-raster-charts", action="store_true")
+    ap.add_argument("--no-chart-refine", action="store_true")
+    ap.add_argument("--no-table-refine", action="store_true")
+    args = ap.parse_args()
+
+    out_dir = args.output_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    raw_cache_path = out_dir / "raw_pages.jsonl"
+
+    # Load already-completed records for atomic resume
+    done_keys: set[str] = set()
+    if raw_cache_path.is_file():
+        with raw_cache_path.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                    k = rec.get("key")
+                    if k:
+                        done_keys.add(str(k))
+                except Exception:
+                    continue
+
+    all_items = discover_dataset_pdfs(args.dataset_dir, max_per_subset=args.max_per_subset)
+    pending = [(sub, stem, pdf) for sub, stem, pdf in all_items if f"{sub}/{stem}" not in done_keys]
+    print(
+        f"[clean_runner] total={len(all_items)} already_done={len(done_keys)} pending={len(pending)} "
+        f"concurrency={args.concurrency} endpoint={args.endpoint_url}",
+        flush=True,
+    )
+
+    parser = SingleWeightVllmParser(
+        endpoint_url=args.endpoint_url,
+        model_name=args.model_name,
+        full_page_dpi=args.full_page_dpi,
+        full_page_max_side=args.full_page_max_side,
+        crop_dpi=args.crop_dpi,
+        timeout_sec=args.timeout_sec,
+        enable_chart_crop_refine=not args.no_chart_refine,
+        enable_dense_table_crop_refine=not args.no_table_refine,
+        enable_dualmode_pdf_grounding=args.enable_dualmode_pdf_grounding,
+        multiview_raster_charts=args.multiview_raster_charts,
+    )
+
+    lock = threading.Lock()
+    t0 = time.perf_counter()
+    completed = 0
+    errors = 0
+
+    def work(item: tuple[str, str, Path]) -> tuple[str, str, Path, CleanPageParseResult | None, str | None]:
+        sub, stem, pdf_path = item
+        try:
+            # STRICT ISOLATION: parser ONLY receives `pdf_path` and `page_index=0`!
+            res = parser.parse_pdf_page(pdf_path, page_index=0)
+            return sub, stem, pdf_path, res, None
+        except Exception as exc:
+            return sub, stem, pdf_path, None, f"{type(exc).__name__}: {exc}"
+
+    if pending:
+        with raw_cache_path.open("a", encoding="utf-8") as cache_fp:
+            with ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as ex:
+                futs = [ex.submit(work, it) for it in pending]
+                for fut in as_completed(futs):
+                    sub, stem, pdf_path, res, err = fut.result()
+                    key = f"{sub}/{stem}"
+                    with lock:
+                        completed += 1
+                        if res is None:
+                            errors += 1
+                            print(f"[ERROR] {key}: {err}", file=sys.stderr, flush=True)
+                        else:
+                            rec = {
+                                "key": key,
+                                "subset": sub,
+                                "stem": stem,
+                                "pdf_path": str(pdf_path),
+                                "page_width_px": res.page_width_px,
+                                "page_height_px": res.page_height_px,
+                                "latency_ms": round(res.latency_ms, 2),
+                                "used_split_rescue": res.used_split_rescue,
+                                "used_markdown_fallback": res.used_markdown_fallback,
+                                "refined_charts": res.refined_charts,
+                                "refined_tables": res.refined_tables,
+                                "regions": res.regions,
+                                "markdown": res.markdown,
+                            }
+                            cache_fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                            cache_fp.flush()
+                        if completed % 100 == 0 or completed == len(pending):
+                            dt = max(0.001, time.perf_counter() - t0)
+                            rate = completed / dt
+                            eta_s = (len(pending) - completed) / max(0.01, rate)
+                            print(
+                                f"[progress] {completed}/{len(pending)} ({rate:.2f} doc/s, ETA {eta_s/60:.1f}m, err={errors})",
+                                flush=True,
+                            )
+
+    # Emit canonical per-subset JSONL files for `parse-bench evaluation run --next`
+    results_dir = out_dir / "pb2_pure_vision" / args.pipeline_name
+    results_dir.mkdir(parents=True, exist_ok=True)
+    by_subset: dict[str, list[dict[str, Any]]] = {}
+    with raw_cache_path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            r = json.loads(line)
+            sub = r["subset"]
+            res_obj = CleanPageParseResult(
+                regions=r["regions"],
+                markdown=r["markdown"],
+                page_width_px=r["page_width_px"],
+                page_height_px=r["page_height_px"],
+                latency_ms=r["latency_ms"],
+                used_split_rescue=r.get("used_split_rescue", False),
+                used_markdown_fallback=r.get("used_markdown_fallback", False),
+                refined_charts=r.get("refined_charts", 0),
+                refined_tables=r.get("refined_tables", 0),
+            )
+            by_subset.setdefault(sub, []).append(
+                build_parsebench2_record(
+                    example_id=r["stem"],
+                    pipeline_name=args.pipeline_name,
+                    result=res_obj,
+                )
+            )
+
+    for sub, recs in sorted(by_subset.items()):
+        recs.sort(key=lambda x: x["request"]["example_id"])
+        sub_file = results_dir / f"{sub}.jsonl"
+        with sub_file.open("w", encoding="utf-8") as wf:
+            for rec in recs:
+                wf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    print(
+        f"[clean_runner] DONE: emitted {sum(len(v) for v in by_subset.values())} docs across "
+        f"{len(by_subset)} subsets -> {results_dir} (errors={errors})",
+        flush=True,
+    )
+    return 0 if errors == 0 else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

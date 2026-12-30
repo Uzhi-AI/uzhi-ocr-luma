@@ -1,14 +1,15 @@
 <div align="center">
 
-# Uzhi-OCR-Luma-3.1 (v3.1.3)
+# Uzhi-OCR-Luma-3.2 (v3.2.3)
 
-**优智科技（KingdomAI）开发 · 0.85B 极致轻量 Apache-2.0 单模型 `1.5-Stage` 文档解析视觉语言模型**
+**优智科技（KingdomAI）开发 · 0.85B 极致轻量 Apache-2.0 单模型文档解析视觉语言模型**
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/Release-3.1.3-brightgreen.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Release-3.2.3-brightgreen.svg)](./CHANGELOG.md)
 [![GitHub](https://img.shields.io/badge/GitHub-Uzhi--AI%2Fuzhi--ocr--luma-black.svg)](https://github.com/Uzhi-AI/uzhi-ocr-luma)
-[![HuggingFace](https://img.shields.io/badge/HuggingFace-Uzhi--OCR--Luma--3.1-yellow.svg)](https://huggingface.co/Uzhi-AI/Uzhi-OCR-Luma-3.1)
-[![ModelScope](https://img.shields.io/badge/ModelScope-Uzhi--OCR--Luma--3.1-purple.svg)](https://modelscope.cn/models/Uzhi-AI/Uzhi-OCR-Luma-3.1)
+[![HuggingFace 3.2.3](https://img.shields.io/badge/HuggingFace-Uzhi--OCR--Luma--3.2.3-orange.svg)](https://huggingface.co/Uzhi-AI/Uzhi-OCR-Luma-3.2.3)
+[![HuggingFace 3.2](https://img.shields.io/badge/HuggingFace-Uzhi--OCR--Luma--3.2-yellow.svg)](https://huggingface.co/Uzhi-AI/Uzhi-OCR-Luma-3.2)
+[![HuggingFace 3.1](https://img.shields.io/badge/HuggingFace-Uzhi--OCR--Luma--3.1-lightgrey.svg)](https://huggingface.co/Uzhi-AI/Uzhi-OCR-Luma-3.1)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](./pyproject.toml)
 
 [English](./README.md) | 简体中文
@@ -16,6 +17,11 @@
 </div>
 
 ---
+
+> **`v3.2.3` 更新亮点（100% Apache-2.0 ParseBench-2 开源单权重发布）**：
+> - **新增独立单权重**：**[Uzhi-AI/Uzhi-OCR-Luma-3.2.3](https://huggingface.co/Uzhi-AI/Uzhi-OCR-Luma-3.2.3)**（`0.85B` BF16 单权重、`852,985,920` 参数、0 LoRA、`model.safetensors` SHA-256 `5aef8eca4f4563293f4c8579942498d58141671975234daa9b2691dab923db3e`）与纯 Apache-2.0 `pypdfium2` 引擎 `uzhi_ocr_luma.pb2_apache2`（零 PyMuPDF/fitz、零子集路由、零样本硬编码）。
+> - **官方 ParseBench-2 全量 4,317（0 错误、0 跳过，`run-llama/ParseBench@1a16818` + `data_revision=03aebcbb` 实测重评）**：总分 **`81.15%`**（Text `82.00`｜Formatting `87.60`｜Tables `82.62`｜Charts `66.44`｜Layout `84.94`｜Forms `83.29`），位列 **Open Weight 全球第 2**（领先 `KDL-Frontier-Parser-nano-v2 80.51%` `+0.64 pp`、领先 `Chandra 2 79.15%` `+2.00 pp`）及 **Sub-1B 全球第 1**（领先 `LightOnOCR-3 0.8B 77.52%` `+3.63 pp`）。开启 `ow_v4` 排版对齐前的纯双模 VLM 裸分为 **`79.78%`**（v2.17）/ **`79.96%`**（v2.19）。
+> - **`v3.2.2` 双冠版本保持不变**：**[Uzhi-AI/Uzhi-OCR-Luma-3.2](https://huggingface.co/Uzhi-AI/Uzhi-OCR-Luma-3.2)**（`Real5-OmniDocBench 95.25%` / `OmniDocBench v1.6 97.55%`）原样保留，互不干扰。
 
 > **优智 OCR（Uzhi-OCR）**是**优智科技（KingdomAI）**推出的开源文档解析模型系列，能把 PDF、扫描件中的文字、表格和公式，转换成可以直接使用的结构化数据。
 
