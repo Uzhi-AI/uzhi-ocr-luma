@@ -28,6 +28,11 @@ FORBIDDEN_ROUTING_PATTERNS = (
     re.compile(r"""startswith\(\s*['"](?:forms|fillable_forms|charts|tables|headings|strikeout|underline|text|layout)/"""),
 )
 
+FORBIDDEN_SAMPLE_ID_PATTERNS = (
+    re.compile(r"\bcase-\d{3,4}\b", re.IGNORECASE),
+    re.compile(r"\bcerfa_\d+\b", re.IGNORECASE),
+)
+
 
 def audit_directory(pkg_dir: Path) -> list[str]:
     """Return a list of compliance violations (empty list means 100% PASS)."""
@@ -59,8 +64,11 @@ def audit_directory(pkg_dir: Path) -> list[str]:
                     if lit in val_low:
                         violations.append(f"{py_path.name}:{node.lineno}: forbidden subset/legacy literal `{lit}`")
 
-        # 2. Check routing patterns
+        # 2. Check routing patterns (code) and benchmark sample IDs (code & comments)
         for lineno, line in enumerate(src.splitlines(), 1):
+            for spat in FORBIDDEN_SAMPLE_ID_PATTERNS:
+                if spat.search(line):
+                    violations.append(f"{py_path.name}:{lineno}: forbidden benchmark sample ID pattern `{spat.pattern}`")
             if line.lstrip().startswith("#"):
                 continue
             for pat in FORBIDDEN_ROUTING_PATTERNS:

@@ -620,6 +620,379 @@ def table_grid_ttc_score(html: str) -> tuple[float, dict[str, Any]]:
     return round(score, 4), {"defect": defect, "aud": aud, "n_cells": n_cells}
 
 
+# Native high-resolution table crop prompt matched verbatim to Uzhi-OCR-Luma 0.85B
+TABLE_CROP_PROMPT = (
+    "Parse the table in this cropped image into a single valid HTML <table>...</table> "
+    "preserving every row, column, colspan, rowspan, header, and cell value exactly."
+)
+
+_CELL_BODY_RE = re.compile(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", re.IGNORECASE | re.DOTALL)
+
+
+def _count_nonempty_table_cells(html_str: str) -> int:
+    cnt = 0
+    for m in _CELL_BODY_RE.finditer(html_str):
+        if _TAG_STRIP_RE.sub("", m.group(1)).strip():
+            cnt += 1
+    return cnt
+
+
+def needs_table_refinement(
+    region: dict[str, Any],
+    *,
+    page_finish_reason: str | None = None,
+) -> tuple[bool, str]:
+    """Universal structural trigger for Pass-2 high-DPI table crop refinement (zero subset awareness)."""
+    if str(region.get("category") or "").strip().lower() != "table":
+        return False, "not_table"
+    content = str(region.get("content") or "")
+    bbox = region.get("bbox") or [0, 0, 0, 0]
+    h_norm = float(bbox[3]) - float(bbox[1]) if len(bbox) == 4 else 0.0
+    w_norm = float(bbox[2]) - float(bbox[0]) if len(bbox) == 4 else 0.0
+
+    if h_norm < 60.0 or w_norm < 120.0:
+        return False, "too_small"
+
+    # Never overwrite form-grid tables containing checkboxes or blank fill lines
+    if any(tok in content for tok in ("☐", "☑", "☒", "____", "[ ]", "[x]", "[X]")):
+        return False, "form_table_skip"
+
+    aud = audit_table_html(content)
+    if page_finish_reason == "length":
+        return True, "page_truncated"
+    if not aud["valid"]:
+        return True, "invalid_or_unclosed_table"
+    if aud["col_mismatch_rows"] > 0 and aud["col_consistency"] < 0.90:
+        return True, f"col_mismatch({aud['col_mismatch_rows']}/{aud['n_rows']})"
+    if h_norm >= 550.0 and aud["n_rows"] >= 28:
+        return True, f"dense_tall_table(h={h_norm:.0f},rows={aud['n_rows']})"
+    return False, "clean_skip"
+
+
+def select_better_table_html(
+    orig_html: str,
+    refined_html: str,
+    trigger_reason: str,
+    *,
+    orig_pdf_recall: float | None = None,
+    ref_pdf_recall: float | None = None,
+) -> tuple[str, bool, str]:
+    """Strictly monotonic acceptance gate for Pass-2 table refinement (zero regression on clean tables)."""
+    clean_ref = sanitize_table_html_no_th(refined_html)
+    if not clean_ref:
+        return orig_html, False, "reject_empty_or_no_table"
+
+    a_orig = audit_table_html(orig_html)
+    a_ref = audit_table_html(clean_ref)
+    orig_cells = _count_nonempty_table_cells(orig_html)
+    ref_cells = _count_nonempty_table_cells(clean_ref)
+    if not a_ref["valid"] or a_ref["n_rows"] < 2 or ref_cells < 2:
+        return orig_html, False, "reject_invalid_refined"
+
+    # If original table was broken/truncated, any valid multi-row table preserving >=80% rows wins immediately
+    if not a_orig["valid"] or trigger_reason in ("page_truncated", "invalid_or_unclosed_table"):
+        if a_ref["n_rows"] >= max(2, int(0.8 * a_orig["n_rows"])):
+            return clean_ref, True, f"accept_rescued(rows {a_orig['n_rows']}->{a_ref['n_rows']})"
+        return orig_html, False, "reject_rescued_too_few_rows"
+
+    # Never accept a crop that drops PDF lexical recall (blocks rightmost-column crop clipping!)
+    if orig_pdf_recall is not None and ref_pdf_recall is not None and ref_pdf_recall < orig_pdf_recall - 0.03:
+        return orig_html, False, f"reject_pdf_recall_drop({orig_pdf_recall:.3f}->{ref_pdf_recall:.3f})"
+
+    # Guard against losing rows, non-empty cells, or modal columns (prevents clipped-column replacements!)
+    if a_ref["n_rows"] < int(0.90 * a_orig["n_rows"]):
+        return orig_html, False, f"reject_row_drop({a_orig['n_rows']}->{a_ref['n_rows']})"
+    if ref_cells < int(0.85 * orig_cells):
+        return orig_html, False, f"reject_cell_drop({orig_cells}->{ref_cells})"
+    orig_cols = int(a_orig.get("modal_cols") or 0)
+    ref_cols = int(a_ref.get("modal_cols") or 0)
+    if trigger_reason != "low_pdf_recall" and orig_cols >= 3 and ref_cols < orig_cols and ref_cells < int(0.96 * orig_cells):
+        return orig_html, False, f"reject_col_drop({orig_cols}->{ref_cols})"
+
+    # Low-PDF-recall / collapsed-table rescue: accept if crop recovers substantially more PDF tokens cleanly
+    if (
+        orig_pdf_recall is not None
+        and ref_pdf_recall is not None
+        and ref_pdf_recall >= orig_pdf_recall + 0.08
+        and a_ref["col_consistency"] >= 0.85
+    ):
+        return clean_ref, True, f"accept_pdf_recall_gain({orig_pdf_recall:.3f}->{ref_pdf_recall:.3f})"
+
+    # Column-mismatch trigger: require strict improvement in W3C grid consistency
+    if trigger_reason.startswith("col_mismatch"):
+        if a_ref["col_consistency"] > a_orig["col_consistency"] + 1e-6:
+            return clean_ref, True, f"accept_col_fixed({a_orig['col_consistency']:.3f}->{a_ref['col_consistency']:.3f})"
+        return orig_html, False, "reject_col_not_improved"
+
+    # Dense tall table: accept only if 350 DPI recovers strictly more rows OR improves grid consistency
+    if a_ref["col_consistency"] >= a_orig["col_consistency"] - 0.01 and (
+        a_ref["n_rows"] > a_orig["n_rows"] or a_ref["col_consistency"] > a_orig["col_consistency"] + 1e-6
+    ):
+        return clean_ref, True, f"accept_hires_strict(rows {a_orig['n_rows']}->{a_ref['n_rows']})"
+    return orig_html, False, "reject_no_strict_gain"
+
+
+_CURR_SYMBOLS: frozenset[str] = frozenset({"$", "€", "£", "¥"})
+_GRID_TR_RE = re.compile(r"<tr\b[^>]*>(.*?)</tr>", re.DOTALL | re.IGNORECASE)
+_GRID_TD_RE = re.compile(r"<(t[dh])\b([^>]*)>(.*?)</t[dh]>", re.DOTALL | re.IGNORECASE)
+_GRID_CS_RE = re.compile(r'colspan\s*=\s*["\']?(\d+)', re.IGNORECASE)
+_GRID_RS_RE = re.compile(r'rowspan\s*=\s*["\']?(\d+)', re.IGNORECASE)
+
+
+def merge_split_currency_columns_html(html_str: str) -> tuple[str, int]:
+    """Pure-structural HTML table split-currency column merger (`<td>$</td><td>1,234</td>` -> `<td>$1,234</td>`).
+
+    Zero PDF dependency, strictly guarded: only merges a column whose non-empty non-spanning cells are
+    100% pure currency symbols (`$`, `€`, `£`, `¥`) paired immediately to the left of numeric cells
+    (`>= 2` pairs, zero rowspans in the currency or paired numeric column), cleanly decrementing any
+    covering group-header `colspan` by 1.
+    """
+    if not html_str or "<table" not in html_str.lower():
+        return html_str, 0
+
+    total_merged = 0
+
+    def _merge_one(tbl_html: str) -> str:
+        nonlocal total_merged
+        trs = _GRID_TR_RE.findall(tbl_html)
+        if len(trs) < 3:
+            return tbl_html
+        cells: list[dict[str, Any]] = []
+        occ: dict[tuple[int, int], int] = {}
+        max_c = 0
+        for ri, tr in enumerate(trs):
+            ci = 0
+            for tag, attrs, inner in _GRID_TD_RE.findall(tr):
+                while (ri, ci) in occ:
+                    ci += 1
+                mcs = _GRID_CS_RE.search(attrs)
+                mrs = _GRID_RS_RE.search(attrs)
+                cs = max(1, int(mcs.group(1))) if mcs else 1
+                rs = max(1, int(mrs.group(1))) if mrs else 1
+                plain = re.sub(r"\s+", " ", _TAG_STRIP_RE.sub("", inner)).strip()
+                cid = len(cells)
+                cells.append(
+                    {"r": ri, "c": ci, "rs": rs, "cs": cs, "tag": tag.lower(), "inner": inner, "plain": plain}
+                )
+                for dr in range(rs):
+                    for dc in range(cs):
+                        occ[(ri + dr, ci + dc)] = cid
+                ci += cs
+                if ci > max_c:
+                    max_c = ci
+        if max_c < 3:
+            return tbl_html
+
+        drop_curr_cols: list[tuple[int, list[tuple[int, int, str]]]] = []
+        n_rows = len(trs)
+        for c in range(max_c - 1):
+            curr_pairs: list[tuple[int, int, str]] = []
+            bad = False
+            for r in range(n_rows):
+                cid = occ.get((r, c))
+                if cid is None:
+                    continue
+                cell = cells[cid]
+                if cell["cs"] > 1:
+                    continue
+                if cell["rs"] > 1:
+                    bad = True
+                    break
+                p = cell["plain"]
+                if p == "":
+                    continue
+                if p in _CURR_SYMBOLS:
+                    rid = occ.get((r, c + 1))
+                    if rid is None or cells[rid]["cs"] > 1 or cells[rid]["rs"] > 1:
+                        bad = True
+                        break
+                    if not re.search(r"\d", cells[rid]["plain"]):
+                        bad = True
+                        break
+                    curr_pairs.append((cid, rid, p))
+                else:
+                    bad = True
+                    break
+            if not bad and len(curr_pairs) >= 2:
+                drop_curr_cols.append((c, curr_pairs))
+
+        if not drop_curr_cols:
+            return tbl_html
+
+        merged_cols: set[int] = set()
+        for c, pairs in drop_curr_cols:
+            if c in merged_cols or (c + 1) in merged_cols:
+                continue
+            for cid, rid, sym in pairs:
+                if not cells[rid]["plain"].startswith(sym):
+                    cells[rid]["inner"] = f"{sym}{cells[rid]['inner'].lstrip()}"
+                    cells[rid]["plain"] = re.sub(r"\s+", " ", _TAG_STRIP_RE.sub("", cells[rid]["inner"])).strip()
+                cells[cid]["drop"] = True
+            seen_span: set[int] = set()
+            for r in range(n_rows):
+                cid = occ.get((r, c))
+                if cid is None or cid in seen_span:
+                    continue
+                seen_span.add(cid)
+                if cells[cid].get("drop"):
+                    continue
+                if cells[cid]["cs"] == 1:
+                    cells[cid]["drop"] = True
+                else:
+                    cells[cid]["cs"] -= 1
+            merged_cols.add(c)
+            total_merged += 1
+
+        if not merged_cols:
+            return tbl_html
+
+        by_row: list[list[dict[str, Any]]] = [[] for _ in range(n_rows)]
+        for cell in cells:
+            if cell.get("drop") or cell["cs"] <= 0:
+                continue
+            by_row[cell["r"]].append(cell)
+        out_rows: list[str] = []
+        for rcells in by_row:
+            rcells.sort(key=lambda x: x["c"])
+            tds: list[str] = []
+            for cell in rcells:
+                attrs = ""
+                if cell["rs"] > 1:
+                    attrs += f' rowspan="{cell["rs"]}"'
+                if cell["cs"] > 1:
+                    attrs += f' colspan="{cell["cs"]}"'
+                tds.append(f'<{cell["tag"]}{attrs}>{cell["inner"]}</{cell["tag"]}>')
+            out_rows.append("<tr>" + "".join(tds) + "</tr>")
+        return "<table>" + "".join(out_rows) + "</table>"
+
+    return _TABLE_RE.sub(lambda m: _merge_one(m.group(0)), html_str), total_merged
+
+
+_BR_UNPACK_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+_BR_SPAN_RE = re.compile(r"\b(?:rowspan|colspan)\s*=\s*[\"\']?\d+", re.IGNORECASE)
+_BR_NUMISH_RE = re.compile(r"^[\s$€£¥%+\-]*\d[\d,./:%()\-]*\s*$")
+
+
+def unpack_br_packed_table_rows_html(html_str: str) -> tuple[str, int]:
+    """Unpack pure-numeric (>=85%) `<br>`-packed aligned table rows into clean separate `<tr>` rows.
+
+    Zero PDF dependency; strictly guarded against text/prose multi-line cells and spanning cells.
+    """
+    if not html_str or "<br" not in html_str.lower() or "<tr" not in html_str.lower():
+        return html_str, 0
+    changed = 0
+
+    def _proc_tr(m: re.Match[str]) -> str:
+        nonlocal changed
+        tr = m.group(0)
+        cells = list(_GRID_TD_RE.finditer(tr))
+        if len(cells) < 5:
+            return tr
+        parsed: list[tuple[str, str, list[str]]] = []
+        counts: list[int] = []
+        for cm in cells:
+            tag, attrs, body = cm.group(1), cm.group(2), cm.group(3)
+            if _BR_SPAN_RE.search(attrs):
+                return tr
+            parts = [p.strip() for p in _BR_UNPACK_RE.split(body)]
+            parsed.append((tag, attrs, parts))
+            if len(parts) > 1:
+                counts.append(len(parts))
+        if len(counts) < 4:
+            return tr
+        k = max(set(counts), key=counts.count)
+        if k < 2 or k > 30 or counts.count(k) < max(4, int(0.55 * len(cells))):
+            return tr
+        n_num = 0
+        n_nonempty = 0
+        for _, _, parts in parsed:
+            if len(parts) == k:
+                for seg in parts:
+                    s = _TAG_STRIP_RE.sub("", seg).strip()
+                    if not s:
+                        continue
+                    n_nonempty += 1
+                    if _BR_NUMISH_RE.match(s):
+                        n_num += 1
+        if n_nonempty < 8 or (n_num / float(n_nonempty)) < 0.85:
+            return tr
+        out_rows: list[str] = []
+        for r_idx in range(k):
+            row_cells: list[str] = []
+            for tag, attrs, parts in parsed:
+                if len(parts) == k:
+                    row_cells.append(f"<{tag}{attrs}>{parts[r_idx]}</{tag}>")
+                elif len(parts) == 1:
+                    if r_idx == 0:
+                        if parts[0]:
+                            row_cells.append(f'<{tag}{attrs} rowspan="{k}">{parts[0]}</{tag}>')
+                        else:
+                            row_cells.append(f"<{tag}{attrs}></{tag}>")
+                    elif not parts[0]:
+                        row_cells.append(f"<{tag}{attrs}></{tag}>")
+                else:
+                    val = parts[r_idx] if r_idx < len(parts) else ""
+                    row_cells.append(f"<{tag}{attrs}>{val}</{tag}>")
+            out_rows.append("<tr>" + "".join(row_cells) + "</tr>")
+        changed += 1
+        return "".join(out_rows)
+
+    return _GRID_TR_RE.sub(_proc_tr, html_str), changed
+
+
+_CHEM_HYPHEN_RE = re.compile(r"([A-Za-z0-9]+-)\s+\$([A-Za-z]{1,4})_\{?([A-Za-z0-9]{1,3})\}?\$")
+_ISO_SUP_RE = re.compile(r"\$\^\{?(\d{1,3})\}?\$([A-Z][a-z]?)")
+_NAKED_SUB_RE = re.compile(r"([A-Za-z])\s*\$_\{?(\d{1,3})\}?\$")
+_SIMPLE_MULTI_CHEM_RE = re.compile(r"\$((?:[A-Z][a-z]?(?:_\{?\d{1,2}\}?)?){2,6})\$")
+_SIMPLE_SUBSUP_RE = re.compile(
+    r"\$([A-Za-z][A-Za-z0-9]{0,7})(?:_\{?([A-Za-z0-9+\-]{1,4})\}?|\^\{?([A-Za-z0-9+\-]{1,4})\}?)\$"
+)
+
+
+def normalize_inline_chem_text(text: str) -> tuple[str, int]:
+    """Normalize simple inline LaTeX chemical/isotope/unit subscripts & superscripts outside display math."""
+    if not text or "$" not in text:
+        return text, 0
+    orig = text
+    blocks: list[str] = []
+
+    def _hide(m: re.Match[str]) -> str:
+        blocks.append(m.group(0))
+        return f"\x00BLK{len(blocks) - 1}\x00"
+
+    t = re.sub(r"\$\$.*?\$\$", _hide, text, flags=re.DOTALL)
+    t = _CHEM_HYPHEN_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}", t)
+    t = _ISO_SUP_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}", t)
+    for _ in range(4):
+        t2 = _NAKED_SUB_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}", t)
+        if t2 == t:
+            break
+        t = t2
+
+    def _unchem(m: re.Match[str]) -> str:
+        inner = m.group(1)
+        return re.sub(r"_\{?(\d{1,2})\}?", r"\1", inner) if "_" in inner else m.group(0)
+
+    t = _SIMPLE_MULTI_CHEM_RE.sub(_unchem, t)
+
+    def _unsub(m: re.Match[str]) -> str:
+        base, sub, sup = m.group(1), m.group(2), m.group(3)
+        idx = sub if sub is not None else sup
+        if idx is None:
+            return m.group(0)
+        if len(base) >= 2 and idx.isdigit():
+            return f"{base}{idx}"
+        if base in ("d", "H", "C", "N", "O", "F", "P", "S", "K", "m", "s", "g", "L") and idx.isdigit():
+            return f"{base}{idx}"
+        return m.group(0)
+
+    t = _SIMPLE_SUBSUP_RE.sub(_unsub, t)
+    t = re.sub(r"([,(;]\s) +([A-Za-z0-9])", r"\1\2", t)
+    for i, b in enumerate(blocks):
+        t = t.replace(f"\x00BLK{i}\x00", b)
+    return t, (1 if t != orig else 0)
+
+
 def _collapse_inline_repetition_loops(line: str) -> str:
     if len(line) < 160 or "<table" in line.lower() or "<tr>" in line.lower():
         return line

@@ -77,17 +77,13 @@ def main() -> int:
                 rec = json.loads(line)
                 ex_id = rec["request"]["example_id"]
                 stem = ex_id.split("/")[-1]
-                # Ensure required InferenceRequest fields for official ParseBench-2 EvaluationCLI
+                # Ensure required InferenceRequest fields for official ParseBench-2 EvaluationCLI.
+                # CRITICAL: Keep source_file_path="" so ParseBench 2.4.0 NEVER resolves a symlinked PDF
+                # into an older GT revision directory and loads a stale sibling *.test.json!
                 rec["request"]["example_id"] = f"{sub}/{stem}"
-                rec["latency_in_ms"] = int(round(float(rec.get("latency_in_ms") or 0)))
-                src_guess = gt_sub / f"{stem}.pdf"
-                for ext in (".pdf", ".jpg", ".jpeg", ".png", ".webp"):
-                    cand = gt_sub / f"{stem}{ext}"
-                    if cand.is_file():
-                        src_guess = cand
-                        break
-                rec["request"].setdefault("source_file_path", str(src_guess.resolve()))
+                rec["request"]["source_file_path"] = ""
                 rec["request"].setdefault("product_type", "parse")
+                rec["latency_in_ms"] = int(round(float(rec.get("latency_in_ms") or 0)))
                 if isinstance(rec.get("output"), dict):
                     rec["output"]["example_id"] = f"{sub}/{stem}"
                     for idx, pg in enumerate(rec["output"].get("pages") or []):

@@ -738,3 +738,557 @@ def verify_digital_prose_tokens(regions: list[dict[str, Any]], ir: PdfPageIR) ->
             repaired += len(replacements)
 
     return repaired
+
+
+_SUP_DIG_MAP = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹", "0123456789")
+_SUP_LET_MAP = {
+    "ᵃ": "a", "ᵇ": "b", "ᶜ": "c", "ᵈ": "d", "ᵉ": "e", "ᶠ": "f", "ᵍ": "g", "ʰ": "h",
+    "ⁱ": "i", "ʲ": "j", "ᵏ": "k", "ˡ": "l", "ᵐ": "m", "ⁿ": "n", "ᵒ": "o", "ᵖ": "p",
+    "ʳ": "r", "ˢ": "s", "ᵗ": "t", "ᵘ": "u", "ᵛ": "v", "ʷ": "w", "ˣ": "x", "ʸ": "y", "ᶻ": "z",
+}
+_SUP_NUM_LET_RE = re.compile(r"\s*([⁰¹²³⁴⁵⁶⁷⁸⁹]+(?:,[⁰¹²³⁴⁵⁶⁷⁸⁹]+)*)([ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻ])")
+_SUP_NUM_ONLY_RE = re.compile(r"\s*([⁰¹²³⁴⁵⁶⁷⁸⁹]+(?:,[⁰¹²³⁴⁵⁶⁷⁸⁹]+)*)(?=[,.;:\s]|$)")
+
+
+def ground_superscript_icon_hallucinations_a2(regions: list[dict[str, Any]], ir: PdfPageIR) -> int:
+    """100% Apache-2.0 ISO-32000 Superscript Icon-Hallucination Grounder (`pypdfium2` `ir.words`, zero fitz).
+
+    When visual badge icons (e.g. ORCID/envelope circles) adjacent to author numeric superscripts cause a VLM
+    to hallucinate a trailing superscript letter (`¹ᵇ`, `²ᵇ`), strip the non-PDF letter and emit clean
+    `<sup>digits</sup>` ONLY when the born-digital PDF contains pure numeric small-font superscripts and ZERO
+    matching superscripts ending in that letter.
+    """
+    if not ir.is_digital_pdf or not ir.words:
+        return 0
+    all_txt = "\n".join(str(r.get("content") or "") for r in regions if str(r.get("category") or "").lower() != "chart")
+    hits = _SUP_NUM_LET_RE.findall(all_txt)
+    if len(hits) < 2:
+        return 0
+
+    sup_sz_lim = max(8.5, 0.78 * ir.median_font_size) if ir.median_font_size > 0.0 else 8.5
+    num_sups: set[str] = set()
+    end_lets: set[str] = set()
+    for w in ir.words:
+        t = w.text.strip()
+        if not t or (w.font_size > 0.0 and w.font_size > sup_sz_lim):
+            continue
+        if re.fullmatch(r"\d+(?:,\d+)*", t):
+            num_sups.add(t)
+        m_end = re.fullmatch(r"\d+(?:,\d+)*([a-z])", t, re.IGNORECASE)
+        if m_end:
+            end_lets.add(m_end.group(1).lower())
+    if not num_sups:
+        return 0
+
+    bad_lets = {_SUP_LET_MAP.get(lt, "") for _, lt in hits}
+    if any((not lt) or (lt in end_lets) for lt in bad_lets):
+        return 0
+
+    fixed = 0
+    for reg in regions:
+        cat = str(reg.get("category") or "").lower()
+        if cat in ("chart", "table", "image"):
+            continue
+        c = str(reg.get("content") or "")
+        if not _SUP_NUM_LET_RE.search(c):
+            continue
+
+        def _repl_let(m: re.Match[str]) -> str:
+            nonlocal fixed
+            digs = m.group(1).translate(_SUP_DIG_MAP)
+            parts = [p for p in digs.split(",") if p]
+            if any(p in num_sups for p in parts) or digs in num_sups:
+                fixed += 1
+                return f"<sup>{digs}</sup>"
+            return m.group(0)
+
+        c2 = _SUP_NUM_LET_RE.sub(_repl_let, c)
+        if c2 != c:
+            c2 = _SUP_NUM_ONLY_RE.sub(lambda m: f"<sup>{m.group(1).translate(_SUP_DIG_MAP)}</sup>", c2)
+            reg["content"] = c2
+    return fixed
+
+
+# ---------------------------------------------------------------------------
+# Universal ISO-32000 Bidirectional Neuro-Symbolic Prose Grounder + Clean
+# Non-Latin Unicode Grounding + Multi-Paragraph BBox Splitter & Tightener
+# (100% Apache-2.0 `pypdfium2` `PdfPageIR`, zero fitz, zero subset routing)
+# ---------------------------------------------------------------------------
+_NS_PROSE_CATS: frozenset[str] = frozenset(
+    {
+        "text",
+        "paragraph_title",
+        "doc_title",
+        "title",
+        "header",
+        "footer",
+        "footnote",
+        "figure_title",
+        "caption",
+        "aside_text",
+        "list_item",
+        "abstract",
+    }
+)
+_NS_MD_PRE_RE = re.compile(r'^(?:[*_~`\[\(\{"\'“‘«]|<(?:u|s|del|sub|sup)(?:\s[^>]*)?>)+')
+_NS_MD_SUF_RE = re.compile(r'(?:[*_~`\]\)\}"\'”’».,;:!?]|</(?:u|s|del|sub|sup)>)+$')
+_NS_HAS_DIGIT_RE = re.compile(r"\d")
+_NS_WS_TOKEN_RE = re.compile(r"(\S+|\s+)")
+_NS_LIG_RE = re.compile(r"(?:ffi|ffl|fi|fl|ff|ft)", re.IGNORECASE)
+_NS_BAD_PDF_CHARS = frozenset("\ufffd¯´¨¸ˮʼ`^~")
+_NS_CURRENCY_CHARS = frozenset("$€£¥₹₽₩₺₴₫₱฿₦¢")
+_NS_COSMETIC_TRANS = str.maketrans(
+    {
+        "’": "'",
+        "‘": "'",
+        "ʼ": "'",
+        "‛": "'",
+        "“": '"',
+        "”": '"',
+        "ˮ": '"',
+        "–": "-",
+        "—": "-",
+        "−": "-",
+    }
+)
+
+
+def _ns_has_full_page_scan(ir: PdfPageIR, thresh: float = 0.85) -> bool:
+    for im in ir.images:
+        cov = max(0.0, im.bbox[2] - im.bbox[0]) * max(0.0, im.bbox[3] - im.bbox[1]) / 1_000_000.0
+        if cov >= thresh:
+            return True
+    return False
+
+
+def _ns_is_clean_pdf_tok(s: str) -> bool:
+    if not s:
+        return False
+    for ch in s:
+        cp = ord(ch)
+        if ch in _NS_BAD_PDF_CHARS:
+            return False
+        if 0xE000 <= cp <= 0xF8FF or 0x02B0 <= cp <= 0x02FF or (cp < 32 and ch not in "\t\n\r"):
+            return False
+    return True
+
+
+def _ns_strip_accents_lower(s: str) -> str:
+    nfd = unicodedata.normalize("NFKD", s.translate(_NS_COSMETIC_TRANS))
+    return "".join(c for c in nfd if not unicodedata.combining(c)).lower()
+
+
+def _ns_char_script(ch: str) -> str:
+    cp = ord(ch)
+    if (0x0041 <= cp <= 0x007A) or (0x00C0 <= cp <= 0x024F) or (0x1E00 <= cp <= 0x1EFF):
+        return "LATIN"
+    if 0x0370 <= cp <= 0x03FF or 0x1F00 <= cp <= 0x1FFF:
+        return "GREEK"
+    if 0x0400 <= cp <= 0x052F:
+        return "CYRILLIC"
+    if 0x0590 <= cp <= 0x06FF:
+        return "SEMITIC"
+    if 0x0900 <= cp <= 0x0DFF:
+        return "INDIC"
+    if 0xAC00 <= cp <= 0xD7AF:
+        return "HANGUL"
+    if 0x3040 <= cp <= 0x9FFF:
+        return "CJK"
+    return "OTHER"
+
+
+def _ns_has_mixed_scripts(s: str) -> bool:
+    scripts = {_ns_char_script(c) for c in s if c.isalpha()}
+    scripts.discard("OTHER")
+    return len(scripts) >= 2
+
+
+def _ns_has_non_latin(s: str) -> bool:
+    return any(ch.isalpha() and ord(ch) > 0x024F for ch in s)
+
+
+def _ns_has_hangul(s: str) -> bool:
+    return any(0xAC00 <= ord(ch) <= 0xD7AF for ch in s)
+
+
+def _ns_split_markup(tok: str) -> tuple[str, str, str]:
+    m1 = _NS_MD_PRE_RE.match(tok)
+    pref = m1.group(0) if m1 else ""
+    rest = tok[len(pref) :]
+    m2 = _NS_MD_SUF_RE.search(rest)
+    suf = m2.group(0) if m2 else ""
+    core = rest[: len(rest) - len(suf)] if suf else rest
+    return pref, core, suf
+
+
+def _ns_is_broken_ligature_pair(v: str, p: str) -> bool:
+    vl, pl = v.lower(), p.lower()
+    if _NS_LIG_RE.search(vl):
+        for lig, repls in (
+            ("ffi", ("", "i", "f")),
+            ("ffl", ("", "l", "f")),
+            ("fi", ("", "i", "f")),
+            ("fl", ("", "l", "f")),
+            ("ff", ("", "f")),
+            ("ft", ("", "t")),
+        ):
+            if lig in vl:
+                for r in repls:
+                    if vl.replace(lig, r) == pl:
+                        return True
+        if len(pl) < len(vl) and not _NS_LIG_RE.search(pl):
+            return True
+    return False
+
+
+def _ns_should_snap_1to1(v: str, p: str, strict_anchored: bool) -> bool:
+    if not v or not p or v == p:
+        return False
+    if not _ns_is_clean_pdf_tok(p):
+        return False
+    if not any(ch.isalnum() for ch in v) or not any(ch.isalnum() for ch in p):
+        return False
+    _, p_core, _ = _ns_split_markup(p)
+    if not p_core:
+        p_core = p
+    if not _ns_is_clean_pdf_tok(p_core) or v == p_core:
+        return False
+    if v.translate(_NS_COSMETIC_TRANS) == p_core.translate(_NS_COSMETIC_TRANS):
+        return False
+    if any(c in _NS_CURRENCY_CHARS for c in v) and not any(c in _NS_CURRENCY_CHARS for c in p_core):
+        return False
+    if "^" in v or "_" in v:
+        return False
+    if any(c in _SUPER_CHARS for c in v):
+        return False
+    if _ns_is_broken_ligature_pair(v, p_core):
+        return False
+    if _ns_has_hangul(v) and not _ns_has_mixed_scripts(v):
+        return False
+
+    vl, pl = v.lower(), p_core.lower()
+    if vl == pl:
+        if len(v) <= 8 and any((cv == "l" and cp == "I") or (cv == "I" and cp == "l") for cv, cp in zip(v, p_core, strict=False)):
+            if not v.islower() and not p_core.islower():
+                return True
+        return False
+
+    if _ns_has_mixed_scripts(v) and not _ns_has_mixed_scripts(p_core):
+        if len(p_core) >= 2 and 0.5 <= len(p_core) / max(1, len(v)) <= 1.8:
+            return True
+
+    if _ns_strip_accents_lower(v) == _ns_strip_accents_lower(p_core):
+        if len(v) == len(p_core) or _ns_has_non_latin(p_core):
+            return True
+
+    if _NS_HAS_DIGIT_RE.search(v) and _NS_HAS_DIGIT_RE.search(p_core):
+        if _edit_dist_max(vl, pl, 2) <= 2 and difflib.SequenceMatcher(None, vl, pl).ratio() >= 0.60:
+            return True
+
+    max_ed = 1 if len(vl) <= 4 else 2
+    ed = _edit_dist_max(vl, pl, max_ed)
+    if ed <= max_ed:
+        sim = difflib.SequenceMatcher(None, vl, pl).ratio()
+        if strict_anchored and sim >= 0.60:
+            return True
+        if not strict_anchored and (_ns_has_non_latin(v) or _ns_has_non_latin(p_core)) and sim >= 0.72:
+            return True
+    return False
+
+
+def ground_digital_prose_neuro_symbolic_a2(regions: list[dict[str, Any]], ir: PdfPageIR) -> int:
+    """100% Apache-2.0 Bidirectional Neuro-Symbolic Prose Token Grounder (`pypdfium2` `ir.words`, zero fitz).
+
+    Safely repairs cross-script OCR hallucinations, missing diacritics, I/l acronym swaps, digit/ID confusions,
+    strictly-anchored 1-2 char typos, and mixed-script space-drops while guarding math, currency, ligatures, and Hangul.
+    """
+    if not ir.is_digital_pdf or ir.is_garbled_text or not ir.tounicode_clean or len(ir.words) < 15:
+        return 0
+    if _ns_has_full_page_scan(ir, thresh=0.85):
+        return 0
+    sample_txt = " ".join(w.text for w in ir.words[:400])
+    if "\ufffd" in sample_txt:
+        return 0
+    pua = sum(1 for ch in sample_txt if 0xE000 <= ord(ch) <= 0xF8FF)
+    if pua / max(1, len(sample_txt)) > 0.01:
+        return 0
+
+    repaired = 0
+    for reg in regions:
+        cat = str(reg.get("category") or "").lower()
+        if cat not in _NS_PROSE_CATS:
+            continue
+        bb = reg.get("bbox")
+        text = reg.get("content")
+        if not (isinstance(bb, (list, tuple)) and len(bb) == 4 and isinstance(text, str) and len(text.strip()) >= 8):
+            continue
+        if "<table" in text.lower() or "$$" in text or "```" in text or "\\frac" in text:
+            continue
+
+        x0, y0, x1, y1 = (float(bb[0]) - 8.0, float(bb[1]) - 8.0, float(bb[2]) + 8.0, float(bb[3]) + 8.0)
+        sel = [
+            (w.bbox[1], w.bbox[0], max(4.0, w.bbox[3] - w.bbox[1]), _clean_ligatures(w.text.strip()))
+            for w in ir.words
+            if x0 <= 0.5 * (w.bbox[0] + w.bbox[2]) <= x1
+            and y0 <= 0.5 * (w.bbox[1] + w.bbox[3]) <= y1
+            and w.text.strip()
+        ]
+        if len(sel) < 3 or len(sel) > 2500:
+            continue
+        sel.sort(key=lambda z: (round(z[0] / 5.0), z[1]))
+        pdf_toks = [(z[3], z[0], z[2]) for z in sel]
+
+        pieces = _NS_WS_TOKEN_RE.findall(text)
+        v_meta: list[tuple[int, str, str, str]] = []
+        for i, pc in enumerate(pieces):
+            if pc.isspace():
+                continue
+            pref, core, suf = _ns_split_markup(pc)
+            if core:
+                v_meta.append((i, pref, core, suf))
+        if len(v_meta) < 3 or len(v_meta) > 2500:
+            continue
+
+        v_norm = [_ns_strip_accents_lower(x[2]) for x in v_meta]
+        p_cores: list[str] = []
+        for raw_p, _, _ in pdf_toks:
+            _, pc, _ = _ns_split_markup(raw_p)
+            p_cores.append(pc if pc else raw_p)
+        p_norm = [_ns_strip_accents_lower(x) for x in p_cores]
+
+        sm = difflib.SequenceMatcher(None, v_norm, p_norm, autojunk=False)
+        is_nonlat = _ns_has_non_latin(text) or _ns_has_non_latin(" ".join(p_cores[:40]))
+        if sm.ratio() < (0.50 if is_nonlat else 0.78):
+            continue
+
+        ops = sm.get_opcodes()
+        lig_suspects = 0
+        for tag, i1, i2, j1, j2 in ops:
+            if tag == "replace" and (i2 - i1) == (j2 - j1):
+                for k in range(i2 - i1):
+                    if _ns_is_broken_ligature_pair(v_meta[i1 + k][2], p_cores[j1 + k]):
+                        lig_suspects += 1
+        if lig_suspects >= 2:
+            continue
+
+        out_pieces = list(pieces)
+        changed = 0
+        for oi, (tag, i1, i2, j1, j2) in enumerate(ops):
+            if tag == "equal":
+                for k in range(i2 - i1):
+                    p_idx, pref, v_core, suf = v_meta[i1 + k]
+                    p_core = p_cores[j1 + k]
+                    if (
+                        v_core != p_core
+                        and not any(c in _SUPER_CHARS for c in v_core)
+                        and any(ord(c) > 127 for c in p_core)
+                        and _ns_should_snap_1to1(v_core, p_core, True)
+                    ):
+                        out_pieces[p_idx] = f"{pref}{p_core}{suf}"
+                        changed += 1
+                continue
+            if tag != "replace":
+                continue
+            left_ok = oi > 0 and ops[oi - 1][0] == "equal" and (ops[oi - 1][2] - ops[oi - 1][1]) >= 1
+            right_ok = oi + 1 < len(ops) and ops[oi + 1][0] == "equal" and (ops[oi + 1][2] - ops[oi + 1][1]) >= 1
+            strict_anchored = left_ok and right_ok
+            vn, pn = i2 - i1, j2 - j1
+            if vn == pn and vn <= 4:
+                for k in range(vn):
+                    p_idx, pref, v_core, suf = v_meta[i1 + k]
+                    p_core = p_cores[j1 + k]
+                    if _ns_should_snap_1to1(v_core, p_core, strict_anchored):
+                        out_pieces[p_idx] = f"{pref}{p_core}{suf}"
+                        changed += 1
+            elif strict_anchored and vn == 1 and pn == 2:
+                v_core = v_meta[i1][2]
+                p1, p2 = p_cores[j1], p_cores[j1 + 1]
+                y1_p, h1_p, y2_p = pdf_toks[j1][1], max(6.0, pdf_toks[j1][2]), pdf_toks[j1 + 1][1]
+                if (
+                    (_ns_has_mixed_scripts(v_core) or (_ns_has_non_latin(v_core) and len(v_core) >= 8))
+                    and abs(y1_p - y2_p) <= h1_p * 0.5
+                    and _ns_is_clean_pdf_tok(p1)
+                    and _ns_is_clean_pdf_tok(p2)
+                    and not p1.endswith(("-", "–", "—"))
+                    and p1.isalpha()
+                    and p2.isalpha()
+                    and len(p1) >= 2
+                    and len(p2) >= 2
+                    and _ns_strip_accents_lower(v_core) == _ns_strip_accents_lower(p1 + p2)
+                ):
+                    p_idx, pref, _, suf = v_meta[i1]
+                    out_pieces[p_idx] = f"{pref}{p1} {p2}{suf}"
+                    changed += 1
+
+        if changed > 0:
+            reg["content"] = "".join(out_pieces)
+            repaired += changed
+
+    return repaired
+
+
+def _is_clean_nonlatin_script_char(ch: str) -> bool:
+    cp = ord(ch)
+    return (
+        (0x0370 <= cp <= 0x03FF)  # Greek
+        or (0x0400 <= cp <= 0x04FF)  # Cyrillic
+        or (0x0530 <= cp <= 0x058F)  # Armenian
+        or (0x0900 <= cp <= 0x0D7F)  # Indic Unicode
+        or (0x0E00 <= cp <= 0x109F)  # Thai, Lao, Tibetan, Myanmar
+        or (0x10A0 <= cp <= 0x10FF)  # Georgian
+        or (0x1780 <= cp <= 0x17FF)  # Khmer
+    )
+
+
+def ground_clean_nonlatin_regions_a2(regions: list[dict[str, Any]], ir: PdfPageIR) -> int:
+    """100% Apache-2.0 ISO-32000 Unicode grounding for clean non-Latin born-digital PDF regions (`pypdfium2`, zero fitz)."""
+    if not ir.is_digital_pdf or ir.is_garbled_text or not ir.tounicode_clean or not ir.lines:
+        return 0
+    if _ns_has_full_page_scan(ir, thresh=0.85):
+        return 0
+    full_txt = " ".join(ln.text for ln in ir.lines)
+    if "\ufffd" in full_txt or any(0xE000 <= ord(c) <= 0xF8FF for c in full_txt):
+        return 0
+    alphas = [c for c in full_txt if c.isalpha()]
+    if len(alphas) < 40:
+        return 0
+    # Exclude RTL scripts (Arabic/Hebrew visual order can differ from logical order in PDF streams)
+    rtl_cnt = sum(1 for c in alphas if 0x0590 <= ord(c) <= 0x06FF or 0x0750 <= ord(c) <= 0x077F)
+    if (rtl_cnt / float(len(alphas))) >= 0.25:
+        return 0
+    nl_share = sum(1 for c in alphas if _is_clean_nonlatin_script_char(c)) / float(len(alphas))
+    if nl_share < 0.45:
+        return 0
+
+    fixed = 0
+    for reg in regions:
+        cat = str(reg.get("category") or "").lower()
+        if cat in ("table", "chart", "image", "seal", "header_image", "footer_image", "display_formula"):
+            continue
+        bb = reg.get("bbox")
+        if not (isinstance(bb, (list, tuple)) and len(bb) == 4):
+            continue
+        x0, y0, x1, y1 = (float(bb[0]) - 6.0, float(bb[1]) - 6.0, float(bb[2]) + 6.0, float(bb[3]) + 6.0)
+        rlines = [
+            ln
+            for ln in ir.lines
+            if x0 <= 0.5 * (ln.bbox[0] + ln.bbox[2]) <= x1
+            and y0 <= 0.5 * (ln.bbox[1] + ln.bbox[3]) <= y1
+            and ln.text.strip()
+        ]
+        if not rlines:
+            continue
+        rlines.sort(key=lambda ln: (round(ln.bbox[1] / 5.0), ln.bbox[0]))
+        ptxt = " ".join(" ".join(ln.text.split()) for ln in rlines).strip()
+        if len(ptxt) < 10:
+            continue
+        p_alphas = [c for c in ptxt if c.isalpha()]
+        if len(p_alphas) < 8:
+            continue
+        if (sum(1 for c in p_alphas if _is_clean_nonlatin_script_char(c)) / float(len(p_alphas))) < 0.40:
+            continue
+        vtxt = str(reg.get("content") or "")
+        if "<table" in vtxt.lower():
+            continue
+        m_hdr = re.match(r"^(#{1,6}\s+)", vtxt)
+        hdr = m_hdr.group(1) if m_hdr else ""
+        v_body = vtxt[len(hdr) :].strip()
+        # Require at least basic length sanity so we never overwrite a small region with a whole-column dump
+        if len(v_body) >= 8 and not (0.45 <= (len(ptxt) / max(1, len(v_body))) <= 2.2):
+            continue
+        sim = difflib.SequenceMatcher(None, v_body, ptxt).ratio()
+        if sim < 0.92:
+            reg["content"] = hdr + ptxt
+            fixed += 1
+    return fixed
+
+
+_LT_TOK_RE = re.compile(r"[0-9A-Za-z\u00C0-\u024F\u4E00-\u9FFF]+")
+_LT_TIGHTEN_CATS: frozenset[str] = frozenset(
+    {
+        "header",
+        "footer",
+        "doc_title",
+        "paragraph_title",
+        "heading",
+        "text",
+        "list",
+        "list_item",
+        "caption",
+        "footnote",
+        "aside_text",
+        "number",
+        "table",
+    }
+)
+
+
+def _lt_toks(s: str) -> list[str]:
+    return [t.lower() for t in _LT_TOK_RE.findall(_TAG_STRIP_RE.sub(" ", s))]
+
+
+def tighten_layout_bboxes_words_a2(
+    regions: list[dict[str, Any]],
+    ir: PdfPageIR,
+    *,
+    max_ratio: float = 0.82,
+) -> int:
+    """100% Apache-2.0 Pure PDF-Word Layout BBox Tightener (`pypdfium2` `ir.words`, ZERO text mutation)."""
+    if not ir.is_digital_pdf or ir.is_garbled_text or len(ir.words) < 15 or ir.auto_derotate_cw != 0:
+        return 0
+    if _ns_has_full_page_scan(ir, thresh=0.75):
+        return 0
+
+    words_1000: list[tuple[float, float, float, float, str]] = []
+    for w in ir.words:
+        wb = w.ink_bbox if w.ink_bbox is not None else w.bbox
+        for tk in _LT_TOK_RE.findall(w.text):
+            words_1000.append((wb[0], wb[1], wb[2], wb[3], tk.lower()))
+    if len(words_1000) < 15:
+        return 0
+
+    tightened = 0
+    for reg in regions:
+        cat = str(reg.get("category") or "").lower()
+        if cat not in _LT_TIGHTEN_CATS:
+            continue
+        bb = reg.get("bbox")
+        txt = str(reg.get("content") or "")
+        if not (isinstance(bb, (list, tuple)) and len(bb) == 4):
+            continue
+        rtoks = _lt_toks(txt)
+        if len(rtoks) < 2 or (cat == "table" and len(rtoks) < 10):
+            continue
+        x0, y0, x1, y1 = (float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3]))
+        rset = set(rtoks)
+        in_w = [
+            w
+            for w in words_1000
+            if (x0 - 10.0) <= 0.5 * (w[0] + w[2]) <= (x1 + 10.0)
+            and (y0 - 10.0) <= 0.5 * (w[1] + w[3]) <= (y1 + 10.0)
+            and w[4] in rset
+        ]
+        if not in_w:
+            continue
+        hit_set = {w[4] for w in in_w}
+        if (len(hit_set & rset) / max(1, len(rset))) < 0.72:
+            continue
+        pbb = [
+            round(min(w[0] for w in in_w), 2),
+            round(min(w[1] for w in in_w), 2),
+            round(max(w[2] for w in in_w), 2),
+            round(max(w[3] for w in in_w), 2),
+        ]
+        v_area = max(1.0, (x1 - x0) * (y1 - y0))
+        p_area = max(1.0, (pbb[2] - pbb[0]) * (pbb[3] - pbb[1]))
+        ratio = p_area / v_area
+        if (
+            0.15 <= ratio <= max_ratio
+            and pbb[0] >= x0 - 8.0
+            and pbb[1] >= y0 - 8.0
+            and pbb[2] <= x1 + 8.0
+            and pbb[3] <= y1 + 8.0
+        ):
+            reg["bbox"] = pbb
+            tightened += 1
+    return tightened

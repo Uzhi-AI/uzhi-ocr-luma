@@ -15,8 +15,10 @@ Zero PyMuPDF (`fitz`) or GPL/AGPL dependencies.
 from __future__ import annotations
 
 import ctypes
+import math
 import re as _re
 import threading
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -116,6 +118,7 @@ class PdfSegment:
     seqno: int = 0
     is_dashed: bool = False
     is_white: bool = False
+    is_filled_rect: bool = False
 
 
 @dataclass(frozen=True)
@@ -177,6 +180,7 @@ class PdfPageIR:
     images: list[PdfImageBox] = field(default_factory=list)
     white_masks: list[tuple[int, float, float, float, float]] = field(default_factory=list)
     tounicode_clean: bool = True
+    auto_derotate_cw: int = 0
 
 
 def render_pdf_page_rgb(
@@ -323,9 +327,11 @@ def _is_garbled_text(text: str) -> bool:
     )
     if bad / len(s) > 0.08:
         return True
-    # Detect classic Caesar-shifted/CID-garbage streams (excessive symbols/control density)
-    alnum = sum(1 for ch in s if ch.isalnum())
-    if len(s) >= 40 and (alnum / len(s)) < 0.35:
+    # Detect classic Caesar-shifted/CID-garbage streams (excessive symbols/control density),
+    # ignoring legitimate form fill-in blanks (`_____`) and TOC dot/dash leaders (`.....`, `-----`).
+    s_eff = _re.sub(r"([_.\-\u2013\u2014\u00b7\u2026])\1{2,}", "", s)
+    alnum = sum(1 for ch in s_eff if ch.isalnum())
+    if len(s_eff) >= 40 and (alnum / len(s_eff)) < 0.35:
         return True
     return False
 
@@ -819,6 +825,7 @@ def _extract_vector_paths(
         has_bezier_sp: list[bool] = []
         cur: list[tuple[float, float]] = []
         cur_bez = False
+        bez_buf: list[tuple[float, float]] = []
         px = ctypes.c_float()
         py = ctypes.c_float()
         for si in range(n_seg):
@@ -831,15 +838,35 @@ def _extract_vector_paths(
             tx, ty = _apply_matrix(px.value, py.value, ctm)
             nx, ny = _pt_to_norm_page(page_raw, tx, ty)
             if stype == _FPDF_SEGMENT_MOVETO:
+                if bez_buf:
+                    cur.append(bez_buf[-1])
+                    bez_buf.clear()
                 if cur:
                     subpaths.append(cur)
                     has_bezier_sp.append(cur_bez)
                 cur = [(round(nx, 2), round(ny, 2))]
                 cur_bez = False
+            elif stype == _FPDF_SEGMENT_BEZIERTO:
+                cur_bez = True
+                bez_buf.append((nx, ny))
+                if len(bez_buf) == 3:
+                    # ISO-32000 cubic Bezier (P0, C1, C2, P3): sample on-curve midpoint B(0.5) & endpoint P3
+                    # instead of pushing off-curve control points C1, C2 as fake polyline vertices!
+                    p0 = cur[-1] if cur else bez_buf[0]
+                    c1, c2, p3 = bez_buf[0], bez_buf[1], bez_buf[2]
+                    mx = 0.125 * p0[0] + 0.375 * c1[0] + 0.375 * c2[0] + 0.125 * p3[0]
+                    my = 0.125 * p0[1] + 0.375 * c1[1] + 0.375 * c2[1] + 0.125 * p3[1]
+                    cur.append((round(mx, 2), round(my, 2)))
+                    cur.append((round(p3[0], 2), round(p3[1], 2)))
+                    bez_buf.clear()
             else:
-                if stype == _FPDF_SEGMENT_BEZIERTO:
-                    cur_bez = True
+                if bez_buf:
+                    cur.append(bez_buf[-1])
+                    bez_buf.clear()
                 cur.append((round(nx, 2), round(ny, 2)))
+        if bez_buf:
+            cur.append((round(bez_buf[-1][0], 2), round(bez_buf[-1][1], 2)))
+            bez_buf.clear()
         if cur:
             subpaths.append(cur)
             has_bezier_sp.append(cur_bez)
@@ -970,6 +997,7 @@ def _extract_vector_paths(
                                 seqno=seqno,
                                 is_dashed=False,
                                 is_white=is_white_col,
+                                is_filled_rect=True,
                             )
                         )
                     elif filled and bw <= 4.0 and bh >= 2.5:
@@ -985,6 +1013,7 @@ def _extract_vector_paths(
                                 seqno=seqno,
                                 is_dashed=False,
                                 is_white=is_white_col,
+                                is_filled_rect=True,
                             )
                         )
                     else:
@@ -1203,6 +1232,62 @@ def _extract_form_widgets(
     return widgets
 
 
+def _detect_pdf_auto_derotate_cw(page: pdfium.PdfPage) -> int:
+    """Pure Apache-2.0 ISO-32000 text-direction detector using PDFium `FPDFText_GetCharAngle`.
+
+    Returns clockwise degrees (0/90/180/270) needed to make a sideways/upside-down digital PDF upright.
+    Guards:
+      1) Skip pages with PDF `/Rotate != 0` (PDFium `page.render()` already honors `/Rotate`).
+      2) Skip full-page raster scans (any image covering >= 85% of page area) so invisible OCR layers
+         never mis-rotate scanned pages.
+    """
+    page_raw = page.raw
+    if hasattr(pdfium_c, "FPDFPage_GetRotation"):
+        if int(pdfium_c.FPDFPage_GetRotation(page_raw)) != 0:
+            return 0
+    if not hasattr(pdfium_c, "FPDFText_GetCharAngle"):
+        return 0
+
+    # Guard 2: full-page raster scan check (~0.3ms, zero path extraction needed)
+    if hasattr(pdfium_c, "FPDFPageObj_GetBounds"):
+        n_objs = int(pdfium_c.FPDFPage_CountObjects(page_raw))
+        l_f, b_f, r_f, t_f = ctypes.c_float(), ctypes.c_float(), ctypes.c_float(), ctypes.c_float()
+        for i in range(min(n_objs, 4000)):
+            obj = pdfium_c.FPDFPage_GetObject(page_raw, i)
+            if not obj or int(pdfium_c.FPDFPageObj_GetType(obj)) != _FPDF_PAGEOBJ_IMAGE:
+                continue
+            if pdfium_c.FPDFPageObj_GetBounds(obj, ctypes.byref(l_f), ctypes.byref(b_f), ctypes.byref(r_f), ctypes.byref(t_f)):
+                nb = _box_pt_to_norm_page(page_raw, l_f.value, b_f.value, r_f.value, t_f.value)
+                cov = max(0.0, nb[2] - nb[0]) * max(0.0, nb[3] - nb[1]) / 1_000_000.0
+                if cov >= 0.85:
+                    return 0
+
+    textpage = page.get_textpage()
+    try:
+        tp_raw = textpage.raw
+        n_chars = int(pdfium_c.FPDFText_CountChars(tp_raw))
+        if n_chars < 80:
+            return 0
+        dirs: Counter[int] = Counter()
+        for i in range(n_chars):
+            uc = int(pdfium_c.FPDFText_GetUnicode(tp_raw, i))
+            if uc <= 32 or (0xD800 <= uc <= 0xDFFF):
+                continue
+            ang = float(pdfium_c.FPDFText_GetCharAngle(tp_raw, i)) % (2.0 * math.pi)
+            deg_ccw = int(round(math.degrees(ang) / 90.0) * 90) % 360
+            # Verified empirically across 90/180/270 rotated PDFs: CW correction == (360 - deg_ccw) % 360
+            dirs[(360 - deg_ccw) % 360] += 1
+        tot = sum(dirs.values())
+        if tot < 80:
+            return 0
+        dom_cw, cnt = dirs.most_common(1)[0]
+        if dom_cw != 0 and (cnt / float(tot)) >= 0.70:
+            return int(dom_cw)
+        return 0
+    finally:
+        textpage.close()
+
+
 def extract_pdf_page_ir(
     pdf_path: Path,
     page_index: int = 0,
@@ -1223,6 +1308,7 @@ def extract_pdf_page_ir(
                 words, lines, markers, garbled, tu_clean = _extract_words_and_lines(page)
                 non_ws_chars = sum(len(w.text) for w in words)
                 is_digital = (non_ws_chars >= 16) and (not garbled) and (not invisible_ocr)
+                auto_derot_cw = _detect_pdf_auto_derotate_cw(page) if is_digital else 0
 
                 h_lines: list[PdfSegment] = []
                 v_lines: list[PdfSegment] = []
@@ -1256,6 +1342,7 @@ def extract_pdf_page_ir(
                     images=images,
                     white_masks=white_masks,
                     tounicode_clean=tu_clean,
+                    auto_derotate_cw=auto_derot_cw,
                 )
             finally:
                 page.close()

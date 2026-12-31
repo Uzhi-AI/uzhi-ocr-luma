@@ -13,11 +13,13 @@ Design guarantees:
 from __future__ import annotations
 
 import base64
+import copy
 import html
 import io
 import json
 import math
 import re
+import statistics
 import time
 import urllib.error
 import urllib.request
@@ -30,6 +32,16 @@ import numpy as np
 from PIL import Image, ImageFilter, ImageOps
 
 from .pdf_page_ir import PdfPageIR, extract_pdf_page_ir, render_pdf_crop_rgb, render_pdf_page_rgb
+from .vision_refiners import (
+    TABLE_CROP_PROMPT,
+    detect_chart_subpanels,
+    merge_subpanel_chart_objs,
+    needs_table_refinement,
+    sanitize_table_html_no_th,
+    select_better_table_html,
+    split_tall_table_bands,
+    stitch_banded_table_htmls,
+)
 from .visual_ruler_a2 import needs_legend_expanded_crop
 
 # Exact universal prompts matched to the single unified 0.85B weight
@@ -229,8 +241,9 @@ def _encode_pil_jpeg_b64(img: Image.Image, quality: int = 92) -> str:
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-_SHORT_LOOP_RE = re.compile(r"(.{4,23}?)\1{11,}", re.DOTALL)
+_SHORT_LOOP_RE = re.compile(r"(.{4,23}?)\1{23,}", re.DOTALL)
 _LONG_LOOP_RE = re.compile(r"(.{24,120}?)\1{4,}", re.DOTALL)
+_PURE_TRIVIAL_TD_RE = re.compile(r"^(?:\s*<t[hd]\b[^>]*>\s*(?:0|0\.0|0\.00|-|—|–|n/a|na)?\s*</t[hd]>\s*)+$", re.IGNORECASE)
 _EMPTY_CELL_SPAM_RE = re.compile(r"(?:<t[hd][^>]*>\s*</t[hd]>\s*){25,}", re.IGNORECASE)
 _TR_UNIT_RE = re.compile(r"<tr\b[^>]*>.*?</tr>", re.IGNORECASE | re.DOTALL)
 _TAG_CLEAN_RE = re.compile(r"<[^>]+>")
@@ -241,8 +254,12 @@ def _has_repetition_loop(text: str) -> bool:
     if len(text) < 400:
         return False
     tail = text[-1400:]
-    if _LONG_LOOP_RE.search(tail):
-        return True
+    ml = _LONG_LOOP_RE.search(tail)
+    if ml:
+        unit = ml.group(1)
+        # Never false-positive on legitimate actuarial/financial table rows of repeated <td>0</td>/<td>-</td> cells
+        if not (_PURE_TRIVIAL_TD_RE.fullmatch(unit) and len(ml.group(0)) < 240):
+            return True
     m = _SHORT_LOOP_RE.search(tail)
     if m and m.group(1).strip():
         return True
@@ -260,6 +277,31 @@ def _has_repetition_loop(text: str) -> bool:
             if len(top_tok) <= 3 and (top_cnt / len(words)) >= 0.45:
                 return True
     return False
+
+
+def _rotate_pil_cw(im: Image.Image, deg_cw: int) -> Image.Image:
+    if deg_cw == 90:
+        return im.transpose(Image.Transpose.ROTATE_270)
+    if deg_cw == 180:
+        return im.transpose(Image.Transpose.ROTATE_180)
+    if deg_cw == 270:
+        return im.transpose(Image.Transpose.ROTATE_90)
+    return im
+
+
+def _inv_bbox_derot_cw(bb: list[float], deg_cw: int) -> list[float]:
+    if deg_cw == 0 or not (isinstance(bb, list) and len(bb) == 4):
+        return bb
+    x0, y0, x1, y1 = [float(v) for v in bb]
+    if deg_cw == 90:
+        nx0, ny0, nx1, ny1 = y0, 1000.0 - x1, y1, 1000.0 - x0
+    elif deg_cw == 180:
+        nx0, ny0, nx1, ny1 = 1000.0 - x1, 1000.0 - y1, 1000.0 - x0, 1000.0 - y0
+    elif deg_cw == 270:
+        nx0, ny0, nx1, ny1 = 1000.0 - y1, x0, 1000.0 - y0, x1
+    else:
+        return bb
+    return [round(max(0.0, min(1000.0, v)), 1) for v in (min(nx0, nx1), min(ny0, ny1), max(nx0, nx1), max(ny0, ny1))]
 
 
 def _detect_sideways_orientation_score(img: Image.Image) -> float:
@@ -891,30 +933,197 @@ def _extract_pdf_chart_bags(
     return toks, nums
 
 
+def _parse_chart_scalar_float(s: Any) -> float | None:
+    m = _NUM_RE.search(str(s).replace(",", ""))
+    if not m:
+        return None
+    try:
+        v = float(m.group(0))
+        return v if math.isfinite(v) else None
+    except Exception:
+        return None
+
+
+def _pair_chart_value_sim(fmap_a: dict[tuple[str, ...], str], fmap_b: dict[tuple[str, ...], str]) -> float:
+    """Symmetric Dice similarity of numeric chart leaves (5% strict / 12.5% half-credit tolerance)."""
+    if not fmap_a or not fmap_b:
+        return 0.0
+    na = {k: v for k, s in fmap_a.items() if (v := _parse_chart_scalar_float(s)) is not None}
+    nb = {k: v for k, s in fmap_b.items() if (v := _parse_chart_scalar_float(s)) is not None}
+    if not na or not nb:
+        return 0.0
+    common = set(na) & set(nb)
+    if not common:
+        return 0.0
+    hits = 0.0
+    for k in common:
+        a, b = na[k], nb[k]
+        tol = max(0.05 * max(abs(a), abs(b)), 0.05)
+        diff = abs(a - b)
+        if diff <= tol:
+            hits += 1.0
+        elif diff <= 2.5 * tol:
+            hits += 0.5
+    return (2.0 * hits) / float(len(na) + len(nb))
+
+
+def _median_blend_fixed_anchor(
+    anchor_raw: dict[str, Any],
+    peer_fmaps: list[dict[tuple[str, ...], str]],
+    *,
+    rel_tol: float = 0.22,
+    max_peer_spread: float = 0.12,
+) -> dict[str, Any]:
+    """Low-spread peer-consensus pointwise median fusion preserving anchor schema & formatting."""
+    anchor = copy.deepcopy(anchor_raw)
+
+    def _calc(v0: float, prefix: tuple[str, ...]) -> float | None:
+        peers: list[float] = []
+        for pm in peer_fmaps:
+            ps = pm.get(prefix)
+            if not ps:
+                continue
+            vp = _parse_chart_scalar_float(ps)
+            if vp is None:
+                continue
+            if abs(vp - v0) <= max(0.05, rel_tol * max(abs(v0), abs(vp))):
+                peers.append(vp)
+        if len(peers) < 2:
+            return None
+        med = float(statistics.median([v0] + peers))
+        if abs(med - v0) <= 1e-9:
+            return None
+        if (max(peers) - min(peers)) > max(0.05, max_peer_spread * max(1.0, abs(med))):
+            return None
+        return med
+
+    def _blend(node: Any, prefix: tuple[str, ...] = ()) -> Any:
+        if isinstance(node, dict):
+            return {k: _blend(v, prefix + (str(k).strip().lower(),)) for k, v in node.items()}
+        if isinstance(node, list):
+            return [_blend(v, prefix + (str(idx),)) for idx, v in enumerate(node)]
+        if isinstance(node, (int, float)) and not isinstance(node, bool):
+            med = _calc(float(node), prefix)
+            if med is not None:
+                return int(round(med)) if isinstance(node, int) else round(med, 4)
+            return node
+        if isinstance(node, str):
+            # Never mutate comma-grouped numbers or multi-number compound cells
+            if "," in node or len(_NUM_RE.findall(node)) != 1:
+                return node
+            m0 = _NUM_RE.search(node)
+            if not m0:
+                return node
+            v0 = _parse_chart_scalar_float(m0.group(0))
+            if v0 is None:
+                return node
+            med = _calc(v0, prefix)
+            if med is not None:
+                raw_num = m0.group(0)
+                if "." in raw_num:
+                    dec = len(raw_num.split(".")[1])
+                    rep = f"{med:.{dec}f}"
+                else:
+                    rep = str(int(round(med)))
+                return node[: m0.start()] + rep + node[m0.end() :]
+        return node
+
+    if isinstance(anchor.get("values"), dict):
+        anchor["values"] = _blend(anchor["values"])
+    elif isinstance(anchor.get("panels"), dict):
+        anchor["panels"] = _blend(anchor["panels"])
+    return anchor
+
+
+def _chart_series_lists(node: Any) -> list[list[float]]:
+    out: list[list[float]] = []
+    if isinstance(node, dict):
+        nums: list[float] = []
+        for v in node.values():
+            if isinstance(v, (dict, list)):
+                out.extend(_chart_series_lists(v))
+            else:
+                fv = _parse_chart_scalar_float(v)
+                if fv is not None:
+                    nums.append(fv)
+        if len(nums) >= 5:
+            out.append(nums)
+    elif isinstance(node, list):
+        for v in node:
+            if isinstance(v, (dict, list)):
+                out.extend(_chart_series_lists(v))
+    return out
+
+
+def _chart_has_const_collapse(obj: dict[str, Any], fmap: dict[tuple[str, ...], str]) -> bool:
+    """Pure-physics stuck-value / constant-value collapse detector for autoregressive chart JSON."""
+    vals = [fv for s in fmap.values() if (fv := _parse_chart_scalar_float(s)) is not None]
+    if len(vals) >= 6:
+        top_c = Counter(round(v, 3) for v in vals).most_common(1)[0][1]
+        if (top_c / float(len(vals))) >= 0.75:
+            return True
+    body = obj.get("values") if isinstance(obj.get("values"), dict) else obj.get("panels")
+    for sl in _chart_series_lists(body):
+        top_v, top_c = Counter(round(v, 3) for v in sl).most_common(1)[0]
+        if abs(top_v) > 1e-6 and top_c >= 5 and (top_c / float(len(sl))) >= 0.80:
+            return True
+        if abs(top_v) <= 1e-6 and top_c >= 6 and top_c == len(sl):
+            return True
+    return False
+
+
+def _chart_is_rep_loop(obj: dict[str, Any], fmap: dict[tuple[str, ...], str]) -> bool:
+    raw_s = json.dumps(obj, ensure_ascii=False)
+    if len(raw_s) > 22000:
+        return True
+    vals = [fv for s in fmap.values() if (fv := _parse_chart_scalar_float(s)) is not None]
+    if len(vals) >= 20:
+        top_c = Counter(round(v, 3) for v in vals).most_common(1)[0][1]
+        if (top_c / float(len(vals))) >= 0.85:
+            return True
+    if len(raw_s) >= 1200:
+        chunks = [raw_s[i : i + 40] for i in range(0, len(raw_s) - 40, 40)]
+        if chunks and Counter(chunks).most_common(1)[0][1] >= max(8, int(0.35 * len(chunks))):
+            return True
+    return False
+
+
 def select_best_chart_view_a2(
     views: list[dict[str, Any]],
     bbox: tuple[float, float, float, float],
     ir: PdfPageIR | None,
 ) -> dict[str, Any] | None:
-    """100% Apache-2.0 Pure-Math Multi-View Chart Selector (OW_V13.3_APEX: Raw Winner + Placeholder Guard).
+    """100% Apache-2.0 Pure-Math Multi-View Chart Selector & Low-Spread Median Estimator.
 
-    Ranks views using ISO-32000 vector-lock & interior data-label F1, then returns the RAW
-    (un-mutated) winning view so the full guarded `calibrate_charts_universal` runs cleanly downstream.
-    Never downgrades a clean base view to a placeholder-named view or a sparser schema.
+    Tier 1: ISO-32000 Vector-Lock Winner (with dual-Y collapse & inflated-hallucination guards).
+    Tier 2: Data-Labeled Digital PDF Dual-Signal Upgrade (with placeholder & tf1 drop guards).
+    Tier 3a: Pure-Math Grounded Minimum Bayes Risk (MBR) Consensus over deduplicated views.
+    Tier 3b: Low-Spread Peer-Consensus Pointwise Median Fusion on non-printed-label charts.
     """
-    valid = [
+    valid_all = [
         v
         for v in views
         if isinstance(v, dict)
         and ((isinstance(v.get("values"), dict) and v["values"]) or (isinstance(v.get("panels"), dict) and v["panels"]))
         and "<table" in chart_json_to_html_markdown(v).lower()
     ]
-    if not valid:
+    if not valid_all:
         return None
+    if len(valid_all) == 1:
+        return valid_all[0]
+
+    # Deduplicate exact identical JSON views (keeps idx 0 = base, prevents identical views from double-voting in MBR)
+    valid: list[dict[str, Any]] = []
+    seen_js: set[str] = set()
+    for v in valid_all:
+        sig = json.dumps(v, sort_keys=True, ensure_ascii=False)
+        if sig not in seen_js:
+            seen_js.add(sig)
+            valid.append(v)
     if len(valid) == 1:
         return valid[0]
 
-    from .vector_chart_engine import score_chart_vector_lock
+    from .vector_chart_engine import score_chart_vector_lock_detailed
 
     p_toks, p_nums = _extract_pdf_chart_bags(ir, bbox)
     has_p_toks = sum(p_toks.values()) >= 6
@@ -958,19 +1167,26 @@ def select_best_chart_view_a2(
         return out
 
     scored: list[dict[str, Any]] = []
+    is_dual_y_any = False
     for idx, v in enumerate(valid):
-        cal_obj, mpts, mser, _ = score_chart_vector_lock(v, bbox, ir)
+        cal_obj, mpts, mser, _, daxes, is_dual_y = score_chart_vector_lock_detailed(v, bbox, ir)
+        is_dual_y_any = is_dual_y_any or is_dual_y
         ct, cn = _extract_chart_anchor_bags(cal_obj)
         tf1 = _counter_bag_f1(ct, p_toks) if has_p_toks else 0.0
         nf1 = _counter_bag_f1(cn, p_nums) if has_p_nums else 0.0
         body = v.get("values") if isinstance(v.get("values"), dict) else v.get("panels")
         nc, _ = _count_chart_scalars(body)
+        fmap = _flatten_leaf_numbers(body)
         scored.append(
             {
                 "idx": idx,
                 "raw": v,
                 "mpts": mpts,
                 "mser": mser,
+                "daxes": daxes,
+                "m_ratio": float(mpts) / float(max(1, nc)),
+                "ct": ct,
+                "cn": cn,
                 "tf1": tf1,
                 "nf1": nf1,
                 "dl": 0.70 * nf1 + 0.30 * tf1,
@@ -978,41 +1194,79 @@ def select_best_chart_view_a2(
                 "n_schema": _schema_count(v),
                 "ph": needs_legend_expanded_crop(v),
                 "compound": _has_compound_multi_num_cells(v),
+                "fmap": fmap,
             }
         )
 
-    b = scored[0]
-    # Rule 1: Born-Digital Vector-Lock Winner (never accept placeholder series or compound multi-number cells over clean base!)
-    elig_v = [
-        s
-        for s in scored
-        if not (s["ph"] and not b["ph"])
-        and not (s["compound"] and not b["compound"])
-        and s["n_schema"] >= b["n_schema"]
-    ]
-    best_v = max(elig_v, key=lambda s: (s["mpts"], s["mser"], round(s["tf1"], 3), -int(s["ph"]), s["nc"]))
-    if best_v["mpts"] >= 4:
-        if best_v["idx"] == 0:
-            return b["raw"]
-        if (
-            (
-                best_v["mpts"] >= b["mpts"] + 4
-                and best_v["mpts"] >= int(b["mpts"] * 1.25)
-                and best_v["tf1"] >= b["tf1"] - 0.02
-                and best_v["nc"] >= 0.80 * b["nc"]
-            )
-            or (b["ph"] and not best_v["ph"] and best_v["mpts"] >= b["mpts"] and best_v["tf1"] >= b["tf1"])
-        ):
-            return _finalize(best_v["raw"], b["raw"])
-        return b["raw"]
+    n = len(scored)
+    for i in range(n):
+        sims: list[float] = []
+        for j in range(n):
+            if i == j:
+                continue
+            st_ij = _counter_bag_f1(scored[i]["ct"], scored[j]["ct"])
+            sv_ij = _pair_chart_value_sim(scored[i]["fmap"], scored[j]["fmap"])
+            sims.append(0.40 * st_ij + 0.60 * sv_ij)
+        scored[i]["mbr"] = sum(sims) / max(1, len(sims))
 
-    # Rule 2: Data-Labeled Digital PDF Dual-Signal Upgrade (never drop schema, add placeholders, or pack compound numbers)
-    if has_p_nums:
+    b = scored[0]
+
+    def _is_inflated_hallucination(s: dict[str, Any]) -> bool:
+        if s["idx"] == 0 or b["nc"] < 4 or b["mpts"] < 4:
+            return False
+        if s["nc"] > max(b["nc"] + 12, int(b["nc"] * 1.65)):
+            return s["m_ratio"] < 0.75
+        return False
+
+    def _is_dual_y_collapse(s: dict[str, Any]) -> bool:
+        if s["idx"] == 0 or not is_dual_y_any:
+            return False
+        if s["daxes"] < b["daxes"]:
+            return True
+        if b["n_schema"] == 2 and s["mser"] >= 2 and s["daxes"] == 1:
+            return True
+        return False
+
+    # Rule 1: Born-Digital Vector-Lock Winner
+    def _passes_rule1_upgrade(s: dict[str, Any]) -> bool:
+        if s["idx"] == 0:
+            return True
+        if s["mpts"] < 4:
+            return False
+        if (s["ph"] and not b["ph"]) or (s["compound"] and not b["compound"]):
+            return False
+        if _is_inflated_hallucination(s) or _is_dual_y_collapse(s) or s["n_schema"] < b["n_schema"]:
+            return False
+        if b["ph"] and not s["ph"] and s["mpts"] >= b["mpts"] and s["tf1"] >= b["tf1"]:
+            return True
+        return (
+            (
+                (s["daxes"] > b["daxes"] and s["mpts"] >= b["mpts"] and s["m_ratio"] >= b["m_ratio"] - 0.05)
+                or (s["mpts"] >= b["mpts"] + 4 and s["mpts"] >= int(b["mpts"] * 1.25))
+            )
+            and s["tf1"] >= b["tf1"] - 0.02
+            and s["nc"] >= 0.80 * b["nc"]
+        )
+
+    elig_v = [s for s in scored if _passes_rule1_upgrade(s)]
+    best_v = max(
+        elig_v,
+        key=lambda s: (s["daxes"], s["mpts"], s["mser"], round(s["tf1"], 3), -int(s["ph"]), s["nc"]),
+    )
+    chosen: dict[str, Any] | None = None
+    if best_v["idx"] != 0:
+        chosen = best_v
+    elif b["mpts"] >= 4:
+        chosen = b
+
+    # Rule 2: Data-Labeled Digital PDF Dual-Signal Upgrade
+    if chosen is None and has_p_nums:
         elig_d = [
             s
             for s in scored
             if not (s["ph"] and not b["ph"])
             and not (s["compound"] and not b["compound"])
+            and not _is_dual_y_collapse(s)
             and s["n_schema"] >= b["n_schema"]
         ]
         best_d = max(elig_d, key=lambda s: (s["dl"], -int(s["ph"]), s["nc"]))
@@ -1021,20 +1275,141 @@ def select_best_chart_view_a2(
             and best_d["dl"] >= b["dl"] + 0.045
             and best_d["nf1"] >= b["nf1"] + 0.020
             and best_d["nc"] >= 0.75 * b["nc"]
+            and (best_d["nf1"] >= 0.20 or best_d["tf1"] >= b["tf1"] - 0.02)
         ):
-            return _finalize(best_d["raw"], b["raw"])
-        if b["ph"]:
+            chosen = best_d
+        elif b["ph"]:
             for s in scored[1:]:
                 if (
                     not s["ph"]
                     and not s["compound"]
+                    and not _is_dual_y_collapse(s)
                     and s["n_schema"] >= b["n_schema"]
                     and s["dl"] >= b["dl"] - 0.01
                     and s["nc"] >= 0.80 * b["nc"]
                 ):
-                    return _finalize(s["raw"], b["raw"])
+                    chosen = s
+                    break
 
-    return b["raw"]
+    # Rule 3a: Pure-Math Grounded Minimum Bayes Risk (MBR) Consensus
+    # Never let ungrounded MBR override a greedy base view that already matches >=70% of exact printed PDF numbers!
+    if chosen is None and n >= 3 and not (has_p_nums and b["nf1"] >= 0.70):
+        elig_m = [
+            s
+            for s in scored
+            if not (s["ph"] and not b["ph"])
+            and not (s["compound"] and not b["compound"])
+            and not _is_dual_y_collapse(s)
+            and s["n_schema"] >= b["n_schema"]
+            and s["nc"] >= 0.75 * b["nc"]
+            and (b["nc"] < 4 or s["nc"] <= max(b["nc"] + 15, int(b["nc"] * 1.8)))
+        ]
+        if elig_m:
+            best_m = max(
+                elig_m,
+                key=lambda s: (
+                    round(s["mbr"] + 0.25 * s["tf1"] + 0.20 * s["nf1"], 4),
+                    -int(s["ph"]),
+                    s["nc"],
+                ),
+            )
+            if best_m["idx"] != 0:
+                margin = best_m["mbr"] - b["mbr"]
+                nf_ok = (
+                    (best_m["nf1"] >= b["nf1"])
+                    if (has_p_nums and b["nf1"] >= 0.20)
+                    else (best_m["nf1"] >= b["nf1"] - 0.015)
+                )
+                if (
+                    (b["ph"] and not best_m["ph"] and best_m["mbr"] >= b["mbr"] - 0.02 and nf_ok)
+                    or (margin >= 0.025 and best_m["tf1"] >= b["tf1"] - 0.015 and nf_ok)
+                ):
+                    chosen = best_m
+
+    if chosen is None:
+        chosen = b
+
+    # Rule 3c: Pure-Physics Constant-Collapse & RANSAC Completeness Consensus Rescue
+    # If the chosen chart exhibits constant/stuck-value collapse (and >=2 non-collapsed peers conserve >=90% points),
+    # OR if >=3 healthy non-collapsed peers form a tight consensus cluster (median sim >= 0.70) with >=1.35x (+8)
+    # more points while chosen is an outlier (max sim to cluster <= 0.35), swap cleanly to the cluster medoid.
+    healthy_sc = [
+        s
+        for s in scored
+        if not _chart_is_rep_loop(s["raw"], s["fmap"]) and not _chart_has_const_collapse(s["raw"], s["fmap"])
+    ]
+    if len(healthy_sc) >= 2 and _chart_has_const_collapse(chosen["raw"], chosen["fmap"]):
+        conserved = [
+            s
+            for s in healthy_sc
+            if int(0.90 * chosen["nc"]) <= s["nc"] <= max(30, int(3.0 * max(1, chosen["nc"])))
+            and not _is_dual_y_collapse(s)
+        ]
+        if len(conserved) >= 2:
+            chosen = max(
+                conserved,
+                key=lambda s: (
+                    sum(_pair_chart_value_sim(s["fmap"], p["fmap"]) for p in conserved if p["idx"] != s["idx"])
+                    / max(1, len(conserved) - 1),
+                    s["nc"],
+                ),
+            )
+    elif len(healthy_sc) >= 3 and chosen["mpts"] < 4:
+        best_cl_cand: dict[str, Any] | None = None
+        best_cl_sc = -1.0
+        for i_h, sh in enumerate(healthy_sc):
+            nbrs = [
+                p
+                for j_h, p in enumerate(healthy_sc)
+                if i_h == j_h or _pair_chart_value_sim(sh["fmap"], p["fmap"]) >= 0.70
+            ]
+            if len(nbrs) < 3 or _is_dual_y_collapse(sh):
+                continue
+            pair_sims = [
+                _pair_chart_value_sim(nbrs[a]["fmap"], nbrs[b]["fmap"])
+                for a in range(len(nbrs))
+                for b in range(a + 1, len(nbrs))
+            ]
+            med_in = float(statistics.median(pair_sims)) if pair_sims else 0.0
+            if med_in < 0.70:
+                continue
+            cur_sims = [_pair_chart_value_sim(chosen["fmap"], p["fmap"]) for p in nbrs]
+            if max(cur_sims) > 0.35:
+                continue
+            if sh["nc"] < int(1.35 * max(1, chosen["nc"])) or sh["nc"] < chosen["nc"] + 8:
+                continue
+            sc_cl = float(len(nbrs)) + med_in
+            if sc_cl > best_cl_sc:
+                best_cl_sc = sc_cl
+                best_cl_cand = sh
+        if best_cl_cand is not None:
+            chosen = best_cl_cand
+
+    out_obj = _finalize(chosen["raw"], b["raw"])
+
+    # Rule 3b: Low-Spread Peer-Consensus Pointwise Median Fusion on non-printed-label charts
+    if chosen["nf1"] < 0.35:
+        w_keys = set(chosen["fmap"].keys())
+        if len(w_keys) >= 3:
+            peer_fmaps: list[dict[tuple[str, ...], str]] = []
+            for s in scored:
+                if s["idx"] == chosen["idx"] or _is_dual_y_collapse(s):
+                    continue
+                ov = len(w_keys & set(s["fmap"].keys())) / float(len(w_keys))
+                if ov >= 0.80 and _pair_chart_value_sim(chosen["fmap"], s["fmap"]) >= 0.40:
+                    peer_fmaps.append(s["fmap"])
+            if len(peer_fmaps) >= 2:
+                out_obj = _finalize(
+                    _median_blend_fixed_anchor(out_obj, peer_fmaps, rel_tol=0.22, max_peer_spread=0.12),
+                    b["raw"],
+                )
+
+    return out_obj
+
+
+DEFAULT_FULL_PAGE_DPI: float = 260.0
+DEFAULT_FULL_PAGE_MAX_SIDE: int = 2600
+DEFAULT_CROP_DPI: float = 350.0
 
 
 class SingleWeightVllmParser:
@@ -1045,15 +1420,16 @@ class SingleWeightVllmParser:
         endpoint_url: str,
         model_name: str,
         *,
-        full_page_dpi: float = 200.0,
-        full_page_max_side: int = 4096,
-        crop_dpi: float = 350.0,
+        full_page_dpi: float = DEFAULT_FULL_PAGE_DPI,
+        full_page_max_side: int = DEFAULT_FULL_PAGE_MAX_SIDE,
+        crop_dpi: float = DEFAULT_CROP_DPI,
         timeout_sec: float = 180.0,
         enable_chart_crop_refine: bool = True,
         enable_dense_table_crop_refine: bool = True,
         enable_dualmode_pdf_grounding: bool = False,
         multiview_raster_charts: bool = False,
         enable_selective_vecview_charts: bool = True,
+        enable_pdf_ir_inspection: bool = True,
     ) -> None:
         self.endpoint_url = endpoint_url.rstrip("/")
         self.model_name = model_name
@@ -1066,6 +1442,7 @@ class SingleWeightVllmParser:
         self.enable_dualmode_pdf_grounding = enable_dualmode_pdf_grounding
         self.multiview_raster_charts = multiview_raster_charts
         self.enable_selective_vecview_charts = enable_selective_vecview_charts
+        self.enable_pdf_ir_inspection = enable_pdf_ir_inspection
 
     def _chat_image(self, img: Image.Image, prompt: str, max_tokens: int = 16384, temperature: float = 0.0, repetition_penalty: float | None = None) -> tuple[str, str]:
         safe_prompt = prompt.encode("utf-8", errors="ignore").decode("utf-8", errors="ignore").replace("\x00", "")
@@ -1127,25 +1504,24 @@ class SingleWeightVllmParser:
         ]
         merged: list[dict[str, Any]] = []
         for y_start, y_end, band_img in bands:
-            raw, fin = self._chat_image(band_img, PROMPT_STRUCTURED_JSON, max_tokens=10240)
+            raw, fin = self._chat_image(band_img, PROMPT_STRUCTURED_JSON, max_tokens=8192)
             regs = _parse_regions_json(raw)
             if not regs or fin == "length" or _has_repetition_loop(raw):
-                raw2, fin2 = self._chat_image(band_img, PROMPT_STRUCTURED_JSON, max_tokens=10240, repetition_penalty=1.08)
+                raw2, fin2 = self._chat_image(band_img, PROMPT_STRUCTURED_JSON, max_tokens=8192, repetition_penalty=1.08)
                 regs2 = _parse_regions_json(raw2)
                 if regs2 and fin2 != "length" and not _has_repetition_loop(raw2):
                     raw, fin, regs = raw2, fin2, regs2
             span = y_end - y_start
-            if not regs or fin == "length" or _has_repetition_loop(raw):
-                # Band itself truncated/looped (e.g. ultra-dense half-page table) -> Markdown rescue for this band
-                raw_md, fin_md = self._chat_image(band_img, PROMPT_MARKDOWN, max_tokens=10240)
+            if not regs:
+                # Only fall back to Markdown when JSON parse completely failed (avoid 3rd 8192-tok stall on dense bands)
+                raw_md, fin_md = self._chat_image(band_img, PROMPT_MARKDOWN, max_tokens=8192, repetition_penalty=1.08)
                 if raw_md.strip() and not _has_repetition_loop(raw_md):
                     gy0 = round((0.0 if y_start == 0.0 else 0.50) * 1000.0, 2)
                     gy1 = round((0.50 if y_start == 0.0 else 1.0) * 1000.0, 2)
                     cat = "table" if "<table" in raw_md.lower() else "text"
                     merged.append({"bbox": [0.0, gy0, 1000.0, gy1], "category": cat, "content": raw_md.strip()})
                     continue
-                if not regs:
-                    return None
+                return None
             for r in regs:
                 x0, by0, x1, by1 = r["bbox"]
                 gy0 = round((y_start + (by0 / 1000.0) * span) * 1000.0, 2)
@@ -1172,19 +1548,58 @@ class SingleWeightVllmParser:
                 merged.append({"bbox": [x0, gy0, x1, gy1], "category": r["category"], "content": r["content"]})
         return merged if merged else None
 
+    def _render_crop_oriented(
+        self,
+        pdf_path: Path,
+        bbox: tuple[float, float, float, float],
+        page_index: int,
+        *,
+        dpi: float,
+        pad_frac: float,
+        max_side: int = 2400,
+        derot_cw: int = 0,
+    ) -> Image.Image:
+        if derot_cw == 0:
+            return _cap_img_side(
+                render_pdf_crop_rgb(pdf_path, bbox, page_index=page_index, dpi=dpi, pad_frac=pad_frac, max_side=max_side),
+                max_side,
+            )
+        full_hi = _rotate_pil_cw(
+            render_pdf_page_rgb(pdf_path, page_index=page_index, dpi=dpi, max_side=4800), derot_cw
+        )
+        try:
+            fw, fh = full_hi.size
+            x0, y0, x1, y1 = bbox
+            bw, bh = max(1.0, x1 - x0), max(1.0, y1 - y0)
+            px, py = max(8.0, bw * pad_frac), max(8.0, bh * pad_frac)
+            box = (
+                max(0, int(round(max(0.0, x0 - px) / 1000.0 * fw))),
+                max(0, int(round(max(0.0, y0 - py) / 1000.0 * fh))),
+                min(fw, max(1, int(round(min(1000.0, x1 + px) / 1000.0 * fw)))),
+                min(fh, max(1, int(round(min(1000.0, y1 + py) / 1000.0 * fh)))),
+            )
+            crop = full_hi.crop(box) if (box[2] > box[0] + 2 and box[3] > box[1] + 2) else full_hi.copy()
+            return _cap_img_side(crop, max_side)
+        finally:
+            full_hi.close()
+
     def _refine_charts(
         self,
         pdf_path: Path,
         page_index: int,
         regions: list[dict[str, Any]],
         page_ir: PdfPageIR | None = None,
+        *,
+        derot_cw: int = 0,
     ) -> int:
         """3-tier 100% Apache-2.0 chart cascade on the exact same 0.85B single weight:
-          Tier 1: Calibrated pypdfium2 + Pillow visual ruler crop (when exact linear axis detected)
-          Tier 2: High-DPI lossless PNG crop (+ optional 3-view self-consistency)
+          Tier 1: High-DPI lossless PNG crop + monotonic whitespace-gutter multi-panel split
+          Tier 2: Selective Multi-View Apache-2.0 VecView Rescue (350/400/450 DPI)
           Tier 3: Clipped-legend expansion retry + uncovered `figure_title` gap rescue
         """
         refined = 0
+        path_ir_loaded = bool(page_ir is not None and (page_ir.rects or page_ir.polylines or page_ir.h_lines))
+        path_ir: PdfPageIR | None = page_ir if path_ir_loaded else None
 
         def _parse_chart_region(
             bbox: tuple[float, float, float, float], is_explicit: bool
@@ -1194,17 +1609,36 @@ class SingleWeightVllmParser:
             extra_views: list[dict[str, Any]] = []
             raw_base = ""
 
-            # Tier 1: Clean crisp lossless PNG chart crop (100% pure vision — zero PDF vector peek!)
-            crop_img = _cap_img_side(
-                render_pdf_crop_rgb(pdf_path, (x0, y0, x1, y1), page_index=page_index, dpi=self.crop_dpi, pad_frac=0.05),
-                2200,
+            # Tier 1: Clean crisp lossless PNG chart crop + pure-vision monotonic multi-panel split
+            crop_img = self._render_crop_oriented(
+                pdf_path, (x0, y0, x1, y1), page_index, dpi=self.crop_dpi, pad_frac=0.05, max_side=2200, derot_cw=derot_cw
             )
             try:
                 raw_base, _ = self._chat_image(crop_img, PROMPT_CHART_JSON, max_tokens=8192)
                 p0 = _parse_chart_json(raw_base)
+                if is_explicit and p0 is not None:
+                    sub_boxes = detect_chart_subpanels(crop_img)
+                    if len(sub_boxes) >= 2:
+                        panel_objs: list[dict[str, Any] | None] = []
+                        for sb in sub_boxes:
+                            scrop = crop_img.crop(sb)
+                            try:
+                                sraw, _ = self._chat_image(scrop, PROMPT_CHART_JSON, max_tokens=8192)
+                                panel_objs.append(_parse_chart_json(sraw))
+                            finally:
+                                scrop.close()
+                        merged_mp, used_mp = merge_subpanel_chart_objs(p0, panel_objs)
+                        if used_mp and merged_mp is not None:
+                            p0 = merged_mp
                 if is_explicit and self.multiview_raster_charts and p0 is not None:
-                    crop_wide = render_pdf_crop_rgb(
-                        pdf_path, (x0, y0, x1, y1), page_index=page_index, dpi=max(300.0, self.crop_dpi - 70.0), pad_frac=0.06
+                    crop_wide = self._render_crop_oriented(
+                        pdf_path,
+                        (x0, y0, x1, y1),
+                        page_index,
+                        dpi=max(300.0, self.crop_dpi - 70.0),
+                        pad_frac=0.06,
+                        max_side=2200,
+                        derot_cw=derot_cw,
                     )
                     crop_crisp = ImageOps.autocontrast(crop_img.filter(ImageFilter.SHARPEN), cutoff=1)
                     try:
@@ -1220,10 +1654,21 @@ class SingleWeightVllmParser:
             finally:
                 crop_img.close()
 
-            # Tier 2: Selective 450-DPI Apache-2.0 VecView Rescue
+            # Tier 2: Selective Multi-View Apache-2.0 VecView Rescue
             # Keeps `parsed` 100% pure-vision (for strict `pure_vision` track honesty!) and stores
-            # `extra_views` so `document_parser_full` applies ISO-32000 Vector-Lock / Data-Label selection!
+            # `extra_views` so `document_parser_full` applies ISO-32000 Vector-Lock / Data-Label / MBR / Median!
             if is_explicit and self.enable_selective_vecview_charts and pdf_path.suffix.lower() == ".pdf":
+                nonlocal path_ir_loaded, path_ir
+                if not path_ir_loaded and page_ir is not None and page_ir.is_digital_pdf:
+                    path_ir_loaded = True
+                    try:
+                        path_ir = extract_pdf_page_ir(
+                            pdf_path, page_index=page_index, extract_paths=True, extract_widgets=False
+                        )
+                    except Exception:
+                        path_ir = page_ir
+                chk_ir = path_ir if path_ir is not None else page_ir
+                chk_box = tuple(_inv_bbox_derot_cw([x0, y0, x1, y1], derot_cw)) if derot_cw else (x0, y0, x1, y1)
                 need_rescue = False
                 if parsed is None:
                     need_rescue = True
@@ -1234,31 +1679,32 @@ class SingleWeightVllmParser:
                     tot0, num0 = _count_chart_scalars(b0)
                     if tot0 == 0 or num0 == 0:
                         need_rescue = True
-                    elif page_ir is not None and page_ir.is_digital_pdf:
+                    elif chk_ir is not None and chk_ir.is_digital_pdf and derot_cw == 0:
                         from .vector_chart_engine import score_chart_vector_lock
 
-                        _, mpts0, _, has_vec = score_chart_vector_lock(parsed, (x0, y0, x1, y1), page_ir)
+                        _, mpts0, _, has_vec = score_chart_vector_lock(parsed, chk_box, chk_ir)
                         if has_vec and mpts0 < 4:
                             need_rescue = True
                         else:
-                            _, p_nums = _extract_pdf_chart_bags(page_ir, (x0, y0, x1, y1))
+                            _, p_nums = _extract_pdf_chart_bags(chk_ir, chk_box)
                             if sum(p_nums.values()) >= 5:
                                 _, cn0 = _extract_chart_anchor_bags(parsed)
                                 if _counter_bag_f1(cn0, p_nums) < 0.72:
                                     need_rescue = True
+                            elif not has_vec:
+                                need_rescue = True
+                    elif chk_ir is not None:
+                        need_rescue = True
 
                 if need_rescue:
                     rescue_views: list[dict[str, Any]] = [parsed] if parsed is not None else []
-                    for pad_f, temp_v, rpen_v in ((0.06, 0.35, 1.05), (0.12, 0.25, 1.08), (0.18, 0.0, 1.08)):
-                        rv_img = _cap_img_side(
-                            render_pdf_crop_rgb(
-                                pdf_path,
-                                (x0, y0, x1, y1),
-                                page_index=page_index,
-                                dpi=max(450.0, self.crop_dpi),
-                                pad_frac=pad_f,
-                            ),
-                            2400,
+                    for dpi_v, pad_f, temp_v, rpen_v in (
+                        (min(350.0, self.crop_dpi), 0.06, 0.30, 1.05),
+                        (400.0, 0.14, 0.0, 1.05),
+                        (max(450.0, self.crop_dpi), 0.12, 0.25, 1.08),
+                    ):
+                        rv_img = self._render_crop_oriented(
+                            pdf_path, (x0, y0, x1, y1), page_index, dpi=dpi_v, pad_frac=pad_f, max_side=2400, derot_cw=derot_cw
                         )
                         try:
                             rv_raw, _ = self._chat_image(
@@ -1282,8 +1728,8 @@ class SingleWeightVllmParser:
             # Tier 3: Legend-expansion retry if series names are generic color/placeholder labels (pure vision!)
             if is_explicit and parsed is not None and needs_legend_expanded_crop(parsed):
                 exp_box = (max(0.0, x0 - 35.0), max(0.0, y0 - 95.0), min(1000.0, x1 + 35.0), min(1000.0, y1 + 85.0))
-                exp_img = render_pdf_crop_rgb(
-                    pdf_path, exp_box, page_index=page_index, dpi=min(400.0, self.crop_dpi), pad_frac=0.02
+                exp_img = self._render_crop_oriented(
+                    pdf_path, exp_box, page_index, dpi=min(400.0, self.crop_dpi), pad_frac=0.02, max_side=2400, derot_cw=derot_cw
                 )
                 try:
                     raw_exp, _ = self._chat_image(exp_img, PROMPT_CHART_JSON, max_tokens=8192)
@@ -1360,64 +1806,128 @@ class SingleWeightVllmParser:
         page_index: int,
         regions: list[dict[str, Any]],
         page_ir: PdfPageIR | None = None,
+        *,
+        page_finish_reason: str | None = None,
+        derot_cw: int = 0,
     ) -> int:
-        """0.1ms deterministic HTML grid-parity / closure / pypdfium2-recall Table TTC Best-of-3."""
+        """Strictly monotonic Phase A-2 high-DPI table crop + tall-table band stitching + deterministic TTC."""
         refined = 0
-        ttc_budget = 0
+        budget = 0
         for reg in regions:
-            if reg["category"] != "table" or ttc_budget >= 3:
+            if reg["category"] != "table" or budget >= 4:
                 continue
-            content = str(reg.get("content") or "")
-            x0, y0, x1, y1 = reg["bbox"]
+            x0, y0, x1, y1 = [float(v) for v in reg["bbox"]]
+            orig_content = str(reg.get("content") or "")
 
+            # Extract digital PDF words inside this table bbox ONCE for both Stage 1 & Stage 2 guards
             tbl_words: list[str] | None = None
-            if page_ir is not None and page_ir.is_digital_pdf and page_ir.words:
+            if page_ir is not None and page_ir.is_digital_pdf and page_ir.words and derot_cw == 0:
                 tbl_words = [
                     w.text
                     for w in page_ir.words
-                    if (x0 - 10.0) <= 0.5 * (w.bbox[0] + w.bbox[2]) <= (x1 + 10.0)
+                    if (x0 - 15.0) <= 0.5 * (w.bbox[0] + w.bbox[2]) <= (x1 + 15.0)
                     and (y0 - 10.0) <= 0.5 * (w.bbox[1] + w.bbox[3]) <= (y1 + 10.0)
                     and w.text.strip()
                 ]
+            _, orig_det = _table_deterministic_score(orig_content, tbl_words)
+            orig_pdf_rec = float(orig_det["pdf_recall"]) if (tbl_words and len(tbl_words) >= 12) else None
 
-            tables_cur = _TABLE_BLOCK_RE.findall(content)
-            cur_html = "\n\n".join(tables_cur) if tables_cur else content
-            best_sc, diag = _table_deterministic_score(cur_html, tbl_words)
-            # Strictly rescue ONLY unclosed/truncated or collapsed (<2-row) tables; never overwrite healthy closed Pass-1 tables!
-            if diag.get("closed") and int(diag.get("n_rows") or 0) >= 2:
-                continue
-
-            ttc_budget += 1
-            crop_img = _cap_img_side(render_pdf_crop_rgb(
-                pdf_path, (x0, y0, x1, y1), page_index=page_index, dpi=self.crop_dpi, pad_frac=0.03
-            ), 2200)
-            best_html = cur_html
+            # Stage 1: Monotonic Phase A-2 high-DPI crop refinement (col_mismatch, dense_tall, broken/truncated, low_pdf_recall)
+            should_a2, reason_a2 = needs_table_refinement(reg, page_finish_reason=page_finish_reason)
+            if not should_a2 and tbl_words and len(tbl_words) >= 24 and float(orig_det.get("pdf_recall", 1.0)) < 0.62:
+                should_a2, reason_a2 = True, "low_pdf_recall"
+            crop_img: Image.Image | None = None
+            stage1_hit_length = False
             try:
-                for temp in (0.0, 0.25, 0.45):
-                    raw_t, fin_t = self._chat_image(crop_img, PROMPT_TABLE_CROP, max_tokens=12288, temperature=temp)
-                    if fin_t == "length":
-                        # Giant overflowing table: stop sampling retries immediately instead of burning 3x12k tokens!
-                        break
-                    if _has_repetition_loop(raw_t):
-                        continue
-                    cands = _TABLE_BLOCK_RE.findall(raw_t)
-                    if not cands:
-                        continue
-                    cand_html = "\n\n".join(cands)
-                    sc, c_diag = _table_deterministic_score(cand_html, tbl_words)
-                    old_rows = int(diag.get("n_rows") or 0)
-                    cand_rows = int(c_diag.get("n_rows") or 0)
-                    if sc > best_sc + 0.06 and c_diag.get("closed") and cand_rows >= max(2, int(old_rows * 0.85)):
-                        best_sc = sc
-                        best_html = cand_html
-                        if not c_diag.get("defect") and sc >= 0.96:
-                            break
-            finally:
-                crop_img.close()
+                if should_a2:
+                    budget += 1
+                    crop_img = self._render_crop_oriented(
+                        pdf_path, (x0, y0, x1, y1), page_index, dpi=self.crop_dpi, pad_frac=0.045, max_side=2400, derot_cw=derot_cw
+                    )
+                    cand_raw, fin_c = self._chat_image(crop_img, TABLE_CROP_PROMPT, max_tokens=8192, temperature=0.0)
+                    stage1_hit_length = fin_c == "length"
+                    cand_html = cand_raw
+                    if (stage1_hit_length or not sanitize_table_html_no_th(cand_html)) and crop_img.height > 1700:
+                        bands = split_tall_table_bands(crop_img)[:3]
+                        if len(bands) >= 2:
+                            band_htmls: list[str] = []
+                            for bd in bands:
+                                try:
+                                    braw, _ = self._chat_image(
+                                        bd, TABLE_CROP_PROMPT, max_tokens=6144, temperature=0.0, repetition_penalty=1.08
+                                    )
+                                    band_htmls.append(braw)
+                                finally:
+                                    if bd is not crop_img:
+                                        bd.close()
+                            stitched = stitch_banded_table_htmls(band_htmls)
+                            if stitched:
+                                cand_html = stitched
+                    ref_pdf_rec = None
+                    if orig_pdf_rec is not None:
+                        clean_c = sanitize_table_html_no_th(cand_html)
+                        if clean_c:
+                            _, ref_det = _table_deterministic_score(clean_c, tbl_words)
+                            ref_pdf_rec = float(ref_det["pdf_recall"])
+                    chosen_html, accepted, _ = select_better_table_html(
+                        orig_content,
+                        cand_html,
+                        reason_a2,
+                        orig_pdf_recall=orig_pdf_rec,
+                        ref_pdf_recall=ref_pdf_rec,
+                    )
+                    if accepted:
+                        reg["content"] = chosen_html
+                        refined += 1
 
-            if best_html != cur_html:
-                reg["content"] = best_html
-                refined += 1
+                # Stage 2: Follow-on 0.1ms deterministic TTC Best-of-2 ONLY if a defect persists
+                cur_content = str(reg.get("content") or "")
+                tables_cur = _TABLE_BLOCK_RE.findall(cur_content)
+                cur_html = "\n\n".join(tables_cur) if tables_cur else cur_content
+                best_sc, diag = _table_deterministic_score(cur_html, tbl_words)
+                low_rec_defect = bool(tbl_words and len(tbl_words) >= 24 and float(diag.get("pdf_recall", 1.0)) < 0.62)
+                if diag.get("defect") and (not stage1_hit_length or low_rec_defect) and budget < 4:
+                    if crop_img is None:
+                        budget += 1
+                        crop_img = self._render_crop_oriented(
+                            pdf_path, (x0, y0, x1, y1), page_index, dpi=self.crop_dpi, pad_frac=0.045, max_side=2400, derot_cw=derot_cw
+                        )
+                    best_html = cur_html
+                    cur_modal_w = int(diag.get("modal_w") or 0)
+                    cur_pdf_rec = float(diag.get("pdf_recall", 1.0))
+                    for temp in (0.25, 0.45):
+                        raw_t, fin_t = self._chat_image(
+                            crop_img, TABLE_CROP_PROMPT, max_tokens=8192, temperature=temp, repetition_penalty=1.05
+                        )
+                        if fin_t == "length":
+                            break
+                        if _has_repetition_loop(raw_t):
+                            continue
+                        cands = _TABLE_BLOCK_RE.findall(raw_t)
+                        if not cands:
+                            continue
+                        cand_html = "\n\n".join(cands)
+                        sc, c_diag = _table_deterministic_score(cand_html, tbl_words)
+                        old_rows = int(diag.get("n_rows") or 0)
+                        cand_rows = int(c_diag.get("n_rows") or 0)
+                        cand_modal_w = int(c_diag.get("modal_w") or 0)
+                        cand_pdf_rec = float(c_diag.get("pdf_recall", 1.0))
+                        # Guard against column clipping or PDF lexical drop on already-closed tables
+                        if diag.get("closed") and cur_modal_w >= 3 and cand_modal_w < cur_modal_w and not low_rec_defect:
+                            continue
+                        if tbl_words and len(tbl_words) >= 12 and cand_pdf_rec < cur_pdf_rec - 0.03:
+                            continue
+                        if sc > best_sc + 0.03 and c_diag.get("closed") and cand_rows >= max(2, int(old_rows * 0.88)):
+                            best_sc = sc
+                            best_html = cand_html
+                            if not c_diag.get("defect") and sc >= 0.96:
+                                break
+                    if best_html != cur_html:
+                        reg["content"] = best_html
+                        refined += 1
+            finally:
+                if crop_img is not None:
+                    crop_img.close()
         return refined
 
     def parse_pdf_page(self, pdf_path: Path, page_index: int = 0) -> CleanPageParseResult:
@@ -1429,15 +1939,22 @@ class SingleWeightVllmParser:
             dpi=self.full_page_dpi,
             max_side=self.full_page_max_side,
         )
-        pw, ph = page_img.size
+        orig_pw, orig_ph = page_img.size
 
-        # Fast lightweight pypdfium2 text-layer IR (paths=False, ~5ms) for Table TTC & Visual Ruler axes
+        # Fast lightweight pypdfium2 text-layer IR (paths=False, ~5ms) for auto-derotate & Table TTC
+        # Strictly disabled when `enable_pdf_ir_inspection=False` (pure-vision mode: zero PDF inspection beyond raster render).
         page_ir: PdfPageIR | None = None
-        if pdf_path.suffix.lower() == ".pdf":
+        if self.enable_pdf_ir_inspection and pdf_path.suffix.lower() == ".pdf":
             try:
                 page_ir = extract_pdf_page_ir(pdf_path, page_index=page_index, extract_paths=False, extract_widgets=False)
             except Exception:
                 page_ir = None
+
+        derot_cw = int(getattr(page_ir, "auto_derotate_cw", 0) or 0) if page_ir is not None else 0
+        if derot_cw:
+            rot_img = _rotate_pil_cw(page_img, derot_cw)
+            page_img.close()
+            page_img = rot_img
 
         raw1, fin1 = self._chat_image(page_img, PROMPT_STRUCTURED_JSON, max_tokens=16384)
         regions = _parse_regions_json(raw1)
@@ -1451,14 +1968,17 @@ class SingleWeightVllmParser:
             if pdf_ch >= 400 and vlm_ch < int(pdf_ch * 0.35):
                 need_eos_rescue = True
 
-        if regions is None or fin1 == "length" or _has_repetition_loop(raw1) or need_eos_rescue:
+        # Only trigger 2-band rescue on genuine parse failure, length truncation, severe loop, or born-digital EOS drop
+        severe_loop = _has_repetition_loop(raw1) and (fin1 == "length" or regions is None or len(raw1) >= 6500)
+        if regions is None or fin1 == "length" or severe_loop or need_eos_rescue:
             rot_rescued = False
-            if (page_ir is None or not page_ir.is_digital_pdf) and _detect_sideways_orientation_score(page_img) >= 1.32:
+            if (page_ir is None or not page_ir.is_digital_pdf) and derot_cw == 0 and _detect_sideways_orientation_score(page_img) >= 1.32:
                 best_rot_regs: list[dict[str, Any]] | None = None
                 best_rot_len = 0
                 for deg in (90, 270):
                     r_img = page_img.rotate(deg, expand=True)
                     raw_r, fin_r = self._chat_image(r_img, PROMPT_STRUCTURED_JSON, max_tokens=10240)
+                    r_img.close()
                     regs_r = _parse_regions_json(raw_r)
                     if regs_r and fin_r != "length" and not _has_repetition_loop(raw_r):
                         rlen = sum(len(str(x.get("content") or "")) for x in regs_r)
@@ -1495,10 +2015,22 @@ class SingleWeightVllmParser:
             all_txt = "\n".join(str(x.get("content") or "") for x in regions)
             n_chk = len(_CHK_GLYPH_RE.findall(all_txt))
             n_charts = sum(1 for x in regions if x.get("category") == "chart")
-            is_dense_form = (n_charts == 0) and (n_chk >= 4)
+            text_heights = [
+                float(x["bbox"][3]) - float(x["bbox"][1])
+                for x in regions
+                if isinstance(x.get("bbox"), list) and len(x["bbox"]) == 4
+            ]
+            med_h = sorted(text_heights)[len(text_heights) // 2] if text_heights else 999.0
+            is_dense_form = (n_charts == 0) and (
+                n_chk >= 3 or (len(regions) >= 16 and med_h <= 22.0 and len(all_txt) >= 1800)
+            )
             if is_dense_form:
                 try:
-                    hi_page = render_pdf_page_rgb(pdf_path, page_index=page_index, dpi=320.0, max_side=2800)
+                    hi_page = render_pdf_page_rgb(pdf_path, page_index=page_index, dpi=320.0, max_side=3200)
+                    if derot_cw:
+                        hi_rot = _rotate_pil_cw(hi_page, derot_cw)
+                        hi_page.close()
+                        hi_page = hi_rot
                     try:
                         z_regs = self._two_band_split_rescue(hi_page)
                     finally:
@@ -1516,24 +2048,28 @@ class SingleWeightVllmParser:
                 except Exception:
                     pass
 
-        chart_ir = page_ir
-        if (
-            self.enable_chart_crop_refine
-            and self.enable_selective_vecview_charts
-            and pdf_path.suffix.lower() == ".pdf"
-            and any(r.get("category") == "chart" for r in regions)
-        ):
-            try:
-                chart_ir = extract_pdf_page_ir(pdf_path, page_index=page_index, extract_paths=True, extract_widgets=False)
-            except Exception:
-                chart_ir = page_ir
-
-        refined_charts = self._refine_charts(pdf_path, page_index, regions, page_ir=chart_ir) if self.enable_chart_crop_refine else 0
+        refined_charts = (
+            self._refine_charts(pdf_path, page_index, regions, page_ir=page_ir, derot_cw=derot_cw)
+            if self.enable_chart_crop_refine
+            else 0
+        )
         refined_tables = (
-            self._refine_dense_tables(pdf_path, page_index, regions, page_ir=page_ir)
+            self._refine_dense_tables(
+                pdf_path,
+                page_index,
+                regions,
+                page_ir=page_ir,
+                page_finish_reason=fin1,
+                derot_cw=derot_cw,
+            )
             if self.enable_dense_table_crop_refine
             else 0
         )
+
+        if derot_cw:
+            for r in regions:
+                if isinstance(r.get("bbox"), list) and len(r["bbox"]) == 4:
+                    r["bbox"] = _inv_bbox_derot_cw(r["bbox"], derot_cw)
 
         md = regions_to_markdown(regions)
         if not md:
@@ -1546,11 +2082,12 @@ class SingleWeightVllmParser:
         return CleanPageParseResult(
             regions=regions,
             markdown=md,
-            page_width_px=pw,
-            page_height_px=ph,
+            page_width_px=orig_pw,
+            page_height_px=orig_ph,
             latency_ms=dt_ms,
             used_split_rescue=used_split,
             used_markdown_fallback=used_md_fb,
             refined_charts=refined_charts,
             refined_tables=refined_tables,
+            diagnostics={"auto_derotate_cw": derot_cw} if derot_cw else {},
         )

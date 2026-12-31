@@ -27,18 +27,28 @@ from .apache2_typography import calibrate_heading_hierarchy_ir, detect_rich_inli
 from .pdf_page_ir import PdfChar, PdfPageIR, PdfSegment, PdfWord, extract_pdf_page_ir
 from .single_weight_client import chart_json_to_html_markdown, regions_to_markdown, select_best_chart_view_a2
 from .vector_chart_engine import calibrate_charts_universal
-from .vector_form_engine import canonicalize_forms_universal, replace_inline_img_checkboxes_a2, verify_forms_universal
+from .vector_form_engine import (
+    canonicalize_acroform_line_ids_a2,
+    canonicalize_forms_universal,
+    recover_vector_and_glyph_checkboxes_a2,
+    replace_inline_img_checkboxes_a2,
+    rescue_omitted_margin_checkboxes_a2,
+    verify_forms_universal,
+)
 from .vector_table_engine import (
     merge_contiguous_bordered_tables,
     repair_table_colspans_pdf_geom,
     verify_tables_universal,
 )
 from .vector_text_layout_engine import (
+    ground_digital_prose_neuro_symbolic_a2,
+    ground_superscript_icon_hallucinations_a2,
     recover_omitted_digital_blocks,
     rescue_collapsed_digital_page,
     unbox_borderless_prose_tables,
     verify_digital_prose_tokens,
 )
+from .vision_refiners import merge_split_currency_columns_html
 
 _TAG_STRIP_RE = re.compile(r"</?[A-Za-z][^>\n]*>")
 _LATEX_CMD_RE = re.compile(r"\\[a-zA-Z]+")
@@ -1224,7 +1234,7 @@ def _wrap_phrase_in_markdown(
                     pat_list.append(rf"(?P<target>{t_pat}){sep}(?:{n_pat})")
             # Allow unanchored fallback when: no context, OR distinctive phrase, OR short phrase occurs UNIQUELY in region!
             # (Blocks marginal `"Deleted: class"` from striking innocent body word `"class"` occurring multiple times,
-            #  while keeping 100% recall on unique single-word strikeouts like `case-0245` / `case-0250`!)
+            #  while keeping 100% recall on unique single-word strikeouts when adjacent OCR context differs.)
             has_ctx = bool(prev_ctx or next_ctx)
             is_distinctive = len(cand.split()) >= 3 or _alnum_len(cand) >= 14
             allow_unanchored = (not has_ctx) or is_distinctive
@@ -1385,8 +1395,9 @@ def align_vector_text_decorations(regions: list[dict[str, Any]], ir: PdfPageIR) 
                 continue
             content = str(reg.get("content") or "")
             # Inside tables, project underlines ONLY on non-form, populated tables (protects blank fill grids & accounting borders!)
+            # Allow numeric-only underlines in redline tables where PDFium proves BOTH strikeout and underline on the page.
             if cat == "table" or "<table" in content.lower():
-                if page_has_form_widgets or not has_letters or _alnum_len(phrase) < 3:
+                if page_has_form_widgets or _alnum_len(phrase) < 3 or (not has_letters and not strike_items):
                     continue
                 if any(tok in content for tok in ("☐", "☑", "____", "[ ]", "[x]", "[X]")):
                     continue
@@ -1475,6 +1486,117 @@ def align_vector_text_decorations(regions: list[dict[str, Any]], ir: PdfPageIR) 
                             n_inline += 1
                             break
 
+    # Pure ISO-32000 contradiction flip, bracket-optional context-anchored recovery, and fuzzy phrase matching
+    # (Strictly shields chart regions so chart gridlines never receive <del>/<u>)
+    def _build_fuzzy_deco_re(phrase: str) -> re.Pattern[str] | None:
+        toks = re.findall(r"[A-Za-z0-9]+|[^\w\s]", phrase)
+        alnum = [t for t in toks if any(c.isalnum() for c in t)]
+        if len(alnum) < 2 or len(phrase.strip()) < 10:
+            return None
+        parts = [re.sub(r"([a-z])([A-Z])", r"\1\\s*\2", re.escape(t)) for t in alnum]
+        sep = r"(?:[\s\n\r,.;:!?()\[\]/\\\-–—\'\"’“”*_]{1,8})"
+        try:
+            return re.compile(r"(?<![A-Za-z0-9])" + sep.join(parts) + r"(?![A-Za-z0-9])", re.IGNORECASE)
+        except re.error:
+            return None
+
+    for reg in regions:
+        cat = str(reg.get("category") or "").lower()
+        if cat in ("image", "chart", "header_image", "footer_image") or reg.get("chart_json"):
+            continue
+        content = str(reg.get("content") or "")
+        if not content:
+            continue
+        orig_c = content
+        # Fix 1a: PDFium has vector underline, ZERO vector strikeout -> flip false ~~X~~ / <del>X</del> to <u>X</u>
+        if under_items and not strike_items and ("~~" in content or "<del" in content.lower()):
+            for it in under_items:
+                t = str(it.get("text") or "").strip()
+                if len(t) < 3:
+                    continue
+                for pat, rep in (
+                    (rf"~~{re.escape(t)}~~", f"<u>{t}</u>"),
+                    (rf"<del>{re.escape(t)}</del>", f"<u>{t}</u>"),
+                ):
+                    c2, n_sub = re.subn(pat, rep, content)
+                    if n_sub:
+                        content = c2
+                        n_under += n_sub
+        # Fix 1b: PDFium has vector strikeout, ZERO vector underline -> flip false <u>X</u> to ~~X~~
+        if strike_items and not under_items and "<u" in content.lower():
+            for it in strike_items:
+                t = str(it.get("text") or "").strip()
+                if len(t) < 3:
+                    continue
+                c2, n_sub = re.subn(rf"<u\b[^>]*>{re.escape(t)}</u>", f"~~{t}~~", content)
+                if n_sub:
+                    content = c2
+                    n_strike += n_sub
+        # Fix 2: Bracket-optional context-anchored strikeout/underline
+        if "<table" not in content.lower():
+            sep_b = r"(?:[\s*_]|</?(?:u|b|i|strong|em)>){1,14}"
+            for entries, ot, ct, is_st in ((strike_items, "~~", "~~", True), (under_items, "<u>", "</u>", False)):
+                for it in entries:
+                    t = str(it.get("text") or "").strip()
+                    if "[" not in t and "]" not in t:
+                        continue
+                    inner = t.strip("[]() ").strip()
+                    if len(inner) < 4 or not re.search(r"[A-Za-z]{3,}", inner):
+                        continue
+                    pv = str(it.get("prev") or "").strip()
+                    nx = str(it.get("next") or "").strip()
+                    if not pv and not nx:
+                        continue
+                    if pv and nx:
+                        pat = rf"({re.escape(pv)}{sep_b})(?<!~~)(?<!<del>)(?<!<u>)({re.escape(inner)})(?!~~)(?!</del>)(?!</u>)({sep_b}{re.escape(nx)})"
+                        c2, n_sub = re.subn(pat, rf"\g<1>{ot}\g<2>{ct}\g<3>", content)
+                    elif nx:
+                        pat = rf"(^|[\s#*>])(?<!~~)(?<!<del>)(?<!<u>)({re.escape(inner)})(?!~~)(?!</del>)(?!</u>)({sep_b}{re.escape(nx)})"
+                        c2, n_sub = re.subn(pat, rf"\g<1>{ot}\g<2>{ct}\g<3>", content, flags=re.MULTILINE)
+                    else:
+                        pat = rf"({re.escape(pv)}{sep_b})(?<!~~)(?<!<del>)(?<!<u>)({re.escape(inner)})(?!~~)(?!</del>)(?!</u>)(?=[\s.,;:!?<]|$)"
+                        c2, n_sub = re.subn(pat, rf"\g<1>{ot}\g<2>{ct}", content)
+                    if n_sub:
+                        content = c2
+                        if is_st:
+                            n_strike += n_sub
+                        else:
+                            n_under += n_sub
+        # Fix 3: Dash/whitespace/punctuation-tolerant single-match fuzzy vector strikeout
+        # Works in both prose (`~~...~~`) and HTML table cells (`<del>...</del>`); restricted strictly to strikeout.
+        is_tbl_reg = "<table" in content.lower()
+        ot_f, ct_f = ("<del>", "</del>") if is_tbl_reg else ("~~", "~~")
+        rb = tuple(float(v) for v in reg["bbox"]) if isinstance(reg.get("bbox"), (list, tuple)) and len(reg["bbox"]) == 4 else None
+        for it in strike_items:
+            if rb is not None and not _box_contains_center(rb, it["bbox"], pad=28.0):
+                continue
+            phr = " ".join(str(it.get("text") or "").split()).strip()
+            if len(phr) < 10 or phr in content:
+                continue
+            rx = _build_fuzzy_deco_re(phr)
+            if rx is None:
+                continue
+            ms = list(rx.finditer(content))
+            if len(ms) != 1:
+                continue
+            m = ms[0]
+            s, e = m.start(), m.end()
+            before = content[:s]
+            if not is_tbl_reg and before.count("~~") % 2 == 1:
+                continue
+            if is_tbl_reg:
+                if before.lower().count("<del") > before.lower().count("</del>"):
+                    continue
+                if before.rfind("<") > before.rfind(">"):
+                    continue
+            span = m.group(0)
+            if "<" in span or ">" in span or "~~" in span or "\n\n" in span:
+                continue
+            content = content[:s] + ot_f + span + ct_f + content[e:]
+            n_strike += 1
+        if content != orig_c:
+            reg["content"] = content
+
     # Universal ISO-32000 heading hierarchy calibration (font-size tiers + bold/italic + section depth)
     h_stats = calibrate_heading_hierarchy_ir(regions, ir)
     n_head += h_stats["headings_promoted"] + h_stats["hierarchy_updated"]
@@ -1502,6 +1624,19 @@ def apply_apache2_grounding(
     """Apply universal Apache-2.0 ISO-32000 grounding to Pass-1/2 single-weight regions."""
     regs = copy.deepcopy(regions)
     stats = GroundingStats(mode=mode)
+
+    # Pure-structural HTML split-currency column merger (zero PDF read — runs cleanly in ALL modes incl. pure_vision!)
+    for reg in regs:
+        cat_r = str(reg.get("category") or "").lower()
+        c = str(reg.get("content") or "")
+        if not c or cat_r == "chart" or reg.get("chart_json"):
+            continue
+        if "<table" in c.lower():
+            c3, n_curr = merge_split_currency_columns_html(c)
+            if n_curr:
+                reg["content"] = c3
+                stats.table_cells_verified += n_curr
+
     if mode == "pure_vision":
         return regs, regions_to_markdown(regs), stats
 
@@ -1517,6 +1652,8 @@ def apply_apache2_grounding(
         stats.notes.append("borderless_prose_table_unboxed")
 
     stats.bboxes_snapped = snap_layout_bboxes_to_pdf_ink(regs, ir)
+    # Clean superscript icon-hallucinations BEFORE vector inline-style projection so `³,²ᵇ` isn't partially wrapped first!
+    stats.prose_tokens_repaired += ground_superscript_icon_hallucinations_a2(regs, ir)
     n_st, n_ul, n_in, n_hd = align_vector_text_decorations(regs, ir)
     stats.strikeouts_applied = n_st
     stats.underlines_applied = n_ul
@@ -1527,8 +1664,9 @@ def apply_apache2_grounding(
     n_canon = canonicalize_forms_universal(regs)
     stats.checkboxes_reconciled += n_canon
 
-    # Zero-regression digital prose numeric/diacritic/omitted-block repair + 1D DP colspan repair
-    stats.prose_tokens_repaired = verify_digital_prose_tokens(regs, ir)
+    # Zero-regression digital prose numeric/diacritic/neuro-symbolic/omitted-block repair
+    stats.prose_tokens_repaired += verify_digital_prose_tokens(regs, ir)
+    stats.prose_tokens_repaired += ground_digital_prose_neuro_symbolic_a2(regs, ir)
     stats.prose_tokens_repaired += recover_omitted_digital_blocks(regs, ir)
     stats.table_cells_verified += repair_table_colspans_pdf_geom(regs, ir)
 
@@ -1536,11 +1674,16 @@ def apply_apache2_grounding(
         stats.checkboxes_reconciled += replace_inline_img_checkboxes_a2(
             regs, ir, pdf_path=pdf_path, page_index=page_index
         )
+        stats.checkboxes_reconciled += recover_vector_and_glyph_checkboxes_a2(regs, ir)
+        stats.checkboxes_reconciled += rescue_omitted_margin_checkboxes_a2(
+            regs, ir, pdf_path=pdf_path, page_index=page_index
+        )
         n_cb, n_tx = verify_forms_universal(
             regs, ir, pdf_path=pdf_path, page_index=page_index, use_pixel_fallback=True
         )
         stats.checkboxes_reconciled += n_cb
         stats.acroform_texts_repaired = n_tx
+        stats.acroform_texts_repaired += canonicalize_acroform_line_ids_a2(regs, ir)
         stats.table_cells_verified += merge_contiguous_bordered_tables(regs, ir) * 10
         stats.table_cells_verified += verify_tables_universal(regs, ir)
         for reg in regs:

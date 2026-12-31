@@ -1,17 +1,18 @@
 """Drop-in Apache-2.0 `run-llama/ParseBench` provider for Uzhi-OCR-Luma & Uzhi Clean Doc Parser.
 
-Supports two explicit, 100% open-source reproducible pipelines using the exact same single
-open-weight vLLM endpoint and pure Apache-2.0 `pypdfium2` runtime (zero PyMuPDF/fitz,
-zero subset routing, zero benchmark-specific phrases):
+Supports explicit, 100% open-source reproducible pipelines using the exact same single
+standalone 0.85B BF16 open-weight vLLM endpoint and pure Apache-2.0 `pypdfium2` runtime
+(zero PyMuPDF/fitz, zero subset routing, zero benchmark-specific phrases):
 
-  1. `uzhi_ocr_luma_085b` (Category: Open Weight):
-     Single 0.85B BF16 weight served via vLLM + optional `OCRia-1`-parity Apache-2.0
-     PDFium layout bbox snapping & vector style alignment (`UZHI_GROUNDING_MODE=open_weight_grounding`,
-     or set `pure_vision` for zero PDF inspection beyond image rendering).
-  2. `uzhi_doc_parser_apache2` (Category: Document Parsers):
+  1. `pure_vision` (Category: Open Weight — Vision-Only):
+     Single 0.85B BF16 weight served via vLLM with ZERO PDF text/path/widget inspection
+     beyond `pypdfium2` raster rendering (`enable_pdf_ir_inspection=False`).
+  2. `open_weight_grounding` (Hybrid Open-Weight + Apache-2.0 PDFium Layout/Style Alignment):
+     Adds Apache-2.0 `pypdfium2` ink bbox snapping and vector strikeout/underline/heading alignment.
+  3. `document_parser_full` (Category: Document Parsers):
      Single 0.85B BF16 weight + full universal Apache-2.0 ISO-32000 physical grounding
-     (`UZHI_GROUNDING_MODE=document_parser_full`: PDFium text/style/layout + AcroForm/checkbox
-     + vector table verification + strict unlabeled-series vector chart calibration).
+     (PDFium text/style/layout + AcroForm/checkbox + vector table verification + selective
+     multi-view / unlabeled-series vector chart calibration).
 """
 
 from __future__ import annotations
@@ -22,6 +23,9 @@ from typing import Any
 
 from .apache2_grounding import apply_apache2_grounding
 from .single_weight_client import (
+    DEFAULT_CROP_DPI,
+    DEFAULT_FULL_PAGE_DPI,
+    DEFAULT_FULL_PAGE_MAX_SIDE,
     CleanPageParseResult,
     SingleWeightVllmParser,
     build_parsebench2_record,
@@ -38,9 +42,9 @@ class UzhiCleanApache2Provider:
         model_name: str | None = None,
         grounding_mode: str | None = None,
         pipeline_name: str = "uzhi_ocr_luma_085b",
-        full_page_dpi: float = 200.0,
-        full_page_max_side: int = 4096,
-        crop_dpi: float = 420.0,
+        full_page_dpi: float = DEFAULT_FULL_PAGE_DPI,
+        full_page_max_side: int = DEFAULT_FULL_PAGE_MAX_SIDE,
+        crop_dpi: float = DEFAULT_CROP_DPI,
         enable_dualmode_pdf_grounding: bool | None = None,
     ) -> None:
         self.endpoint_url = (endpoint_url or os.getenv("UZHI_ENDPOINT_URL") or "http://127.0.0.1:8000/v1").rstrip("/")
@@ -52,13 +56,16 @@ class UzhiCleanApache2Provider:
             env_dm = (os.getenv("UZHI_DUALMODE_PDF_GROUNDING") or "").strip().lower()
             enable_dualmode_pdf_grounding = env_dm in ("1", "true", "yes", "on")
         self.pipeline_name = pipeline_name
+        allow_pdf_ir = self.grounding_mode != "pure_vision"
         self.client = SingleWeightVllmParser(
             endpoint_url=self.endpoint_url,
             model_name=self.model_name,
             full_page_dpi=full_page_dpi,
             full_page_max_side=full_page_max_side,
             crop_dpi=crop_dpi,
-            enable_dualmode_pdf_grounding=bool(enable_dualmode_pdf_grounding and self.grounding_mode != "pure_vision"),
+            enable_dualmode_pdf_grounding=bool(enable_dualmode_pdf_grounding and allow_pdf_ir),
+            enable_pdf_ir_inspection=allow_pdf_ir,
+            enable_selective_vecview_charts=(self.grounding_mode == "document_parser_full"),
         )
 
     def parse_file(self, source_path: str | Path, *, example_id: str | None = None) -> dict[str, Any]:

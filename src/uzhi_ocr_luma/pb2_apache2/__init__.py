@@ -9,10 +9,6 @@ Strict compliance guarantees (verified by `compliance_gate.py`):
 
 from __future__ import annotations
 
-from .parsebench_provider import UzhiCleanApache2Provider
-
 LICENSE = "Apache-2.0"
 ZERO_PYMUPDF = True
 ZERO_SUBSET_ROUTING = True
-
-__all__ = ["LICENSE", "ZERO_PYMUPDF", "ZERO_SUBSET_ROUTING", "UzhiCleanApache2Provider"]

@@ -18,6 +18,9 @@ from pathlib import Path
 from typing import Any
 
 from .single_weight_client import (
+    DEFAULT_CROP_DPI,
+    DEFAULT_FULL_PAGE_DPI,
+    DEFAULT_FULL_PAGE_MAX_SIDE,
     CleanPageParseResult,
     SingleWeightVllmParser,
     build_parsebench2_record,
@@ -67,14 +70,21 @@ def main() -> int:
     ap.add_argument("--pipeline-name", type=str, default="uzhi_ocr_luma_clean_ow")
     ap.add_argument("--concurrency", type=int, default=20)
     ap.add_argument("--max-per-subset", type=int, default=0, help="0 = full dataset (4,317)")
-    ap.add_argument("--full-page-dpi", type=float, default=200.0)
-    ap.add_argument("--full-page-max-side", type=int, default=6144)
-    ap.add_argument("--crop-dpi", type=float, default=350.0)
+    ap.add_argument("--full-page-dpi", type=float, default=DEFAULT_FULL_PAGE_DPI)
+    ap.add_argument("--full-page-max-side", type=int, default=DEFAULT_FULL_PAGE_MAX_SIDE)
+    ap.add_argument("--crop-dpi", type=float, default=DEFAULT_CROP_DPI)
     ap.add_argument("--timeout-sec", type=float, default=360.0)
     ap.add_argument("--enable-dualmode-pdf-grounding", action="store_true")
     ap.add_argument("--multiview-raster-charts", action="store_true")
+    ap.add_argument(
+        "--pure-vision-only",
+        action="store_true",
+        help="Disable all PDF text/vector IR inspection beyond raster image rendering",
+    )
     ap.add_argument("--no-chart-refine", action="store_true")
     ap.add_argument("--no-table-refine", action="store_true")
+    ap.add_argument("--shard-index", type=int, default=0, help="0-indexed deterministic shard id")
+    ap.add_argument("--num-shards", type=int, default=1, help="Total deterministic shards (>= 1)")
     args = ap.parse_args()
 
     out_dir = args.output_dir
@@ -98,6 +108,10 @@ def main() -> int:
                     continue
 
     all_items = discover_dataset_pdfs(args.dataset_dir, max_per_subset=args.max_per_subset)
+    if args.num_shards > 1:
+        if not (0 <= args.shard_index < args.num_shards):
+            raise ValueError(f"Invalid shard {args.shard_index}/{args.num_shards}")
+        all_items = [it for i, it in enumerate(all_items) if i % args.num_shards == args.shard_index]
     pending = [(sub, stem, pdf) for sub, stem, pdf in all_items if f"{sub}/{stem}" not in done_keys]
     print(
         f"[clean_runner] total={len(all_items)} already_done={len(done_keys)} pending={len(pending)} "
@@ -114,8 +128,10 @@ def main() -> int:
         timeout_sec=args.timeout_sec,
         enable_chart_crop_refine=not args.no_chart_refine,
         enable_dense_table_crop_refine=not args.no_table_refine,
-        enable_dualmode_pdf_grounding=args.enable_dualmode_pdf_grounding,
+        enable_dualmode_pdf_grounding=bool(args.enable_dualmode_pdf_grounding and not args.pure_vision_only),
         multiview_raster_charts=args.multiview_raster_charts,
+        enable_pdf_ir_inspection=not args.pure_vision_only,
+        enable_selective_vecview_charts=not args.pure_vision_only,
     )
 
     lock = threading.Lock()
