@@ -1,6 +1,6 @@
-# Deployment Guide (`v3.1.3`)
+# Deployment Guide (`v3.2.5`)
 
-This guide covers deploying **Uzhi-OCR-Luma-3.1 (`v3.1.3`)** — a single-weight **`0.85B` BF16 (`1.7 GB`)** Zero-LoRA `1.5-Stage` document parsing service — on **NVIDIA CUDA (`x86_64`)** and **Huawei Ascend 910B (`ARM64`)**.
+This guide covers deploying **Uzhi-OCR-Luma-3.1 (`v3.2.5`)** — a single-weight **`0.85B` BF16 (`1.7 GB`)** Zero-LoRA `1.5-Stage` document parsing service — on **NVIDIA CUDA (`x86_64`)** and **Huawei Ascend 910B (`ARM64`)**.
 
 ---
 

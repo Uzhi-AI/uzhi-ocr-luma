@@ -1112,3 +1112,6 @@ def test_cr_r2_minor2_seal_guard_td_lone_lt_200k_under_30ms() -> None:
     elapsed = time.perf_counter() - t0
     assert elapsed < 0.03, f"<td> + '<'*200k took {elapsed * 1000:.1f}ms (expected <30ms)"
     assert dec.accepted is True
+
+
+

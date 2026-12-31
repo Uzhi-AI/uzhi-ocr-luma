@@ -125,7 +125,7 @@ def _load_eval_omnidocbench_module(mod_name: str) -> Any:
 
 
 def test_v318_version_constant() -> None:
-    assert __version__ == "3.2.2"
+    assert __version__ == "3.2.5"
 
 
 def test_giant_dense_fin_skipped_when_bo4_confirms_identical_grid_g1_churn() -> None:
@@ -617,3 +617,4 @@ def test_giant_dense_fin_skipped_on_consensus_same_grid_non_g1_and_happy_eval_ze
     assert summary["retry_traceback_count"] == 0
     assert summary["retry_traceback_pages"] == []
     assert json.loads((out_dir / "retry_tracebacks.json").read_text(encoding="utf-8")) == {}
+

@@ -256,7 +256,7 @@ class AdaptiveHybridConfig:
     loop_min_tail_ngram_repeats: int = 15
     loop_dense_min_blocks: int = 25
     cluster_max_pixels: int = 3_500_000
-    cluster_max_tokens: int = 4096
+    cluster_max_tokens: int = 6144
     # P2
     enable_p2_deform_guard: bool = True
     deform_quad_prob_thresh: float = 0.90
@@ -3613,15 +3613,30 @@ class _PageBudget:
     def remaining_sec(self) -> float:
         return self.deadline - time.perf_counter()
 
+    @property
+    def total_calls(self) -> int:
+        return self.used_calls + self.external_calls
+
     def remaining_calls(self) -> int:
-        return max(0, self.max_calls - self.used_calls)
+        return max(0, self.max_calls - self.total_calls)
 
     def try_consume(self) -> float:
         rem = self.remaining_sec()
-        if rem <= 0.05 or self.used_calls >= self.max_calls:
+        if rem <= 0.05 or self.total_calls >= self.max_calls:
             raise _PageBudgetExhaustedError("page_budget_exhausted")
         self.used_calls += 1
         return rem
+
+
+def _vlm_callable_accepts_sampling(vlm_fn: Any) -> bool:
+    try:
+        params = inspect.signature(vlm_fn).parameters
+        return (
+            ("temperature" in params and "top_p" in params)
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        )
+    except (TypeError, ValueError):
+        return False
 
 
 _ACTIVE_PAGE_BUDGET: contextvars.ContextVar[_PageBudget | None] = contextvars.ContextVar(
@@ -3686,17 +3701,7 @@ class AdaptiveHybrid1p5Engine:
         temperature: float | None = None,
         top_p: float | None = None,
     ) -> tuple[str, str]:
-        use_sampling = False
-        if temperature is not None:
-            try:
-                sig = inspect.signature(self.vlm_fn)
-                params = sig.parameters
-                use_sampling = (
-                    ("temperature" in params and "top_p" in params)
-                    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-                )
-            except (TypeError, ValueError):
-                use_sampling = False
+        use_sampling = temperature is not None and _vlm_callable_accepts_sampling(self.vlm_fn)
         budget = _ACTIVE_PAGE_BUDGET.get()
         rem_timeout: float | None = None
         if budget is not None:
@@ -3743,6 +3748,86 @@ class AdaptiveHybrid1p5Engine:
             events.append({"pillar": pillar, "accepted": False, "error": type(exc).__name__})
             return None, ""
 
+    async def _invoke_broadsheet_segment_with_trunc_guard(
+        self,
+        crop_img: Image.Image,
+        max_tokens: int,
+        events: list[dict[str, Any]],
+        *,
+        pillar: str,
+        loop_min_chars: int = 1200,
+        remaining_siblings: int = 0,
+    ) -> tuple[str | None, int, bool]:
+        """Decode one broadsheet cluster/strip while separating runaway aborts from genuine dense ``length`` cuts.
+
+        - Clamps effective ``max_tokens`` to ``cfg.max_tokens`` so smaller deployment ceilings (e.g. 4096) are respected.
+        - Hard-fails on ``None``, ``finish_reason="loop_abort"``, empty/whitespace output when ``finish_reason="length"``
+          (blank ``stop`` clusters remain valid), or ``length`` caused by a repetition loop / semantic runaway.
+        - On clean non-looping dense segments hitting ``finish_reason="length"``, escalates once to ``cfg.max_tokens``
+          when higher and both call & wall-clock budget remain for sibling segments; if still ``length`` without looping,
+          returns ``(raw, calls, True)`` so the caller can repair unclosed HTML and apply a strict monotonic completeness
+          floor instead of discarding the whole multi-cluster broadsheet recovery.
+        """
+        cfg = self.config
+        budget = _ACTIVE_PAGE_BUDGET.get()
+        calls_before = budget.total_calls if budget is not None else 0
+        eff_max_tokens = min(int(max_tokens), int(cfg.max_tokens))
+        raw = await self._invoke_vlm_safe(crop_img, cfg.default_prompt, eff_max_tokens, events, pillar=pillar)
+        calls = (
+            (budget.total_calls - calls_before)
+            if (budget is not None and budget.total_calls > calls_before)
+            else (0 if (budget is not None and raw is None) else 1)
+        )
+        fr_norm = str(getattr(raw, "finish_reason", "") or "").strip().lower()
+        if raw is None or fr_norm == "loop_abort":
+            return None, calls, False
+        if fr_norm == "length":
+            if not raw.strip():
+                return None, calls, False
+            is_seg_loop, _ = detect_severe_repetition_loop(
+                raw, min_chars=loop_min_chars, min_line_repeats=10, min_tail_ngram_repeats=12
+            )
+            if is_seg_loop:
+                return None, calls, False
+            escalate_toks = int(cfg.max_tokens)
+            can_escalate = escalate_toks > eff_max_tokens and (
+                budget is None
+                or (budget.remaining_calls() > max(0, int(remaining_siblings)) and budget.remaining_sec() > 0.05)
+            )
+            if can_escalate:
+                calls_before_esc = budget.total_calls if budget is not None else 0
+                retry_raw = await self._invoke_vlm_safe(
+                    crop_img, cfg.default_prompt, escalate_toks, events, pillar=f"{pillar}_escalate"
+                )
+                calls += (
+                    (budget.total_calls - calls_before_esc)
+                    if (budget is not None and budget.total_calls > calls_before_esc)
+                    else (0 if (budget is not None and retry_raw is None) else 1)
+                )
+                retry_fr_norm = str(getattr(retry_raw, "finish_reason", "") or "").strip().lower()
+                retry_clean = (
+                    retry_raw is not None
+                    and bool(retry_raw.strip())
+                    and retry_fr_norm != "loop_abort"
+                    and not detect_severe_repetition_loop(
+                        retry_raw, min_chars=loop_min_chars, min_line_repeats=10, min_tail_ngram_repeats=12
+                    )[0]
+                )
+                if retry_clean and retry_raw is not None:
+                    if retry_fr_norm == "length":
+                        keep_retry = len(retry_raw.strip()) >= len(raw.strip())
+                    else:
+                        keep_retry = (
+                            not has_unclosed_table_html(retry_raw)
+                            and not has_unclosed_display_formula(retry_raw)
+                            and len(retry_raw.strip()) >= int(len(raw.strip()) * 0.90)
+                        )
+                    if keep_retry:
+                        raw = retry_raw
+                        fr_norm = retry_fr_norm
+            return raw, calls, (fr_norm == "length")
+        return raw, calls, False
+
     async def _invoke_vlm_safe(
         self,
         image: Image.Image,
@@ -3759,15 +3844,7 @@ class AdaptiveHybrid1p5Engine:
 
     def _make_budgeted_vlm_fn(self) -> Callable[..., Any]:
         """Return a VLM callable wrapper enforcing ``_PageBudget`` while preserving exact sampling arity & ``_VLMText``."""
-        use_sampling = False
-        try:
-            params = inspect.signature(self.vlm_fn).parameters
-            use_sampling = (
-                ("temperature" in params and "top_p" in params)
-                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-            )
-        except (TypeError, ValueError):
-            use_sampling = False
+        use_sampling = _vlm_callable_accepts_sampling(self.vlm_fn)
 
         if use_sampling:
             async def _wrapped_sampling(
@@ -4502,7 +4579,7 @@ class AdaptiveHybrid1p5Engine:
                     raw_c, _raw_fr = await self._invoke_vlm_safe_with_reason(
                         crop_r,
                         cfg.default_prompt,
-                        cfg.cluster_max_tokens,
+                        min(int(cfg.cluster_max_tokens), int(cfg.max_tokens)),
                         events,
                         pillar="p1_uzhi_multicol_dot_recovery",
                         temperature=0.15,
@@ -4540,7 +4617,9 @@ class AdaptiveHybrid1p5Engine:
                 )
                 parts: list[str] = []
                 cluster_failed = False
-                for bb, members in clusters:
+                any_cluster_length_trunc = False
+                n_clusters = len(clusters)
+                for cl_idx, (bb, members) in enumerate(clusters):
                     x1, y1 = max(0, bb[0] - 12), max(0, bb[1] - 12)
                     x2, y2 = min(image.width, bb[2] + 12), min(image.height, bb[3] + 12)
                     canvas = Image.new("RGB", (max(1, x2 - x1), max(1, y2 - y1)), (255, 255, 255))
@@ -4552,18 +4631,27 @@ class AdaptiveHybrid1p5Engine:
                             patch.close()
                     crop_r = _resize_max_pixels(canvas, cfg.cluster_max_pixels)
                     try:
-                        raw_c = await self._invoke_vlm_safe(
-                            crop_r, cfg.default_prompt, cfg.cluster_max_tokens, events, pillar="p1_loop_d2ro_clusters"
+                        raw_c, cl_calls, cl_len_trunc = await self._invoke_broadsheet_segment_with_trunc_guard(
+                            crop_r,
+                            cfg.cluster_max_tokens,
+                            events,
+                            pillar="p1_loop_d2ro_clusters",
+                            loop_min_chars=1200,
+                            remaining_siblings=n_clusters - cl_idx - 1,
                         )
-                        calls += 1
+                        calls += cl_calls
                     finally:
                         if crop_r is not canvas:
                             crop_r.close()
                         canvas.close()
-                    raw_c_fr = str(getattr(raw_c, "finish_reason", "") or "").strip().lower()
-                    if raw_c is None or raw_c_fr in TRUNCATED_FINISH_REASONS:
+                    if raw_c is None:
                         cluster_failed = True
                         break
+                    if cl_len_trunc:
+                        if has_unclosed_display_formula(raw_c):
+                            cluster_failed = True
+                            break
+                        any_cluster_length_trunc = True
                     if detect_severe_repetition_loop(raw_c, min_chars=1200, min_line_repeats=10, min_tail_ngram_repeats=12)[0]:
                         raw_c = _collapse_inline_repeats_linear(raw_c, min_period=8, max_period=200, min_repeats=4)
                         raw_c = truncate_tail_repetition_loop(raw_c)
@@ -4586,6 +4674,16 @@ class AdaptiveHybrid1p5Engine:
                         or bool(asm_diag.get("runaway_reason"))
                     )
                     asm_ok = (not asm_loop) or (asm_nonws >= max(nonws_chars * 2, 6000) and not asm_severe_legacy)
+                    if any_cluster_length_trunc:
+                        trunc_base_md = truncate_tail_repetition_loop(cur_md) if is_loop else cur_md
+                        trunc_base_nonws = len("".join((trunc_base_md or "").split()))
+                        trunc_floor = int(round(max(trunc_base_nonws * 1.15, trunc_base_nonws + 200)))
+                        asm_ok = (
+                            asm_ok
+                            and (not asm_severe_legacy)
+                            and (not has_unclosed_display_formula(assembled))
+                            and (asm_nonws >= trunc_floor)
+                        )
                     if assembled.strip() and asm_ok:
                         if is_broadsheet_omission and not strict_standard_bad:
                             assembled_tbls = _TABLE_RE.findall(assembled)
@@ -4653,26 +4751,33 @@ class AdaptiveHybrid1p5Engine:
                 has_v1_tables = bool(_TABLE_RE.search(cur_md))
                 strip_parts: list[str] = []
                 strip_failed = False
-                for sx1, sy1, sx2, sy2 in v_strips:
+                any_strip_length_trunc = False
+                n_vstrips = len(v_strips)
+                for vs_idx, (sx1, sy1, sx2, sy2) in enumerate(v_strips):
                     crop_s = image.crop((sx1, sy1, sx2, sy2))
                     crop_r = _resize_max_pixels(crop_s, cfg.cluster_max_pixels)
                     try:
-                        raw_s = await self._invoke_vlm_safe(
+                        raw_s, vs_calls, vs_len_trunc = await self._invoke_broadsheet_segment_with_trunc_guard(
                             crop_r,
-                            cfg.default_prompt,
                             cfg.cluster_max_tokens,
                             events,
                             pillar="p1_loop_visual_broadsheet_strips",
+                            loop_min_chars=1500,
+                            remaining_siblings=n_vstrips - vs_idx - 1,
                         )
-                        calls += 1
+                        calls += vs_calls
                     finally:
                         if crop_r is not crop_s:
                             crop_r.close()
                         crop_s.close()
-                    raw_s_fr = str(getattr(raw_s, "finish_reason", "") or "").strip().lower()
-                    if raw_s is None or raw_s_fr in TRUNCATED_FINISH_REASONS:
+                    if raw_s is None:
                         strip_failed = True
                         break
+                    if vs_len_trunc:
+                        if has_unclosed_display_formula(raw_s):
+                            strip_failed = True
+                            break
+                        any_strip_length_trunc = True
                     if detect_severe_repetition_loop(raw_s, min_chars=1500, min_line_repeats=10, min_tail_ngram_repeats=12)[0]:
                         raw_s = truncate_tail_repetition_loop(raw_s)
                     raw_s, _ = repair_unclosed_tables_before_next_block(raw_s)
@@ -4682,9 +4787,16 @@ class AdaptiveHybrid1p5Engine:
                 if not strip_failed:
                     assembled_vs, _ = repair_unclosed_tables_before_next_block("\n\n".join(p for p in strip_parts if p) + "\n")
                     trunc_baseline = truncate_tail_repetition_loop(cur_md) if is_loop else cur_md
+                    base_vs_nonws = len("".join((trunc_baseline or "").split()))
+                    asm_vs_nonws = len("".join(assembled_vs.split()))
+                    vs_trunc_ok = (not any_strip_length_trunc) or (
+                        not has_unclosed_display_formula(assembled_vs)
+                        and asm_vs_nonws >= int(round(max(base_vs_nonws * 1.15, base_vs_nonws + 200)))
+                    )
                     if (
                         assembled_vs.strip()
                         and len(assembled_vs.strip()) >= int(len(trunc_baseline.strip()) * 1.15)
+                        and vs_trunc_ok
                         and not detect_severe_repetition_loop(assembled_vs, min_chars=2000, min_line_repeats=15, min_tail_ngram_repeats=18)[0]
                     ):
                         events.append(
@@ -4712,7 +4824,7 @@ class AdaptiveHybrid1p5Engine:
                 target_strips=max_ps_strips,
             )
             if len(p_strips) >= 2:
-                strip_max_toks = min(int(cfg.cluster_max_tokens), 3072)
+                strip_max_toks = min(int(cfg.cluster_max_tokens), int(cfg.max_tokens), 3072)
 
                 async def _run_portrait_strip(box: tuple[int, int, int, int]) -> tuple[str | None, str]:
                     crop_s: Image.Image | None = None
@@ -6232,27 +6344,31 @@ class AdaptiveHybrid1p5Engine:
                 events.append({"pillar": "p2_broadsheet_strips", "accepted": False, "error": type(exc).__name__})
 
         if cfg.enable_visual_diff_table_refiner:
-            try:
-                cur_md, c_vd = await run_v150_visual_diff_table_refiner(
-                    image,
-                    cur_md,
-                    layout,
-                    events,
-                    enable=True,
-                    visual_diff_url=cfg.visual_diff_url,
-                    visual_diff_model=cfg.visual_diff_model,
-                    primary_vllm_url=cfg.visual_diff_primary_vllm_url,
-                    api_key=cfg.visual_diff_api_key,
-                    trigger_mode=cfg.visual_diff_trigger_mode,
-                    timeout_sec=cfg.visual_diff_timeout_sec,
-                    vdiff_vlm_fn=self._visual_diff_vlm_fn,
-                    http_client=self._visual_diff_http_client,
-                )
-                calls += c_vd
-                if c_vd > 0 and (b_cur := _ACTIVE_PAGE_BUDGET.get()) is not None:
-                    b_cur.external_calls += int(c_vd)
-            except Exception as exc:  # noqa: BLE001
-                events.append({"pillar": "visual_diff_table_refiner", "accepted": False, "error": type(exc).__name__})
+            b_vd = _ACTIVE_PAGE_BUDGET.get()
+            if b_vd is not None and (b_vd.remaining_calls() <= 0 or b_vd.remaining_sec() <= 0.05):
+                events.append({"pillar": "visual_diff_table_refiner", "accepted": False, "skipped": "page_budget_exhausted"})
+            else:
+                try:
+                    cur_md, c_vd = await run_v150_visual_diff_table_refiner(
+                        image,
+                        cur_md,
+                        layout,
+                        events,
+                        enable=True,
+                        visual_diff_url=cfg.visual_diff_url,
+                        visual_diff_model=cfg.visual_diff_model,
+                        primary_vllm_url=cfg.visual_diff_primary_vllm_url,
+                        api_key=cfg.visual_diff_api_key,
+                        trigger_mode=cfg.visual_diff_trigger_mode,
+                        timeout_sec=cfg.visual_diff_timeout_sec,
+                        vdiff_vlm_fn=self._visual_diff_vlm_fn,
+                        http_client=self._visual_diff_http_client,
+                    )
+                    calls += c_vd
+                    if c_vd > 0 and b_vd is not None:
+                        b_vd.external_calls += int(c_vd)
+                except Exception as exc:  # noqa: BLE001
+                    events.append({"pillar": "visual_diff_table_refiner", "accepted": False, "error": type(exc).__name__})
         # Re-run lossless bullet-split prose table collapse after Stage 3/4 table replacements.
         cur_md = collapse_bullet_split_prose_3row_tables(cur_md, events)
         return cur_md, calls
@@ -6521,7 +6637,7 @@ class AdaptiveHybrid1p5Engine:
                                 events.append({"pillar": "p1_universal_retry", "accepted": False, "skipped": "page_budget_exhausted"})
                     finally:
                         _ACTIVE_PAGE_BUDGET.reset(b_tok_1s)
-                        vlm_calls = 1 + page_budget_1s.used_calls
+                        vlm_calls = 1 + page_budget_1s.total_calls
                     if detect_severe_repetition_loop(cur_md)[0]:
                         cur_md = truncate_tail_repetition_loop(cur_md)
                     if has_unclosed_table_html(cur_md):
@@ -6998,7 +7114,7 @@ class AdaptiveHybrid1p5Engine:
                     refine_calls += c_tpr
             finally:
                 _ACTIVE_PAGE_BUDGET.reset(b_tok)
-                refine_calls = page_budget.used_calls + page_budget.external_calls
+                refine_calls = page_budget.total_calls
             # Stage 5: Parallel-KV Prose De-Interleaving + ProseRejoin v2 (byte-exact TableLock + FormulaLock)
             if self._prose_rejoin_v2_active():
                 cur_md = deinterleave_parallel_kv_prose_blocks(cur_md, events)

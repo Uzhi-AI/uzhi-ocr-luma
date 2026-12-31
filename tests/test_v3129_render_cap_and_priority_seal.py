@@ -429,3 +429,4 @@ async def test_multiframe_tiff_and_dirty_palette_materialize_safely_before_paral
     assert pal_img.getpixel((0, 0)) == 0
     tiff_img.close()
     pal_img.close()
+

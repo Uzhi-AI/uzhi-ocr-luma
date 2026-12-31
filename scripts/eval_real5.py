@@ -17,6 +17,12 @@ import time
 from pathlib import Path
 from typing import Any
 
+_REPO_SRC = Path(__file__).resolve().parents[1] / "src"
+if _REPO_SRC.is_dir() and str(_REPO_SRC) not in sys.path:
+    sys.path.insert(0, str(_REPO_SRC))
+
+from uzhi_ocr_luma.config import UzhiOCRLumaConfig  # noqa: E402
+
 DEFAULT_SCENARIOS: tuple[str, ...] = (
     "Scanning",
     "Skew",
@@ -77,6 +83,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-tokens", type=int, default=None)
     parser.add_argument("--timeout-sec", type=float, default=None)
     parser.add_argument(
+        "--max-page-wall-sec",
+        type=float,
+        default=None,
+        help="Optional per-page wall-clock budget seconds forwarded to scripts/eval_omnidocbench.py",
+    )
+    parser.add_argument(
         "--pipeline-mode",
         type=str,
         choices=["adaptive_1p5", "pure_1pass", "1pass"],
@@ -105,6 +117,25 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["luma_rigid", "luma_safe", "luma_geom", "zero_cpu"],
         default="luma_rigid",
         help="Stage-0 uzhi_physrect profile (default: luma_rigid)",
+    )
+    parser.add_argument(
+        "--disable-optical-deskew",
+        action="store_true",
+        help="Disable Stage-0A optical deskewing before layout & VLM",
+    )
+    parser.add_argument(
+        "--disable-flat-field",
+        action="store_true",
+        help="Disable Stage-0B flat-field illumination/shadow restoration before VLM",
+    )
+    parser.add_argument(
+        "--disable-stage0-preproc",
+        action="store_true",
+        help=(
+            "Strictly disable ALL Stage-0 image pre-processing (uvdoc, uzhi_physrect, "
+            "optical_deskew, flat_field_shadow_restore) so raw degraded images pass "
+            "directly to layout analysis and Stage-1 VLM."
+        ),
     )
     parser.add_argument("--no-prose-rejoin-v2", action="store_true")
     parser.add_argument(
@@ -138,24 +169,50 @@ def main(argv: list[str] | None = None) -> int:
     args.output.mkdir(parents=True, exist_ok=True)
 
     t0 = time.monotonic()
-    uvdoc_on = bool(args.uvdoc_onnx and not args.disable_uvdoc_dewarp)
-    physrect_on = (not bool(getattr(args, "disable_uzhi_physrect", False))) and (not uvdoc_on)
-    physrect_profile = str(getattr(args, "uzhi_physrect_profile", "luma_rigid"))
-    export_canon_on = not bool(getattr(args, "disable_export_canon", False))
+    stage0_off = bool(getattr(args, "disable_stage0_preproc", False))
+    norm_mode = "pure_1pass" if args.pipeline_mode == "1pass" else args.pipeline_mode
+    eff_cfg = UzhiOCRLumaConfig(
+        pipeline_mode=norm_mode,
+        layout_backend=args.layout_backend,
+        enable_layout_sidecar=True,
+        enable_uvdoc_dewarp=(not stage0_off) and bool(args.uvdoc_onnx and not args.disable_uvdoc_dewarp),
+        uzhi_physrect_profile=str(getattr(args, "uzhi_physrect_profile", "luma_rigid")),
+    )
+    if args.uvdoc_onnx and not args.disable_uvdoc_dewarp and not stage0_off:
+        eff_cfg.uvdoc_onnx_path = args.uvdoc_onnx
+    if bool(getattr(args, "disable_uzhi_physrect", False)):
+        eff_cfg.enable_uzhi_physrect = False
+    if bool(getattr(args, "disable_optical_deskew", False)):
+        eff_cfg.enable_optical_deskew = False
+    if bool(getattr(args, "disable_flat_field", False)):
+        eff_cfg.enable_flat_field_shadow_restore = False
+    if stage0_off:
+        eff_cfg.enable_uvdoc_dewarp = False
+        eff_cfg.uvdoc_onnx_path = ""
+        eff_cfg.enable_uzhi_physrect = False
+        eff_cfg.enable_optical_deskew = False
+        eff_cfg.enable_flat_field_shadow_restore = False
+        eff_cfg.enable_pure_1pass_red_seal_preprocess = False
+    if bool(getattr(args, "disable_export_canon", False)):
+        eff_cfg.enable_export_canonicalization = False
+
+    is_adaptive = norm_mode == "adaptive_1p5"
+    uvdoc_on = bool(is_adaptive and eff_cfg.enable_layout_sidecar and eff_cfg.enable_uvdoc_dewarp and eff_cfg.uvdoc_onnx_path)
+    physrect_on = bool(is_adaptive and eff_cfg.enable_uzhi_physrect and not uvdoc_on)
+    physrect_profile = eff_cfg.uzhi_physrect_profile
+    deskew_on = eff_cfg.effective_optical_deskew()
+    flat_field_on = eff_cfg.effective_flat_field_shadow_restore()
+    export_canon_on = bool(eff_cfg.enable_export_canonicalization)
     print(
         f"[Real5 Eval] pipeline_mode={args.pipeline_mode} layout_backend={args.layout_backend} "
         f"physrect={'ON(' + physrect_profile + ')' if physrect_on else 'OFF'} "
-        f"uvdoc={'ACTIVE' if uvdoc_on else 'OFF'} export_canon={'ON' if export_canon_on else 'OFF'} "
+        f"uvdoc={'ACTIVE' if uvdoc_on else 'OFF'} "
+        f"deskew={'ON' if deskew_on else 'OFF'} "
+        f"flat_field={'ON' if flat_field_on else 'OFF'} "
+        f"export_canon={'ON' if export_canon_on else 'OFF'} "
         f"workers={max(1, int(args.workers))} concurrency={max(1, int(args.concurrency))}",
         flush=True,
     )
-    if args.pipeline_mode == "adaptive_1p5" and not physrect_on and not uvdoc_on:
-        print(
-            "[Real5 Eval WARNING] Both uzhi_physrect and UVDoc are OFF. "
-            "Leave uzhi_physrect enabled (default luma_rigid, Zero-UVDoc) for full Real5-OmniDocBench reproduction.",
-            file=sys.stderr,
-            flush=True,
-        )
     per_scenario: dict[str, Any] = {}
     any_error = False
 
@@ -195,6 +252,8 @@ def main(argv: list[str] | None = None) -> int:
             cmd.extend(["--max-tokens", str(args.max_tokens)])
         if args.timeout_sec is not None:
             cmd.extend(["--timeout-sec", str(args.timeout_sec)])
+        if getattr(args, "max_page_wall_sec", None) is not None:
+            cmd.extend(["--max-page-wall-sec", str(args.max_page_wall_sec)])
         if args.uzhi_layout_v1_onnx:
             cmd.extend(["--uzhi-layout-v1-onnx", args.uzhi_layout_v1_onnx])
         if args.uzhi_layout_v1_url:
@@ -203,12 +262,19 @@ def main(argv: list[str] | None = None) -> int:
             cmd.extend(["--ppdoclayout-v4-onnx", args.ppdoclayout_v4_onnx])
         if args.ppdoclayout_v4_url:
             cmd.extend(["--ppdoclayout-v4-url", args.ppdoclayout_v4_url])
-        if args.uvdoc_onnx and not args.disable_uvdoc_dewarp:
-            cmd.extend(["--enable-uvdoc-dewarp", "--uvdoc-onnx", args.uvdoc_onnx])
-        if bool(getattr(args, "disable_uzhi_physrect", False)):
-            cmd.append("--disable-uzhi-physrect")
+        if stage0_off:
+            cmd.append("--disable-stage0-preproc")
         else:
-            cmd.extend(["--uzhi-physrect-profile", physrect_profile])
+            if args.uvdoc_onnx and not args.disable_uvdoc_dewarp:
+                cmd.extend(["--enable-uvdoc-dewarp", "--uvdoc-onnx", args.uvdoc_onnx])
+            if bool(getattr(args, "disable_uzhi_physrect", False)):
+                cmd.append("--disable-uzhi-physrect")
+            else:
+                cmd.extend(["--uzhi-physrect-profile", physrect_profile])
+        if bool(getattr(args, "disable_optical_deskew", False)):
+            cmd.append("--disable-optical-deskew")
+        if bool(getattr(args, "disable_flat_field", False)):
+            cmd.append("--disable-flat-field")
         if args.no_prose_rejoin_v2:
             cmd.append("--no-prose-rejoin-v2")
         if not export_canon_on:
@@ -246,6 +312,9 @@ def main(argv: list[str] | None = None) -> int:
         "uvdoc_enabled": uvdoc_on,
         "uzhi_physrect": physrect_on,
         "uzhi_physrect_profile": physrect_profile,
+        "optical_deskew": deskew_on,
+        "flat_field_shadow_restore": flat_field_on,
+        "stage0_preproc": bool(uvdoc_on or physrect_on or deskew_on or flat_field_on),
         "export_canonicalization": export_canon_on,
         "p5_2mp_formula_upscale": bool(getattr(args, "enable_p5_2mp_formula_upscale", False)),
         "p3_nyquist_38mp_table": bool(getattr(args, "enable_p3_nyquist_38mp_table", False)),

@@ -146,7 +146,7 @@ def test_nyquist_38mp_gate_semantics() -> None:
 
 
 def test_config_profiles_env_vars_and_client_forwarding(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert __version__ == "3.2.2"
+    assert __version__ == "3.2.5"
     # Default-OFF across ALL 4 production serve_profiles
     for prof in ("standard", "production_1p5", "lean_fast", "high_precision_table"):
         cfg = UzhiOCRLumaConfig(serve_profile=prof)

@@ -1,0 +1,77 @@
+{
+  "release": "Uzhi-OCR-Luma-3.1 (v3.1.9)",
+  "date": "2026-12-16",
+  "profile": "high_precision_table",
+  "zero_pdflatex": true,
+  "benchmark": "OmniDocBench v1.6 Full-1,651 (Official Visual CDM, 100% Cold-Start Single-Script, 1x A800)",
+  "entrypoint": "scripts/eval_omnidocbench.py --profile high_precision_table --pipeline-mode adaptive_1p5 --layout-backend pp_doclayout_v4 --strip-bbox-imgs --workers 8 --concurrency 3",
+  "architecture": "0.85B BF16 Single-Model 1.5-Stage Adaptive Hybrid",
+  "vllm_image": "vllm/vllm-openai:v0.17.1",
+  "vllm_batch_invariant": true,
+  "attention_backend": "FLASH_ATTN",
+  "model_safetensors_bytes": 1706030512,
+  "model_safetensors_sha256": "4410f06319a29098baecd563ea1746815ababcfe210b376940946c8c9596f19d",
+  "pages_evaluated": 1651,
+  "runs": {
+    "b12a_08a2430": {
+      "commit": "08a2430",
+      "elapsed_sec": 2930.42,
+      "errors": 0,
+      "retries": 0,
+      "runtime_pdflatex": false,
+      "strict_ok": true,
+      "overall_nb_page_pct": 97.5619,
+      "overall_all_pct": 97.3486,
+      "text_pct": 97.7327,
+      "text_edit": 0.022673,
+      "formula_cdm_nb_pct": 98.7394,
+      "formula_cdm_all_pct": 98.8527,
+      "table_teds_nb_pct": 96.2136,
+      "table_struct_nb_pct": 98.288,
+      "table_teds_all_pct": 95.4603,
+      "table_struct_all_pct": 97.6937,
+      "reading_order_edit": 0.107729,
+      "timeouts": {
+        "page_timeouts": 0,
+        "cdm_timeouts": 0,
+        "teds_timeouts": 0,
+        "quick_match_timeouts": 1
+      }
+    },
+    "b13a_559f90d": {
+      "commit": "559f90d",
+      "elapsed_sec": 3122.41,
+      "errors": 0,
+      "retries": 0,
+      "runtime_pdflatex": false,
+      "strict_ok": true,
+      "overall_nb_page_pct": 97.5231,
+      "overall_all_pct": 97.2921,
+      "text_pct": 97.7673,
+      "text_edit": 0.022327,
+      "formula_cdm_nb_pct": 98.7553,
+      "formula_cdm_all_pct": 98.8855,
+      "table_teds_nb_pct": 96.0467,
+      "table_struct_nb_pct": 98.1513,
+      "table_teds_all_pct": 95.2236,
+      "table_struct_all_pct": 97.5415,
+      "reading_order_edit": 0.107731,
+      "timeouts": {
+        "page_timeouts": 0,
+        "cdm_timeouts": 0,
+        "teds_timeouts": 0,
+        "quick_match_timeouts": 0
+      }
+    }
+  },
+  "two_run_mean": {
+    "elapsed_sec": 3026.42,
+    "overall_nb_page_pct": 97.5425,
+    "overall_all_pct": 97.3204,
+    "text_pct": 97.75,
+    "formula_cdm_nb_pct": 98.7474,
+    "formula_cdm_all_pct": 98.8691,
+    "table_teds_nb_pct": 96.1302,
+    "table_teds_all_pct": 95.342
+  }
+}

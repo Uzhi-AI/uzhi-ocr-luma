@@ -409,7 +409,8 @@ async def test_stage3_defer_page_budget_cap_concurrency_and_parallel_postproc() 
     assert default_cfg.concurrency == 24
     assert default_cfg.enable_financial_table_fastpath is True
     hp_cfg = UzhiOCRLumaConfig(serve_profile="high_precision_table", strict_runtime_deps=False, enable_layout_sidecar=False)
-    assert hp_cfg.v150_max_table_rescue_calls_per_page == 4
+    assert hp_cfg.enable_financial_table_fastpath is False
+    assert hp_cfg.v150_max_table_rescue_calls_per_page == 0
     client = UzhiOCRLumaClient(default_cfg)
     assert client._get_global_layout_sem()._limit == 8
 

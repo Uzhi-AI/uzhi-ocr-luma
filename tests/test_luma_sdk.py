@@ -15,7 +15,7 @@ from uzhi_ocr_luma.serve import create_app
 
 
 def test_version_and_defaults() -> None:
-    assert __version__ == "3.2.2"
+    assert __version__ == "3.2.5"
     cfg = UzhiOCRLumaConfig()
     assert cfg.pipeline_mode == "adaptive_1p5"
     assert cfg.model_name == "uzhi-ocr-luma-3.1"
@@ -94,3 +94,4 @@ def test_concurrent_pdfium_rendering_thread_safe(tmp_path: Path) -> None:
 
     assert len(sizes) == 32
     assert all(w > 0 and h > 0 for w, h in sizes)
+

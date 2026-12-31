@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import threading
 from dataclasses import dataclass, field
@@ -138,6 +139,12 @@ class UzhiOCRLumaConfig:
     uzhi_physrect_profile: str = field(
         default_factory=lambda: _env_str("UZHI_PHYSRECT_PROFILE", "luma_rigid").lower()
     )
+    enable_optical_deskew: bool | None = field(
+        default_factory=lambda: _env_opt_bool("ENABLE_OPTICAL_DESKEW")
+    )
+    enable_flat_field_shadow_restore: bool | None = field(
+        default_factory=lambda: _env_opt_bool("ENABLE_FLAT_FIELD_SHADOW_RESTORE")
+    )
     strip_running_headers_footers: bool = field(
         default_factory=lambda: _env_bool("STRIP_RUNNING_HEADERS_FOOTERS", False)
     )
@@ -198,8 +205,8 @@ class UzhiOCRLumaConfig:
     v150_renderback_max_views: int = field(
         default_factory=lambda: max(0, _env_int("V150_RENDERBACK_MAX_VIEWS", 0))
     )
-    enable_financial_table_fastpath: bool = field(
-        default_factory=lambda: _env_bool("ENABLE_FINANCIAL_TABLE_FASTPATH", True)
+    enable_financial_table_fastpath: bool | None = field(
+        default_factory=lambda: _env_opt_bool("ENABLE_FINANCIAL_TABLE_FASTPATH")
     )
     v150_max_table_rescue_calls_per_page: int = field(
         default_factory=lambda: max(0, _env_int("V150_MAX_TABLE_RESCUE_CALLS_PER_PAGE", 0))
@@ -279,7 +286,7 @@ class UzhiOCRLumaConfig:
         default_factory=lambda: _env_bool("ENABLE_STREAM_LOOP_PENALTY_RETRY", False)
     )
     max_page_wall_sec: float = field(
-        default_factory=lambda: max(0.2, _env_float("MAX_PAGE_WALL_SEC", 90.0))
+        default_factory=lambda: _env_float("MAX_PAGE_WALL_SEC", 90.0)
     )
     max_recovery_calls_per_page: int = field(
         default_factory=lambda: max(1, _env_int("MAX_RECOVERY_CALLS_PER_PAGE", 32))
@@ -441,11 +448,9 @@ class UzhiOCRLumaConfig:
                 self.v150_renderback_require_low_rb_or_dom = is_hp
             if os.getenv("UZHI_OCR_LUMA_V150_RENDERBACK_MAX_VIEWS") is None and self.v150_renderback_max_views == 0:
                 self.v150_renderback_max_views = 3 if is_hp else 0
-            if (
-                os.getenv("UZHI_OCR_LUMA_V150_MAX_TABLE_RESCUE_CALLS_PER_PAGE") is None
-                and self.v150_max_table_rescue_calls_per_page == 0
-            ):
-                self.v150_max_table_rescue_calls_per_page = 4 if is_hp else 0
+            # Keep v150_max_table_rescue_calls_per_page uncapped (0) by default in high_precision_table:
+            # controlled 1,651-page ODB-1651 A/B on v3.2.2+ proved capping at 4 + financial fastpath regressed
+            # NB by -0.1351 pp (-0.7010 pp table.all.TEDS). Callers can still cap explicitly via constructor or env.
             if _env_opt_bool("ENABLE_V150_HIGHRES_ONDEMAND_RECOVERY") is None:
                 self.enable_v150_highres_ondemand_recovery = is_hp
             if os.getenv("UZHI_OCR_LUMA_SPLIT_MAX_PP_TABLES") is None and self.split_max_pp_tables == 6:
@@ -460,7 +465,22 @@ class UzhiOCRLumaConfig:
                 self.enable_p3d_ragged_fullpage = False
             if _env_opt_bool("ENABLE_P5B_FORMULA_REFINEMENT") is None:
                 self.enable_p5b_formula_refinement = is_hp
-        self.max_page_wall_sec = max(0.2, float(self.max_page_wall_sec))
+        # Resolve tri-state enable_financial_table_fastpath:
+        # Default OFF in high_precision_table so empty-padded financial section rows and intact paired
+        # tables receive full Stage-3/Stage-4B verification (+0.1351 pp NB / +0.7010 pp table.all.TEDS on ODB-1651);
+        # stays ON by default in standard / production_1p5 / lean_fast and remains explicitly overridable.
+        if self.enable_financial_table_fastpath is None:
+            self.enable_financial_table_fastpath = self.serve_profile != "high_precision_table"
+        else:
+            self.enable_financial_table_fastpath = bool(self.enable_financial_table_fastpath)
+        timeout_val = float(self.timeout_sec)
+        if not math.isfinite(timeout_val) or timeout_val <= 0.0:
+            raise ValueError(f"timeout_sec must be a positive finite number, got {self.timeout_sec!r}")
+        self.timeout_sec = timeout_val
+        wall_val = float(self.max_page_wall_sec)
+        if not math.isfinite(wall_val):
+            raise ValueError(f"max_page_wall_sec must be a finite number, got {self.max_page_wall_sec!r}")
+        self.max_page_wall_sec = max(0.2, wall_val)
         self.max_recovery_calls_per_page = max(1, int(self.max_recovery_calls_per_page))
 
     def has_lora_adapters(self) -> bool:
@@ -483,3 +503,60 @@ class UzhiOCRLumaConfig:
         if self.enable_prose_rejoin_v2 is not None:
             return bool(self.enable_prose_rejoin_v2)
         return self.effective_zero_lora_v150_weapons(pipeline_mode=pipeline_mode)
+
+    def effective_optical_deskew(self, *, pipeline_mode: str | None = None) -> bool:
+        """Resolve whether Stage-0A optical deskew is active in adaptive_1p5."""
+        mode = (pipeline_mode or self.pipeline_mode or "adaptive_1p5").strip().lower()
+        if mode == "1pass":
+            mode = "pure_1pass"
+        if mode != "adaptive_1p5" or not self.enable_layout_sidecar:
+            return False
+        if self.enable_optical_deskew is not None:
+            return bool(self.enable_optical_deskew)
+        v150_on = (
+            bool(self.enable_zero_lora_v150_weapons)
+            if self.enable_zero_lora_v150_weapons is not None
+            else bool(self.enable_layout_sidecar and not self.has_lora_adapters())
+        )
+        return bool(self.enable_uvdoc_dewarp or v150_on)
+
+    def effective_flat_field_shadow_restore(self, *, pipeline_mode: str | None = None) -> bool:
+        """Resolve whether Stage-0B flat-field shadow restoration is active in adaptive_1p5."""
+        mode = (pipeline_mode or self.pipeline_mode or "adaptive_1p5").strip().lower()
+        if mode == "1pass":
+            mode = "pure_1pass"
+        if mode != "adaptive_1p5":
+            return False
+        if self.enable_flat_field_shadow_restore is not None:
+            return bool(self.enable_flat_field_shadow_restore)
+        v150_on = (
+            bool(self.enable_zero_lora_v150_weapons)
+            if self.enable_zero_lora_v150_weapons is not None
+            else bool(self.enable_layout_sidecar and not self.has_lora_adapters())
+        )
+        return bool(self.enable_uvdoc_dewarp or v150_on)
+
+
+def resolve_eval_timeout_and_wall_sec(
+    cfg: UzhiOCRLumaConfig,
+    *,
+    timeout_sec: float | None = None,
+    max_page_wall_sec: float | None = None,
+    default_timeout_sec: float = 600.0,
+) -> None:
+    """Resolve offline eval ``timeout_sec`` and align ``max_page_wall_sec >= timeout_sec`` unless overridden."""
+    resolved_timeout = (
+        float(timeout_sec) if timeout_sec is not None else _env_float("TIMEOUT_SEC", default_timeout_sec)
+    )
+    if not math.isfinite(resolved_timeout) or resolved_timeout <= 0.0:
+        raise ValueError(f"timeout_sec must be a positive finite number, got {resolved_timeout!r}")
+    cfg.timeout_sec = resolved_timeout
+
+    raw_wall_env = os.getenv("UZHI_OCR_LUMA_MAX_PAGE_WALL_SEC")
+    if max_page_wall_sec is not None:
+        resolved_wall = float(max_page_wall_sec)
+        if not math.isfinite(resolved_wall):
+            raise ValueError(f"max_page_wall_sec must be a finite number, got {max_page_wall_sec!r}")
+        cfg.max_page_wall_sec = max(0.2, resolved_wall)
+    elif raw_wall_env is None or not raw_wall_env.strip():
+        cfg.max_page_wall_sec = max(float(cfg.max_page_wall_sec), cfg.timeout_sec)

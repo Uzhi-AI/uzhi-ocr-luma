@@ -21,7 +21,6 @@ Covers all 4 verified live production fixes:
 from __future__ import annotations
 
 import asyncio
-import os
 from pathlib import Path
 from typing import Any
 
@@ -39,7 +38,9 @@ from uzhi_ocr_luma import (
 )
 from uzhi_ocr_luma.pp_doclayout_v4 import LayoutPageResult, PPDocLayoutV4Block
 
-MUXI_SYNC_PDF_PATH = Path(os.environ.get("UZHI_LOCAL_FIN_SAMPLE_PDF", "__unset_uzhi_local_fin_sample.pdf"))
+MUXI_SYNC_PDF_PATH = Path(
+    "/data1/kidoc_bundle/datasets/kdoc_4090_sync/财报-沐曦股份/财务报表-小数点&千分位.pdf"
+)
 
 
 def _rect_block(
@@ -142,7 +143,7 @@ def _healthy_vm(
 
 
 def test_suppress_red_seal_rgb_v2_synthetic_black_under_red_and_pil_parity(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert __version__ == "3.2.2"
+    assert __version__ == "3.2.5"
     # Build synthetic image with:
     # - white paper (255, 255, 255)
     # - pure red stamp on white paper (236, 56, 56) -> should recover near white (255)
@@ -477,7 +478,7 @@ def test_build_structured_content_list_muxi_page1_vertical_band_pairing() -> Non
     # - Table spans [132, 108, 880, 843]
     # - Bottom footer/signature `text` sits at y=854..920
     md_p0 = (
-        "示例集成电路（上海）股份有限公司\n\n"
+        "沐曦集成电路（上海）股份有限公司\n\n"
         "合并资产负债表\n\n"
         "（除特别注明外，金额单位均为人民币元）\n\n"
         "<table><tr><th>项目</th><th>期末余额</th></tr>"
@@ -518,7 +519,7 @@ def test_build_structured_content_list_muxi_page1_vertical_band_pairing() -> Non
 
     # Extra pre-table prose line when layout only has 3 top boxes MUST NOT steal bottom footer bbox!
     md_extra_top = (
-        "示例集成电路（上海）股份有限公司\n\n"
+        "沐曦集成电路（上海）股份有限公司\n\n"
         "合并资产负债表\n\n"
         "（除特别注明外，金额单位均为人民币元）\n\n"
         "2025年3月31日\n\n"
@@ -532,8 +533,8 @@ def test_build_structured_content_list_muxi_page1_vertical_band_pairing() -> Non
 
 def test_dedup_top_red_seal_echo_title() -> None:
     dup_md = (
-        "示例集成电路（上海）股份有限公司\n\n"
-        "示例集成电路（上海）股份有限公司\n\n"
+        "沐曦集成电路（上海）股份有限公司\n\n"
+        "沐曦集成电路（上海）股份有限公司\n\n"
         "合并资产负债表\n\n"
         "<table><tr><td>货币资金</td><td>100.00</td></tr></table>"
     )
@@ -557,7 +558,7 @@ def test_dedup_top_red_seal_echo_title() -> None:
     # 1. Collapses duplicate leading company title when top seal is present
     cleaned, changed = dedup_top_red_seal_echo_title(dup_md, layout_top_seal)
     assert changed is True
-    assert cleaned.count("示例集成电路（上海）股份有限公司") == 1
+    assert cleaned.count("沐曦集成电路（上海）股份有限公司") == 1
     assert "合并资产负债表" in cleaned
     assert "<table><tr><td>货币资金</td><td>100.00</td></tr></table>" in cleaned
 
@@ -568,14 +569,14 @@ def test_dedup_top_red_seal_echo_title() -> None:
 
     # 2. Also handles paragraph 1 starting with `paragraph_0 + "\n"`
     dup_para1 = (
-        "示例集成电路（上海）股份有限公司\n\n"
-        "示例集成电路（上海）股份有限公司\n"
+        "沐曦集成电路（上海）股份有限公司\n\n"
+        "沐曦集成电路（上海）股份有限公司\n"
         "合并资产负债表\n\n"
         "<table><tr><td>货币资金</td><td>100.00</td></tr></table>"
     )
     cleaned_p1, changed_p1 = dedup_top_red_seal_echo_title(dup_para1, layout_top_seal)
     assert changed_p1 is True
-    assert cleaned_p1.count("示例集成电路（上海）股份有限公司") == 1
+    assert cleaned_p1.count("沐曦集成电路（上海）股份有限公司") == 1
     assert "合并资产负债表" in cleaned_p1
 
     # 3. Untouched when NO top seal is present (layout=None or bottom seal only)
@@ -589,7 +590,7 @@ def test_dedup_top_red_seal_echo_title() -> None:
 
     # 4. Never touches legitimate non-duplicate lines even with top seal
     non_dup = (
-        "示例集成电路（上海）股份有限公司\n\n"
+        "沐曦集成电路（上海）股份有限公司\n\n"
         "合并资产负债表\n\n"
         "（除特别注明外，金额单位均为人民币元）"
     )
@@ -618,8 +619,8 @@ def test_end_to_end_client_adaptive_1p5_dedups_top_seal_and_pairs_bboxes() -> No
             )
 
     raw_stage1 = (
-        "示例集成电路（上海）股份有限公司\n\n"
-        "示例集成电路（上海）股份有限公司\n\n"
+        "沐曦集成电路（上海）股份有限公司\n\n"
+        "沐曦集成电路（上海）股份有限公司\n\n"
         "合并资产负债表\n\n"
         "（除特别注明外，金额单位均为人民币元）\n\n"
         "<table><tr><th>项目</th><th>附注</th><th>期末余额</th></tr>"
@@ -644,9 +645,10 @@ def test_end_to_end_client_adaptive_1p5_dedups_top_seal_and_pairs_bboxes() -> No
     page_img = Image.new("RGB", (1000, 1000), (255, 255, 255))
     res = asyncio.run(client.parse_images_async([page_img], doc_name="muxi_p1.pdf"))
 
-    assert res["md_content"].count("示例集成电路（上海）股份有限公司") == 1
+    assert res["md_content"].count("沐曦集成电路（上海）股份有限公司") == 1
     cl = res["content_list"]
     assert [it["type"] for it in cl] == ["text", "text", "text", "table", "text"]
     assert all(cl[i]["bbox"][3] <= 120 for i in range(3))
     assert cl[3]["bbox"] == [132, 108, 880, 843]
     assert cl[4]["bbox"] == [132, 854, 880, 920]
+

@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import asyncio
 import io
-import os
 from pathlib import Path
 from typing import Any
 
@@ -45,7 +44,9 @@ from uzhi_ocr_luma.zero_lora_v150_pipeline import (
     stitch_row_chunked_tables,
 )
 
-MUXI_PDF_PATH = Path(os.environ.get("UZHI_LOCAL_FIN_SAMPLE_PDF", "__unset_uzhi_local_fin_sample.pdf"))
+MUXI_PDF_PATH = Path(
+    "/data1/kidoc_bundle/datasets/kdoc_4090/train_raw/财报-沐曦股份/财务报表-小数点&千分位.pdf"
+)
 
 
 def _rect_block(
@@ -464,7 +465,7 @@ def test_p9c_5h_financial_thousands_dot_and_space_fix_and_safety() -> None:
 
 
 def test_production_profile_and_backward_compat_config(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert __version__ == "3.2.2"
+    assert __version__ == "3.2.5"
     for key in (
         "UZHI_OCR_LUMA_PROFILE",
         "UZHI_OCR_LUMA_SERVE_PROFILE",
@@ -507,7 +508,7 @@ def test_production_profile_and_backward_compat_config(monkeypatch: pytest.Monke
 def test_build_structured_content_list_and_tables_with_norm1000_bboxes() -> None:
     md_p0 = (
         "# 合并资产负债表\n\n"
-        "编制单位：示例集成电路\n\n"
+        "编制单位：沐曦集成电路\n\n"
         "<table><tr><th>项目</th><th>期末余额</th></tr>"
         "<tr><td>货币资金</td><td>5,694,613,345.14</td></tr></table>\n\n"
         "$$E = mc^2$$"
@@ -530,7 +531,7 @@ def test_build_structured_content_list_and_tables_with_norm1000_bboxes() -> None
     assert cl[0]["bbox"] == [200, 25, 800, 60]
     assert cl[0]["page_idx"] == 0
 
-    assert cl[1]["text"] == "编制单位：示例集成电路"
+    assert cl[1]["text"] == "编制单位：沐曦集成电路"
     assert cl[1]["bbox"] == [100, 70, 600, 100]
 
     assert cl[2]["table_body"].startswith("<table>")
@@ -747,3 +748,5 @@ def test_v315_unified_v152lite_sota_upgrades() -> None:
         for im, _t, _p in views:
             im.close()
         page.close()
+
+

@@ -34,7 +34,11 @@ from uzhi_ocr_luma.priority_gate import (
     AsyncPrioritySemaphore,
     resolve_request_priority,
 )
-from uzhi_ocr_luma.runaway_guard import detect_semantic_or_structural_runaway, trim_runaway_tail
+from uzhi_ocr_luma.runaway_guard import (
+    detect_semantic_or_structural_runaway,
+    parse_fence_line,
+    trim_runaway_tail,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1101,9 +1105,15 @@ class _StreamLoopGuard:
         self._tail_chunks: list[str] = []
         self._tail_len = 0
         self._tail_base_table_depth = 0
-        self._tail_base_fence: str | None = None
-        self._in_fence: str | None = None
+        self._tail_base_fence: tuple[str, int] | None = None
+        self._in_fence: tuple[str, int] | None = None
         self._fence_open_offset = 0
+        self._saved_table_depth = 0
+
+    @staticmethod
+    def _extract_fence_marker(line: str) -> str | None:
+        parsed = parse_fence_line(line)
+        return (parsed[0] * 3) if parsed is not None else None
 
     def _evict_tail_safely(self) -> None:
         full_tail = "".join(self._tail_chunks)
@@ -1124,12 +1134,12 @@ class _StreamLoopGuard:
         evicted = full_tail[:cut]
         kept = full_tail[cut:]
         for raw_ln in evicted.splitlines():
-            st = raw_ln.lstrip()
-            if st.startswith("```") or st.startswith("~~~"):
-                marker = st[:3]
+            parsed_f = parse_fence_line(raw_ln)
+            if parsed_f is not None:
+                ch, run_len, has_info = parsed_f
                 if self._tail_base_fence is None:
-                    self._tail_base_fence = marker
-                elif self._tail_base_fence == marker:
+                    self._tail_base_fence = (ch, run_len)
+                elif ch == self._tail_base_fence[0] and run_len >= self._tail_base_fence[1] and not has_info:
                     self._tail_base_fence = None
                 continue
             if self._tail_base_fence is not None or "<" not in raw_ln:
@@ -1175,21 +1185,26 @@ class _StreamLoopGuard:
             self._line_start_offset += len(ln) + 1
             self._buf = rest
             self._buf_checked_len = 0
-            st_ln = ln.lstrip()
-            if st_ln.startswith("```") or st_ln.startswith("~~~"):
-                mk = st_ln[:3]
+            parsed_f = parse_fence_line(ln)
+            if parsed_f is not None:
+                ch, run_len, has_info = parsed_f
                 if self._in_fence is None:
-                    self._in_fence = mk
+                    self._in_fence = (ch, run_len)
                     self._fence_open_offset = line_offset
-                elif self._in_fence == mk:
+                    self._saved_table_depth = self._in_table
+                elif ch == self._in_fence[0] and run_len >= self._in_fence[1] and not has_info:
                     self._in_fence = None
+                    self._in_table = self._saved_table_depth
                 self._last_line = None
                 self._repeat_run = 0
                 continue
             if self._in_fence is not None and (line_offset - self._fence_open_offset) < 24_000:
                 continue
-            in_tbl = self._is_table_line(ln)
-            self._update_table_depth(ln)
+            if self._in_fence is None:
+                in_tbl = self._is_table_line(ln)
+                self._update_table_depth(ln)
+            else:
+                in_tbl = False
             s = ln.strip()
             if not s:
                 continue
@@ -1240,8 +1255,8 @@ class _StreamLoopGuard:
         if not in_bounded_fence and (self._full_len - self._runaway_checked_len) >= 512 and self._tail_len >= 400:
             self._runaway_checked_len = self._full_len
             tail_str = "".join(self._tail_chunks)
-            fence_prefix = f"{self._tail_base_fence}\n" if self._tail_base_fence is not None else ""
-            syn_prefix = fence_prefix + ("<table>" * self._tail_base_table_depth)
+            fence_prefix = f"{self._tail_base_fence[0] * self._tail_base_fence[1]}\n" if self._tail_base_fence is not None else ""
+            syn_prefix = ("<table>" * self._tail_base_table_depth) + fence_prefix
             hit, reason, rel_cut = detect_semantic_or_structural_runaway(syn_prefix + tail_str)
             if hit:
                 self.aborted = True
@@ -1944,10 +1959,25 @@ class UzhiOCRLumaClient:
                 "on the inference host, or switch to `--profile high_precision_table` / `--profile lean_fast`."
             )
 
-        physrect_state = f"ON({self.config.uzhi_physrect_profile})" if physrect is not None else "OFF"
+        is_adaptive = (self.config.pipeline_mode or "adaptive_1p5").strip().lower() == "adaptive_1p5"
+        physrect_active = bool(is_adaptive and physrect is not None)
+        uvdoc_active = bool(
+            is_adaptive
+            and self.config.enable_layout_sidecar
+            and dewarper is not None
+            and bool(getattr(dewarper, "available", True))
+        )
+        physrect_state = f"ON({self.config.uzhi_physrect_profile})" if physrect_active else "OFF"
+        deskew_active = self.config.effective_optical_deskew()
+        flat_field_active = self.config.effective_flat_field_shadow_restore()
+        stage0_preproc_active = bool(
+            physrect_active or uvdoc_active or deskew_active or flat_field_active
+        )
         status_line = (
             f"sidecar={sidecar_state} | physrect={physrect_state} | "
-            f"uvdoc={'ACTIVE' if dewarper is not None else 'OFF'} | "
+            f"uvdoc={'ACTIVE' if uvdoc_active else 'OFF'} | "
+            f"deskew={'ON' if deskew_active else 'OFF'} | "
+            f"flat_field={'ON' if flat_field_active else 'OFF'} | "
             f"export_canon={'ON' if self.config.enable_export_canonicalization else 'OFF'} | "
             f"onnxruntime={'OK' if onnxruntime_ok else 'MISSING'} | "
             f"cv2={'OK' if cv2_ok else 'MISSING'} | "
@@ -1959,9 +1989,12 @@ class UzhiOCRLumaClient:
             "sidecar_active": sidecar_active,
             "sidecar_state": sidecar_state,
             "sidecar_error": sidecar_error,
-            "uzhi_physrect_active": physrect is not None,
+            "uzhi_physrect_active": physrect_active,
             "uzhi_physrect_profile": self.config.uzhi_physrect_profile,
-            "uvdoc_active": dewarper is not None,
+            "uvdoc_active": uvdoc_active,
+            "optical_deskew_active": deskew_active,
+            "flat_field_active": flat_field_active,
+            "stage0_preproc_active": stage0_preproc_active,
             "export_canonicalization": bool(self.config.enable_export_canonicalization),
             "onnxruntime": onnxruntime_ok,
             "cv2": cv2_ok,
@@ -2015,6 +2048,8 @@ class UzhiOCRLumaClient:
             uzhi_strip_chrome_bands=bool(self.config.uzhi_strip_chrome_bands),
             strip_bbox_imgs=bool(self.config.strip_bbox_imgs),
             enable_uvdoc_dewarp=bool(self.config.enable_uvdoc_dewarp),
+            enable_optical_deskew=self.config.enable_optical_deskew,
+            enable_flat_field_shadow_restore=self.config.enable_flat_field_shadow_restore,
             default_prompt=prompt,
             max_tokens=int(self.config.max_tokens),
             max_page_wall_sec=float(self.config.max_page_wall_sec),

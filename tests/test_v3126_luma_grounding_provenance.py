@@ -88,3 +88,4 @@ def test_mixing_chrome_prose_marks_band_unverified_even_when_total_count_matches
     dict_layout = [{"category": "text", "bbox": [50, 100, 450, 200], "reading_order_rank": "bad"}]
     cl_bad_rank = build_structured_content_list(["Only para"], [dict_layout], [(1000, 1000)])
     assert len(cl_bad_rank) == 1 and cl_bad_rank[0]["bbox"] == [50, 100, 450, 200]
+

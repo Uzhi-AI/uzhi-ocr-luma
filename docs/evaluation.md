@@ -1,8 +1,8 @@
 # Evaluation & Reproduction Guide (`v3.2.2`)
 
-This document describes the exact end-to-end reproduction procedure for **Uzhi-OCR-Luma-3.2 (`v3.2.2`)** using the unified **`1.5-Stage`** single-model pipeline (`0.85B` BF16, strictly `uvdoc=OFF`, native pure-CPU `physrect=ON(luma_rigid)` & `export_canon=ON`).
+This document describes the exact end-to-end reproduction procedure for **Uzhi-OCR-Luma-3.1 (`v3.2.2`)** using the unified **`1.5-Stage`** single-model pipeline (`0.85B` BF16, strictly `uvdoc=OFF`, native pure-CPU `physrect=ON(luma_rigid)` & `export_canon=ON`).
 
-- **Model Weights**: `Uzhi-AI/Uzhi-OCR-Luma-3.2` (`model.safetensors`, `852,985,920` params, BF16, `1.6 GiB`; previous `v3.1.3` remains at `Uzhi-AI/Uzhi-OCR-Luma-3.1`)
+- **Model Weights**: `Uzhi-AI/Uzhi-OCR-Luma-3.1` (`model.safetensors`, `852,985,920` params, BF16, `1.6 GiB`)
 - **Verified Weight SHA-256 (`v3.2.2` Dual-Crown)**: `ce63c71047aa1de5ec9c604d2863dec3389ac07f21cc915e890b9273f9b2aa59` *(legacy `v3.1.3`: `7331a900872c7b0a0a2f7c6f709b29c48f96abd12433f37b3572596d29492efb`)*
 - **Training Data Note**: Developed by KingdomAI (优智科技) on top of the open-source Apache-2.0 **OvisOCR3** (`Qwen3_5ForConditionalGeneration`) architecture. No OmniDocBench samples were ever included in KingdomAI's training data.
 

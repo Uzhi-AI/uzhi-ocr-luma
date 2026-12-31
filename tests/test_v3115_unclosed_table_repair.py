@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import pathlib
 
 from PIL import Image
@@ -370,7 +369,9 @@ def test_p1_loop_d2ro_clusters_and_fallback_close_unclosed_table() -> None:
 
 
 def test_zero_fp_on_real_full1651_and_exact_real5_tp() -> None:
-    base = pathlib.Path(os.environ.get("UZHI_LOCAL_PILLAR3_DIR", "__unset_uzhi_local_pillar3"))
+    base = pathlib.Path(
+        "/data1/kidoc_bundle/runs/luma_layout_opt/world1_pillars_20261217/pillar3_luma_e2e_9755"
+    )
     full_dir = (
         base
         / "eval/selfowned_v3116_3way040_v31_wiseft55_refv4_s1234_perclass_d2rov3_npu6/cold1/predictions"

@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import asyncio
 import glob
-import os
 from pathlib import Path
 from typing import Any
 
@@ -50,7 +49,9 @@ from uzhi_ocr_luma import (
 )
 from uzhi_ocr_luma.pp_doclayout_v4 import LayoutPageResult, PPDocLayoutV4Block
 
-MUXI_SYNC_PDF_PATH = Path(os.environ.get("UZHI_LOCAL_FIN_SAMPLE_PDF", "__unset_uzhi_local_fin_sample.pdf"))
+MUXI_SYNC_PDF_PATH = Path(
+    "/data1/kidoc_bundle/datasets/kdoc_4090_sync/财报-沐曦股份/财务报表-小数点&千分位.pdf"
+)
 
 
 def _get_font(size: int, *, bold: bool = False, serif: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -265,7 +266,7 @@ def _healthy_vm() -> dict[str, Any]:
 
 
 def test_v317_version_and_exports() -> None:
-    assert __version__ == "3.2.2"
+    assert __version__ == "3.2.5"
     assert 350.0 <= INK_BLUR_VAR_THRESH <= 900.0
     assert callable(detect_red_seal_in_crop)
     assert callable(compute_ink_laplacian_blur_var)

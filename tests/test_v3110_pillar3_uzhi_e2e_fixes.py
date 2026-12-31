@@ -44,11 +44,20 @@ from uzhi_ocr_luma.uzhi_layout_v1 import (
     trim_table_box_side_overshoot,
 )
 
-_B5_CHAMP_ONNX = Path(os.environ.get("UZHI_LOCAL_LAYOUT_ONNX", "__unset_uzhi_local_layout.onnx"))
-_OMNI250_DIR = Path(os.environ.get("UZHI_LOCAL_OMNI_IMAGES_DIR", "__unset_uzhi_local_omni_images"))
-_REAL5_SKEW_DIR = Path(os.environ.get("UZHI_LOCAL_REAL5_SKEW_DIR", "__unset_uzhi_local_real5_skew"))
-_T3_PPV4_DIR = Path(os.environ.get("UZHI_LOCAL_T3_PPV4_DIR", "__unset_uzhi_local_t3_ppv4"))
-_T3_UZHI_DIR = Path(os.environ.get("UZHI_LOCAL_T3_UZHI_DIR", "__unset_uzhi_local_t3_uzhi"))
+_B5_CHAMP_ONNX = Path(
+    "/data1/kidoc_bundle/runs/luma_layout_opt/v2_architecture_lab/onnx_probes/"
+    "uzhi_layout_v20_b5_champion_w25_s4bdef_960_calv5_recallsafe_safe_int8.onnx"
+)
+_OMNI250_DIR = Path("/data1/kidoc_bundle/benchmarks/omni_proxy_250/images")
+_REAL5_SKEW_DIR = Path("/data1/kidoc_bundle/benchmarks/real5_stratified_250/Real5-OmniDocBench-Skew")
+_T3_PPV4_DIR = Path(
+    "/data1/kidoc_bundle/runs/luma_layout_opt/v2_architecture_lab/"
+    "track3_luma_v319_b5_champion_vs_ppv4/omni250_ppv4/predictions"
+)
+_T3_UZHI_DIR = Path(
+    "/data1/kidoc_bundle/runs/luma_layout_opt/v2_architecture_lab/"
+    "track3_luma_v319_b5_champion_vs_ppv4/omni250_uzhi_b5_champ/predictions"
+)
 
 
 def _has_live_b5_env() -> bool:

@@ -811,3 +811,7 @@ def test_v144_p3_bytelock_preserves_p3a_p3b_and_merged_split_under_zero_lora() -
     res_ov = asyncio.run(eng_ov.process_page(img, base_markdown=init_split))
     assert res_ov.markdown == init_split
     assert not any(e.get("pillar") == "p3b_merged_table_split" for e in res_ov.events)
+
+
+
+

@@ -142,6 +142,68 @@ def _find_balanced_delimited_spans_linear(
     return spans
 
 
+def parse_fence_line(line: str) -> tuple[str, int, bool] | None:
+    """Parse a CommonMark block fence line into ``(char, run_len, has_info_text)`` or ``None``."""
+    leading_spaces = len(line) - len(line.lstrip(" "))
+    if leading_spaces > 3:
+        return None
+    stripped = line[leading_spaces:].rstrip("\r\n \t")
+    if len(stripped) < 3:
+        return None
+    ch = stripped[0]
+    if ch not in ("`", "~"):
+        return None
+    run_len = len(stripped) - len(stripped.lstrip(ch))
+    if run_len < 3:
+        return None
+    after = stripped[run_len:]
+    if (ch * 3) in after:
+        return None
+    return ch, run_len, bool(after.strip())
+
+
+def _find_balanced_fence_spans_linear(text: str) -> list[tuple[int, int]]:
+    """Find balanced CommonMark code fences in strict O(N) time without cross-pairing or unmatched-opener blinding."""
+    if "```" not in text and "~~~" not in text:
+        return []
+    tokens: list[tuple[int, int, str, int, bool]] = []
+    pos = 0
+    for line in text.splitlines(keepends=True):
+        end = pos + len(line)
+        parsed = parse_fence_line(line)
+        if parsed is not None:
+            tokens.append((pos, end, parsed[0], parsed[1], parsed[2]))
+        pos = end
+    if len(tokens) < 2:
+        return []
+    n_tok = len(tokens)
+    max_close_bt = [0] * n_tok
+    max_close_tl = [0] * n_tok
+    best_bt = best_tl = 0
+    for i in range(n_tok - 1, -1, -1):
+        max_close_bt[i] = best_bt
+        max_close_tl[i] = best_tl
+        _, _, ch, run_len, has_info = tokens[i]
+        if not has_info:
+            if ch == "`" and run_len > best_bt:
+                best_bt = run_len
+            elif ch == "~" and run_len > best_tl:
+                best_tl = run_len
+    spans: list[tuple[int, int]] = []
+    open_state: tuple[str, int, int] | None = None
+    for i, (s, e, ch, run_len, has_info) in enumerate(tokens):
+        if open_state is None:
+            avail = max_close_bt[i] if ch == "`" else max_close_tl[i]
+            if avail >= run_len:
+                open_state = (ch, run_len, s)
+        else:
+            o_ch, o_len, o_start = open_state
+            if ch == o_ch and run_len >= o_len and not has_info:
+                spans.append((o_start, e))
+                open_state = None
+    return spans
+
+
 def _find_balanced_table_spans_linear(
     text: str, *, skip_spans: Sequence[tuple[int, int]] = ()
 ) -> tuple[list[tuple[int, int]], int | None]:
@@ -413,10 +475,7 @@ def detect_semantic_or_structural_runaway(text: str) -> tuple[bool, str, int | N
     """
     if not text or len(text) < 260:
         return False, "", None
-    fenced_spans = _find_balanced_delimited_spans_linear(text, "```")
-    if "~~~" in text:
-        fenced_spans.extend(_find_balanced_delimited_spans_linear(text, "~~~", skip_spans=fenced_spans))
-        fenced_spans.sort()
+    fenced_spans = _find_balanced_fence_spans_linear(text)
     closed_tables, unclosed_start = _find_balanced_table_spans_linear(text, skip_spans=fenced_spans)
     hit, reason, cut = _detect_unclosed_table_runaway(text, unclosed_start)
     if hit:

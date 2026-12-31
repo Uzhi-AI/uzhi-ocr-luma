@@ -31,8 +31,8 @@ from uzhi_ocr_luma.config import (  # noqa: E402
     DEFAULT_VLLM_URL,
     PDFIUM_RENDER_LOCK,
     UzhiOCRLumaConfig,
-    _env_float,
     _env_str,
+    resolve_eval_timeout_and_wall_sec,
 )
 
 TABLE_OR_IMG_RE = re.compile(r"(<table\b[^>]*>[\s\S]*?</table>|<img\b[^>]*/>)", re.IGNORECASE)
@@ -184,6 +184,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-tokens", type=int, default=None, help="Max output tokens per VLM call (default: 8192)")
     parser.add_argument("--timeout-sec", type=float, default=None, help="Per-request HTTP timeout seconds")
     parser.add_argument(
+        "--max-page-wall-sec",
+        type=float,
+        default=None,
+        help=(
+            "Per-page wall-clock budget seconds (defaults to >= timeout_sec unless "
+            "UZHI_OCR_LUMA_MAX_PAGE_WALL_SEC or --max-page-wall-sec is explicitly set)"
+        ),
+    )
+    parser.add_argument(
         "--pipeline-mode",
         type=str,
         choices=["adaptive_1p5", "pure_1pass", "1pass"],
@@ -227,7 +236,12 @@ def resolve_dpbench_config(args: argparse.Namespace) -> UzhiOCRLumaConfig:
         cfg.api_key = args.api_key
     if args.max_tokens is not None:
         cfg.max_tokens = max(256, int(args.max_tokens))
-    cfg.timeout_sec = float(args.timeout_sec) if args.timeout_sec is not None else _env_float("TIMEOUT_SEC", 600.0)
+    resolve_eval_timeout_and_wall_sec(
+        cfg,
+        timeout_sec=args.timeout_sec,
+        max_page_wall_sec=getattr(args, "max_page_wall_sec", None),
+        default_timeout_sec=600.0,
+    )
     if args.uzhi_layout_v1_onnx:
         cfg.uzhi_layout_v1_onnx_path = args.uzhi_layout_v1_onnx
     if args.uzhi_layout_v1_url:
@@ -339,6 +353,8 @@ async def _run_dpbench(args: argparse.Namespace) -> int:
         "model_name": cfg.model_name,
         "pipeline_mode": cfg.pipeline_mode,
         "layout_backend": cfg.layout_backend,
+        "timeout_sec": float(cfg.timeout_sec),
+        "max_page_wall_sec": float(cfg.max_page_wall_sec),
         "prose_rejoin_v2": cfg.effective_prose_rejoin_v2(),
         "total_pdfs": len(pdf_keys),
         "written": written,

@@ -30,8 +30,8 @@ from uzhi_ocr_luma.config import (  # noqa: E402
     DEFAULT_MODEL_NAME,
     DEFAULT_VLLM_URL,
     UzhiOCRLumaConfig,
-    _env_float,
     _env_str,
+    resolve_eval_timeout_and_wall_sec,
 )
 
 IMAGE_EXTS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"})
@@ -87,6 +87,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-tokens", type=int, default=None, help="Max output tokens per VLM call (default: 8192)")
     parser.add_argument("--timeout-sec", type=float, default=None, help="Per-request HTTP timeout seconds")
     parser.add_argument(
+        "--max-page-wall-sec",
+        type=float,
+        default=None,
+        help=(
+            "Per-page wall-clock budget seconds (defaults to >= timeout_sec unless "
+            "UZHI_OCR_LUMA_MAX_PAGE_WALL_SEC or --max-page-wall-sec is explicitly set)"
+        ),
+    )
+    parser.add_argument(
         "--profile",
         type=str,
         choices=["standard", "production_1p5", "lean_fast", "high_precision_table"],
@@ -134,6 +143,25 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["luma_rigid", "luma_safe", "luma_geom", "zero_cpu"],
         default="luma_rigid",
         help="Stage-0 uzhi_physrect profile (default: luma_rigid)",
+    )
+    parser.add_argument(
+        "--disable-optical-deskew",
+        action="store_true",
+        help="Disable Stage-0A optical deskewing before layout & VLM",
+    )
+    parser.add_argument(
+        "--disable-flat-field",
+        action="store_true",
+        help="Disable Stage-0B flat-field illumination/shadow restoration before VLM",
+    )
+    parser.add_argument(
+        "--disable-stage0-preproc",
+        action="store_true",
+        help=(
+            "Strictly disable ALL Stage-0 image pre-processing (uvdoc, uzhi_physrect, "
+            "optical_deskew, flat_field_shadow_restore) so unmodified raw input images "
+            "pass directly to layout analysis and Stage-1 VLM."
+        ),
     )
     parser.add_argument(
         "--strip-running-headers-footers",
@@ -254,7 +282,12 @@ def resolve_eval_config(args: argparse.Namespace) -> UzhiOCRLumaConfig:
         cfg.api_key = args.api_key
     if args.max_tokens is not None:
         cfg.max_tokens = max(256, int(args.max_tokens))
-    cfg.timeout_sec = float(args.timeout_sec) if args.timeout_sec is not None else _env_float("TIMEOUT_SEC", 600.0)
+    resolve_eval_timeout_and_wall_sec(
+        cfg,
+        timeout_sec=args.timeout_sec,
+        max_page_wall_sec=getattr(args, "max_page_wall_sec", None),
+        default_timeout_sec=600.0,
+    )
     if args.uzhi_layout_v1_onnx:
         cfg.uzhi_layout_v1_onnx_path = args.uzhi_layout_v1_onnx
     if args.uzhi_layout_v1_url:
@@ -267,6 +300,17 @@ def resolve_eval_config(args: argparse.Namespace) -> UzhiOCRLumaConfig:
         cfg.uvdoc_onnx_path = args.uvdoc_onnx
     if getattr(args, "enable_uzhi_physrect", None) is not None:
         cfg.enable_uzhi_physrect = bool(args.enable_uzhi_physrect)
+    if bool(getattr(args, "disable_optical_deskew", False)):
+        cfg.enable_optical_deskew = False
+    if bool(getattr(args, "disable_flat_field", False)):
+        cfg.enable_flat_field_shadow_restore = False
+    if bool(getattr(args, "disable_stage0_preproc", False)):
+        cfg.enable_uvdoc_dewarp = False
+        cfg.uvdoc_onnx_path = ""
+        cfg.enable_uzhi_physrect = False
+        cfg.enable_optical_deskew = False
+        cfg.enable_flat_field_shadow_restore = False
+        cfg.enable_pure_1pass_red_seal_preprocess = False
     if args.enable_zero_lora_v150 is not None:
         cfg.enable_zero_lora_v150_weapons = bool(args.enable_zero_lora_v150)
     if args.disable_text_precision_rescue:
@@ -280,6 +324,29 @@ def resolve_eval_config(args: argparse.Namespace) -> UzhiOCRLumaConfig:
     if args.prose_rejoin_v2 is not None:
         cfg.enable_prose_rejoin_v2 = bool(args.prose_rejoin_v2)
     return cfg
+
+
+def _stage0_summary_flags(cfg: UzhiOCRLumaConfig, readiness: dict[str, object]) -> dict[str, object]:
+    is_adaptive = (cfg.pipeline_mode or "adaptive_1p5").strip().lower() == "adaptive_1p5"
+    uvdoc_cfg = bool(is_adaptive and cfg.enable_layout_sidecar and cfg.enable_uvdoc_dewarp and cfg.uvdoc_onnx_path)
+    physrect_cfg = bool(is_adaptive and cfg.enable_uzhi_physrect and not uvdoc_cfg)
+    deskew_cfg = cfg.effective_optical_deskew()
+    flat_field_cfg = cfg.effective_flat_field_shadow_restore()
+    if "uzhi_physrect_active" in readiness:
+        physrect_val = bool(readiness["uzhi_physrect_active"])
+    else:
+        physrect_val = physrect_cfg
+    if "stage0_preproc_active" in readiness:
+        stage0_val = bool(readiness["stage0_preproc_active"])
+    else:
+        stage0_val = bool(physrect_cfg or uvdoc_cfg or deskew_cfg or flat_field_cfg)
+    return {
+        "uzhi_physrect": physrect_val,
+        "uzhi_physrect_profile": cfg.uzhi_physrect_profile,
+        "optical_deskew": bool(readiness.get("optical_deskew_active", deskew_cfg)),
+        "flat_field_shadow_restore": bool(readiness.get("flat_field_active", flat_field_cfg)),
+        "stage0_preproc": stage0_val,
+    }
 
 
 async def _run_eval(args: argparse.Namespace) -> int:
@@ -443,11 +510,12 @@ async def _run_eval(args: argparse.Namespace) -> int:
         "prose_rejoin_v2": rejoin_on,
         "strip_bbox_imgs": bool(cfg.strip_bbox_imgs),
         "export_canonicalization": bool(cfg.enable_export_canonicalization),
-        "uzhi_physrect": bool(cfg.enable_uzhi_physrect),
-        "uzhi_physrect_profile": cfg.uzhi_physrect_profile,
+        **_stage0_summary_flags(cfg, readiness),
         "p5_2mp_formula_upscale": bool(cfg.enable_p5_2mp_formula_upscale),
         "p3_nyquist_38mp_table": bool(cfg.enable_p3_nyquist_38mp_table),
         "layout_backend": cfg.layout_backend,
+        "timeout_sec": float(cfg.timeout_sec),
+        "max_page_wall_sec": float(cfg.max_page_wall_sec),
         "runtime_readiness": readiness,
         "model_name": cfg.model_name,
         "total": len(names),
@@ -515,6 +583,8 @@ def _build_worker_cmd(
         cmd.extend(["--max-tokens", str(int(args.max_tokens))])
     if args.timeout_sec is not None:
         cmd.extend(["--timeout-sec", str(float(args.timeout_sec))])
+    if getattr(args, "max_page_wall_sec", None) is not None:
+        cmd.extend(["--max-page-wall-sec", str(float(args.max_page_wall_sec))])
     if args.uzhi_layout_v1_onnx:
         cmd.extend(["--uzhi-layout-v1-onnx", args.uzhi_layout_v1_onnx])
     if args.uzhi_layout_v1_url:
@@ -525,16 +595,24 @@ def _build_worker_cmd(
         cmd.extend(["--ppdoclayout-v4-url", args.ppdoclayout_v4_url])
     if args.disable_layout_sidecar:
         cmd.append("--disable-layout-sidecar")
-    if args.enable_uvdoc_dewarp:
+    stage0_off = bool(getattr(args, "disable_stage0_preproc", False))
+    if args.enable_uvdoc_dewarp and not stage0_off:
         cmd.append("--enable-uvdoc-dewarp")
-    if args.uvdoc_onnx:
+    if args.uvdoc_onnx and not stage0_off:
         cmd.extend(["--uvdoc-onnx", args.uvdoc_onnx])
-    if getattr(args, "enable_uzhi_physrect", None) is True:
-        cmd.append("--enable-uzhi-physrect")
-    elif getattr(args, "enable_uzhi_physrect", None) is False:
-        cmd.append("--disable-uzhi-physrect")
-    if getattr(args, "uzhi_physrect_profile", None):
-        cmd.extend(["--uzhi-physrect-profile", str(args.uzhi_physrect_profile)])
+    if stage0_off:
+        cmd.append("--disable-stage0-preproc")
+    else:
+        if getattr(args, "enable_uzhi_physrect", None) is True:
+            cmd.append("--enable-uzhi-physrect")
+        elif getattr(args, "enable_uzhi_physrect", None) is False:
+            cmd.append("--disable-uzhi-physrect")
+        if getattr(args, "uzhi_physrect_profile", None):
+            cmd.extend(["--uzhi-physrect-profile", str(args.uzhi_physrect_profile)])
+    if bool(getattr(args, "disable_optical_deskew", False)):
+        cmd.append("--disable-optical-deskew")
+    if bool(getattr(args, "disable_flat_field", False)):
+        cmd.append("--disable-flat-field")
     if args.strip_running_headers_footers:
         cmd.append("--strip-running-headers-footers")
     cmd.append("--strip-bbox-imgs" if bool(getattr(args, "strip_bbox_imgs", True)) else "--keep-bbox-imgs")
@@ -665,11 +743,12 @@ def _run_multiprocess_eval(args: argparse.Namespace) -> int:
         "prose_rejoin_v2": cfg.effective_prose_rejoin_v2(),
         "strip_bbox_imgs": bool(cfg.strip_bbox_imgs),
         "export_canonicalization": bool(cfg.enable_export_canonicalization),
-        "uzhi_physrect": bool(cfg.enable_uzhi_physrect),
-        "uzhi_physrect_profile": cfg.uzhi_physrect_profile,
+        **_stage0_summary_flags(cfg, readiness),
         "p5_2mp_formula_upscale": bool(cfg.enable_p5_2mp_formula_upscale),
         "p3_nyquist_38mp_table": bool(cfg.enable_p3_nyquist_38mp_table),
         "layout_backend": cfg.layout_backend,
+        "timeout_sec": float(cfg.timeout_sec),
+        "max_page_wall_sec": float(cfg.max_page_wall_sec),
         "runtime_readiness": readiness,
         "model_name": cfg.model_name,
         "workers": num_workers,

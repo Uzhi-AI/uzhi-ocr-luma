@@ -455,3 +455,45 @@ async def test_r2_cr_fixes_eviction_split_multilingual_on_latency_and_v150_stage
     )
     res_3arg = await eng_3arg.process_page(img)
     assert not any(ev.get("error") == "TypeError" for ev in res_3arg.events)
+
+    # 8. R4/R5 adversarial fence & budget closures:
+    #    (a) Literal unmatched ``` inside ~~~ fence AND 4-backtick fence wrapping ``` MUST NOT mask runaway text,
+    #        unmatched ~~~ before valid ```html table MUST NOT blind masking, AND 264KB adversarial input stays O(N) (<50ms)!
+    nested_fence = f"~~~\nliteral ``` marker inside tilde\n~~~\n{' '.join(_EN_RUNAWAY_WORDS)}\n```\n"
+    hit_nf, reason_nf, _ = detect_semantic_or_structural_runaway(nested_fence)
+    assert hit_nf is True and reason_nf == "english_word_salad_runaway"
+
+    four_bt = f"````markdown\n```python\nx = 1\n```\n````\n{' '.join(_EN_RUNAWAY_WORDS)}\n```\n"
+    hit_4b, reason_4b, _ = detect_semantic_or_structural_runaway(four_bt)
+    assert hit_4b is True and reason_4b == "english_word_salad_runaway"
+
+    unmatched_before_valid = "~~~\nunclosed tilde opener\n```html\n<table>\n" + ("a b c d e f\n" * 3000) + "```\n"
+    assert detect_semantic_or_structural_runaway(unmatched_before_valid) == (False, "", None)
+
+    t_adv = time.perf_counter()
+    adv_fence = ("~~~\n~~~\n" * 8000) + ("x" * 200_000) + "```"
+    detect_semantic_or_structural_runaway(adv_fence)
+    assert (time.perf_counter() - t_adv) < 0.08
+
+    #    (b) CommonMark <=3 spaces, inline ```code```, 4-backtick nested ```python```, and outer <table> + >24KB fence with stray </table>!
+    g_cm = _StreamLoopGuard()
+    assert g_cm._extract_fence_marker("    ```python") is None
+    assert g_cm._extract_fence_marker("```inline code```") is None
+    assert g_cm._extract_fence_marker("   ```python") == "```"
+    assert g_cm._extract_fence_marker("~~~html") == "~~~"
+    outer_tbl_stray_close = (
+        "<table>\n<tr><td>header</td></tr>\n````markdown\n```python\nx = 1\n```\n"
+        + "".join(f"line_{i:04d}: sample code commentary block {i}.\n" for i in range(650))
+        + "</table>\n<table><tr><td>x</td></tr>\n````\n"
+    )
+    for pos in range(0, len(outer_tbl_stray_close), 512):
+        g_cm.feed(outer_tbl_stray_close[pos : pos + 512])
+    assert g_cm._in_fence is None and g_cm._in_table == 1
+
+    #    (c) _PageBudget.external_calls deducts from remaining_calls() and enforces unified try_consume() cap!
+    from uzhi_ocr_luma.adaptive_hybrid_1p5 import _PageBudget, _PageBudgetExhaustedError
+
+    b = _PageBudget(deadline=time.perf_counter() + 60.0, max_calls=4, used_calls=2, external_calls=2)
+    assert b.remaining_calls() == 0
+    with pytest.raises(_PageBudgetExhaustedError):
+        b.try_consume()

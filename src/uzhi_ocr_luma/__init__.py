@@ -105,7 +105,7 @@ from uzhi_ocr_luma.zero_lora_v150_weapons import (
     verify_v150_markdown_locks,
 )
 
-__version__ = "3.2.2"
+__version__ = "3.2.5"
 
 _LAZY_HYBRID_EXPORTS: dict[str, tuple[str, str]] = {
     "AdaptiveHybrid1p5Engine": ("uzhi_ocr_luma.adaptive_hybrid_1p5", "AdaptiveHybrid1p5Engine"),

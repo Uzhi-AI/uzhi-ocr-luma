@@ -587,4 +587,4 @@ def test_build_v148_four_views_preserves_table_crop_prompt_on_section_divider_ro
 def test_v3110_package_version() -> None:
     from uzhi_ocr_luma import __version__
 
-    assert __version__ == "3.2.2"
+    assert __version__ == "3.2.5"

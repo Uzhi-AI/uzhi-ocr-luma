@@ -2,6 +2,39 @@
 
 All notable changes to **Uzhi-OCR-Luma** (by **KingdomAI / 优智科技**) are documented in this file.
 
+## [3.2.5] - 2026-12-31
+
+### Added (Complete Stage-0 Pre-Processing Control & True Raw-Image Evaluation Parity)
+- **Explicit Stage-0A/0B pre-processing controls (`src/uzhi_ocr_luma/config.py`, `src/uzhi_ocr_luma/client.py`, `src/uzhi_ocr_luma/cli.py`)**:
+  - Exposed `enable_optical_deskew: bool | None` (`UZHI_OCR_LUMA_ENABLE_OPTICAL_DESKEW`) and `enable_flat_field_shadow_restore: bool | None` (`UZHI_OCR_LUMA_ENABLE_FLAT_FIELD_SHADOW_RESTORE`) on `UzhiOCRLumaConfig` (default `None`, preserving 100% backward compatibility with `v3.2.4` serving defaults), wired through `UzhiOCRLumaClient._parse_page_adaptive_1p5_async()` into `AdaptiveHybridConfig`, with matching `effective_optical_deskew()` / `effective_flat_field_shadow_restore()` helpers.
+  - Surfaced `deskew={ON,OFF}` and `flat_field={ON,OFF}` in `UzhiOCRLumaClient.runtime_readiness()` `status_line`, alongside explicit `optical_deskew_active`, `flat_field_active`, and `stage0_preproc_active` readiness fields for unambiguous evaluation auditing.
+- **Strict raw-image evaluation flag `--disable-stage0-preproc` (`scripts/eval_omnidocbench.py`, `scripts/eval_real5.py`, `src/uzhi_ocr_luma/cli.py`)**:
+  - Added `--disable-stage0-preproc` (plus granular `--disable-optical-deskew` and `--disable-flat-field`) across evaluation scripts with full multiprocess worker propagation and `eval_summary.json` / `real5_eval_summary.json` recording. Passing `--disable-stage0-preproc` strictly disables **all four** Stage-0 pixel transforms (`uvdoc`, `uzhi_physrect`, `optical_deskew`, `flat_field_shadow_restore`), guaranteeing unmodified raw input images are passed directly to layout analysis and Stage-1 VLM (zero pixel modification).
+  - Removed the legacy `[Real5 Eval WARNING]` message in `scripts/eval_real5.py` that previously advised leaving `uzhi_physrect` enabled for Real5 reproduction, aligning with the official `PaddlePaddle/Real5-OmniDocBench` raw-image fairness protocol.
+
+## [3.2.4] - 2026-12-30
+
+### Fixed (Broadsheet D2RO Cluster / Strip Silent Truncation Regression from `fc2fc05`)
+- **Fixed ultra-dense broadsheet silent half-page truncation in `p1_loop_d2ro_clusters` & `p1_loop_visual_broadsheet_strips` (`src/uzhi_ocr_luma/adaptive_hybrid_1p5.py`)**:
+  - **Root cause**: `fc2fc05` introduced `if raw_c is None or raw_c_fr in TRUNCATED_FINISH_REASONS: cluster_failed = True; break`, while keeping `cluster_max_tokens = 4096`. On ultra-dense multi-table broadsheets (e.g., `Chicago Tribune` 27-table stock pages, `TheEconomist` indicators), a single genuinely dense, non-looping cluster exceeding `4,096` tokens returned `finish_reason="length"`, causing the entire 5-cluster recovery to abort silently (`errors=0`) and fall back to Stage-1's truncated 8K output (`33,800 → 15,480` chars, regressing Real5-243 strict 3-OFF by `-0.6439 pp` / `-1.42 pp Text` / `-8.17 pp` Scanning sample table TEDS vs `v3.1.3`).
+  - **Fix**:
+    - Raised default `AdaptiveHybridConfig.cluster_max_tokens` from `4096` to `6144` (clamped to `cfg.max_tokens` for smaller deployment ceilings such as `4096`, while keeping `p1_loop_portrait_strips` capped at `3072`).
+    - Added `_invoke_broadsheet_segment_with_trunc_guard()`: continues to hard-fail on `None`, `finish_reason="loop_abort"`, empty/whitespace `length` output, or `length` caused by semantic/structural runaway or repetition loops; for **clean, non-looping dense segments** hitting `finish_reason="length"`, escalates that single segment once to `cfg.max_tokens` (`8192`) when both call and wall-clock budgets preserve remaining sibling segments, and if still `length` without looping or unclosed `$$` formulas, repairs unclosed HTML and accepts the assembled page only when strictly more complete (`asm_nonws >= max(1.15 * base_nonws, base_nonws + 200)` against the loop-trimmed baseline with zero severe loop/runaway flags).
+- **Documentation accuracy (`README.md`, `README_zh-CN.md`, `docs/deployment.md`)**:
+  - Explicitly separated official public leaderboard scores (`OmniDocBench v1.6 97.52%` Sub-1B `#1`, `Real5-OmniDocBench strict 3-OFF 94.15% #2`) from production serving mode self-evaluations (`Real5 95.25%` with `uzhi_physrect=ON(luma_rigid) + export_canon=ON`).
+
+## [3.2.3-hpt-parity] - 2026-12-29
+
+### Fixed (`high_precision_table` Table-Parity Recovery & Evaluation `max_page_wall_sec` Alignment)
+- **Restored `high_precision_table` Stage-3/Stage-4B table parity (`src/uzhi_ocr_luma/config.py`)**:
+  - Changed `enable_financial_table_fastpath` to default to `False` in `serve_profile="high_precision_table"` (while keeping `True` by default in `standard` / `production_1p5` / `lean_fast`, and preserving explicit constructor or `UZHI_OCR_LUMA_ENABLE_FINANCIAL_TABLE_FASTPATH={0,1}` overrides). Prevents empty-padded Chinese financial section rows (`<td>成长性</td><td></td>...`) from being exempted without `<td colspan="N">` consolidation and restores Stage-3 multi-view consensus on intact paired tables (`defer_intact_tables_to_stage4b=False`).
+  - Removed the `4`-call per-page rescue cap (`v150_max_table_rescue_calls_per_page=0` uncapped by default in `high_precision_table`) so dense multi-table pages (`>4` tables) are not prematurely truncated mid-page; explicit constructor or `UZHI_OCR_LUMA_V150_MAX_TABLE_RESCUE_CALLS_PER_PAGE` caps remain supported.
+  - **Verified Controlled Official `OmniDocBench v1.6.0` Full-1,651 Solo CDM A/B** (`b101` `0.85B` `ce63c710…`, frozen `vllm/vllm-openai:v0.17.1`, `VLLM_BATCH_INVARIANT=1`, `0` errors / `0` timeouts): **`97.3909% → 97.5260% NB`** (**`+0.1351 pp NB`**, restoring the `>=97.50%` gate), `Text 97.71%`, `Formula CDM 98.61%`, **`Table TEDS 95.92% → 96.26% (+0.34 pp NB)`** (`Struct 98.29%`, **`table.all.TEDS 94.98% → 95.68% [+0.7010 pp, 26W/5L]`**), `v1.5 97.94%`, `ALL-1651 97.32% (+0.25 pp)`.
+- **Aligned offline evaluation `max_page_wall_sec` with `--timeout-sec` (`src/uzhi_ocr_luma/config.py`, `scripts/eval_omnidocbench.py`, `scripts/eval_dp_bench.py`, `scripts/eval_real5.py`)**:
+  - Previously `eval_omnidocbench.py` and `eval_dp_bench.py` defaulted `timeout_sec` to `600.0` while leaving `cfg.max_page_wall_sec` at the `90.0 s` online-serving default, causing dense broadsheet/financial pages under concurrent evaluation to fail with `TimeoutError` after 3 attempts and write empty `"\n"` files.
+  - Added shared `resolve_eval_timeout_and_wall_sec()` (with finite-float validation on `timeout_sec` and `max_page_wall_sec`) so evaluation entrypoints raise `cfg.max_page_wall_sec = max(cfg.max_page_wall_sec, cfg.timeout_sec)` unless `--max-page-wall-sec` or `UZHI_OCR_LUMA_MAX_PAGE_WALL_SEC` is explicitly set, while keeping the `90.0 s` default intact for online `UzhiOCRLumaConfig` serving.
+  - Exposed `--max-page-wall-sec` across `scripts/eval_omnidocbench.py` (with `_build_worker_cmd` propagation and `eval_summary.json` recording), `scripts/eval_dp_bench.py`, and `scripts/eval_real5.py`.
+
 ## [3.2.3] - 2026-12-30
 
 ### Added (100% Apache-2.0 Cold-Start ParseBench-2 Engine & Standalone `Uzhi-OCR-Luma-3.2.3` 0.85B Weight)

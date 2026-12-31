@@ -1809,3 +1809,7 @@ def test_v20_four_quadrant_orientation_passthrough_and_needs_90_rotation() -> No
         assert res.deform.quadrant_deg == exp_qdeg, f"raw={raw_roll}: got qdeg={res.deform.quadrant_deg}"
         assert res.deform.needs_90_rotation() is exp_rot90, f"raw={raw_roll}: needs_90={res.deform.needs_90_rotation()}"
         assert res.deform.needs_skew_correction() is exp_skew, f"raw={raw_roll}: needs_skew={res.deform.needs_skew_correction()}"
+
+
+
+

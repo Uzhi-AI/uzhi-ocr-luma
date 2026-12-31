@@ -664,3 +664,6 @@ def test_decode_uzhi_d2ro_graph_v3_container_macro_band_block_swap_and_rotated_g
     assert det.ro_profile == "graph_v3"
     det_v2 = UzhiLayoutV1Detector("/tmp/nonexistent.onnx", ro_profile="v56v2_map_t05")
     assert det_v2.ro_profile == "v56v2_map_t05"
+
+
+

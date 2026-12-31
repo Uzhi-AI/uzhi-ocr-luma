@@ -87,6 +87,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_parse.add_argument("--uvdoc-onnx", type=str, default=None, help="Local UVDoc ONNX path")
     p_parse.add_argument(
+        "--disable-uzhi-physrect",
+        action="store_true",
+        help="Disable pure-CPU Zero-UVDoc Stage-0 physical rectification in adaptive_1p5 mode",
+    )
+    p_parse.add_argument(
+        "--disable-optical-deskew",
+        action="store_true",
+        help="Disable Stage-0A optical deskewing before layout & VLM",
+    )
+    p_parse.add_argument(
+        "--disable-flat-field",
+        action="store_true",
+        help="Disable Stage-0B flat-field illumination/shadow restoration before VLM",
+    )
+    p_parse.add_argument(
+        "--disable-stage0-preproc",
+        action="store_true",
+        help="Strictly disable ALL Stage-0 pixel transforms (uvdoc, uzhi_physrect, optical_deskew, flat_field)",
+    )
+    p_parse.add_argument(
         "--strip-running-headers-footers",
         action="store_true",
         help="Safely mask running headers/footers/page numbers before VLM in adaptive_1p5 mode",
@@ -318,6 +338,19 @@ def build_config_from_args(args: argparse.Namespace) -> UzhiOCRLumaConfig:
         cfg.enable_uvdoc_dewarp = True
     if args.uvdoc_onnx:
         cfg.uvdoc_onnx_path = args.uvdoc_onnx
+    if getattr(args, "disable_uzhi_physrect", False):
+        cfg.enable_uzhi_physrect = False
+    if getattr(args, "disable_optical_deskew", False):
+        cfg.enable_optical_deskew = False
+    if getattr(args, "disable_flat_field", False):
+        cfg.enable_flat_field_shadow_restore = False
+    if getattr(args, "disable_stage0_preproc", False):
+        cfg.enable_uvdoc_dewarp = False
+        cfg.uvdoc_onnx_path = ""
+        cfg.enable_uzhi_physrect = False
+        cfg.enable_optical_deskew = False
+        cfg.enable_flat_field_shadow_restore = False
+        cfg.enable_pure_1pass_red_seal_preprocess = False
     if args.strip_running_headers_footers:
         cfg.strip_running_headers_footers = True
     if args.strip_chrome_bands:

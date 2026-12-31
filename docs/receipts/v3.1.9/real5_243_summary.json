@@ -1,0 +1,78 @@
+{
+  "release": "Uzhi-OCR-Luma-3.1 (v3.1.9)",
+  "date": "2026-12-16",
+  "commit": "08a2430",
+  "profile": "high_precision_table",
+  "zero_pdflatex": true,
+  "uvdoc_dewarp": true,
+  "benchmark": "Real5-OmniDocBench (243 pages, 5 physical degradations, Official Visual CDM, 100% Cold-Start)",
+  "entrypoint": "scripts/eval_omnidocbench.py --profile high_precision_table --enable-uvdoc-dewarp",
+  "architecture": "0.85B BF16 Single-Model 1.5-Stage Adaptive Hybrid",
+  "vllm_image": "vllm/vllm-openai:v0.17.1",
+  "vllm_batch_invariant": true,
+  "attention_backend": "FLASH_ATTN",
+  "model_safetensors_bytes": 1706030512,
+  "model_safetensors_sha256": "4410f06319a29098baecd563ea1746815ababcfe210b376940946c8c9596f19d",
+  "total_pages": 243,
+  "macro_5sc": {
+    "overall_nb_page_pct": 93.595,
+    "overall_all_pct": 91.8048,
+    "text_pct": 97.8155,
+    "formula_cdm_all_pct": 97.5674,
+    "table_teds_all_pct": 80.0314,
+    "table_struct_all_pct": 86.4576,
+    "reading_order_edit": 0.251187
+  },
+  "per_scenario": {
+    "Scanning": {
+      "pages": 50,
+      "overall_nb_page_pct": 94.032,
+      "overall_all_pct": 90.7222,
+      "text_pct": 98.0322,
+      "formula_cdm_nb_pct": 97.2344,
+      "table_teds_nb_pct": 86.8295,
+      "table_struct_nb_pct": 90.964,
+      "reading_order_edit": 0.247139
+    },
+    "Skew": {
+      "pages": 45,
+      "overall_nb_page_pct": 93.219,
+      "overall_all_pct": 91.5747,
+      "text_pct": 97.9129,
+      "formula_cdm_nb_pct": 99.1039,
+      "table_teds_nb_pct": 82.6401,
+      "table_struct_nb_pct": 87.4404,
+      "reading_order_edit": 0.261046
+    },
+    "Illumination": {
+      "pages": 49,
+      "overall_nb_page_pct": 93.8094,
+      "overall_all_pct": 93.0273,
+      "text_pct": 97.8053,
+      "formula_cdm_nb_pct": 97.9394,
+      "table_teds_nb_pct": 85.6836,
+      "table_struct_nb_pct": 90.0505,
+      "reading_order_edit": 0.242685
+    },
+    "Warping": {
+      "pages": 50,
+      "overall_nb_page_pct": 93.4556,
+      "overall_all_pct": 91.4985,
+      "text_pct": 97.3523,
+      "formula_cdm_nb_pct": 98.9302,
+      "table_teds_nb_pct": 84.0842,
+      "table_struct_nb_pct": 89.9918,
+      "reading_order_edit": 0.258639
+    },
+    "Screen-Photography": {
+      "pages": 49,
+      "overall_nb_page_pct": 93.459,
+      "overall_all_pct": 92.2012,
+      "text_pct": 97.9746,
+      "formula_cdm_nb_pct": 96.5962,
+      "table_teds_nb_pct": 85.8062,
+      "table_struct_nb_pct": 90.0197,
+      "reading_order_edit": 0.246425
+    }
+  }
+}
