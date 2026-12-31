@@ -17,19 +17,25 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
+from .pdf_page_ir import get_pdf_page_count
 from .single_weight_client import (
+    DEFAULT_CHART_CROP_DPI,
     DEFAULT_CROP_DPI,
     DEFAULT_FULL_PAGE_DPI,
     DEFAULT_FULL_PAGE_MAX_SIDE,
     CleanPageParseResult,
     SingleWeightVllmParser,
-    build_parsebench2_record,
+    build_parsebench2_multipage_record,
 )
 
 _DOC_EXTS = frozenset({".pdf", ".png", ".jpg", ".jpeg", ".webp", ".tiff", ".bmp"})
 
 
-def discover_dataset_pdfs(dataset_dir: Path, max_per_subset: int = 0) -> list[tuple[str, str, Path]]:
+def discover_dataset_pdfs(
+    dataset_dir: Path,
+    max_per_subset: int = 0,
+    dir_filter: set[str] | None = None,
+) -> list[tuple[str, str, Path]]:
     """Discover `(subset_dir_name, stem, doc_path)` across PDFs and raster images deterministically.
 
     Note: `subset_dir_name` is used ONLY to place output records into the directory structure
@@ -37,6 +43,8 @@ def discover_dataset_pdfs(dataset_dir: Path, max_per_subset: int = 0) -> list[tu
     """
     items: list[tuple[str, str, Path]] = []
     for sub_dir in sorted(p for p in dataset_dir.iterdir() if p.is_dir() and not p.name.startswith(".")):
+        if dir_filter and sub_dir.name not in dir_filter:
+            continue
         docs = sorted(p for p in sub_dir.iterdir() if p.is_file() and p.suffix.lower() in _DOC_EXTS)
         if max_per_subset > 0:
             docs = docs[:max_per_subset]
@@ -73,6 +81,9 @@ def main() -> int:
     ap.add_argument("--full-page-dpi", type=float, default=DEFAULT_FULL_PAGE_DPI)
     ap.add_argument("--full-page-max-side", type=int, default=DEFAULT_FULL_PAGE_MAX_SIDE)
     ap.add_argument("--crop-dpi", type=float, default=DEFAULT_CROP_DPI)
+    ap.add_argument("--chart-crop-dpi", type=float, default=DEFAULT_CHART_CROP_DPI)
+    ap.add_argument("--max-pages", type=int, default=20, help="Max pages per PDF document")
+    ap.add_argument("--dir-filter", type=str, default="", help="Optional comma-separated top-level directory filter")
     ap.add_argument("--timeout-sec", type=float, default=360.0)
     ap.add_argument("--enable-dualmode-pdf-grounding", action="store_true")
     ap.add_argument("--multiview-raster-charts", action="store_true")
@@ -107,7 +118,8 @@ def main() -> int:
                 except Exception:
                     continue
 
-    all_items = discover_dataset_pdfs(args.dataset_dir, max_per_subset=args.max_per_subset)
+    dir_filter = {s.strip() for s in args.dir_filter.split(",") if s.strip()} if args.dir_filter else None
+    all_items = discover_dataset_pdfs(args.dataset_dir, max_per_subset=args.max_per_subset, dir_filter=dir_filter)
     if args.num_shards > 1:
         if not (0 <= args.shard_index < args.num_shards):
             raise ValueError(f"Invalid shard {args.shard_index}/{args.num_shards}")
@@ -125,6 +137,7 @@ def main() -> int:
         full_page_dpi=args.full_page_dpi,
         full_page_max_side=args.full_page_max_side,
         crop_dpi=args.crop_dpi,
+        chart_crop_dpi=args.chart_crop_dpi,
         timeout_sec=args.timeout_sec,
         enable_chart_crop_refine=not args.no_chart_refine,
         enable_dense_table_crop_refine=not args.no_table_refine,
@@ -139,12 +152,13 @@ def main() -> int:
     completed = 0
     errors = 0
 
-    def work(item: tuple[str, str, Path]) -> tuple[str, str, Path, CleanPageParseResult | None, str | None]:
+    def work(item: tuple[str, str, Path]) -> tuple[str, str, Path, list[CleanPageParseResult] | None, str | None]:
         sub, stem, pdf_path = item
         try:
-            # STRICT ISOLATION: parser ONLY receives `pdf_path` and `page_index=0`!
-            res = parser.parse_pdf_page(pdf_path, page_index=0)
-            return sub, stem, pdf_path, res, None
+            # STRICT ISOLATION: parser ONLY receives `(pdf_path, page_index)`!
+            n_pages = min(max(1, int(args.max_pages)), get_pdf_page_count(pdf_path))
+            page_results = [parser.parse_pdf_page(pdf_path, page_index=p_idx) for p_idx in range(n_pages)]
+            return sub, stem, pdf_path, page_results, None
         except Exception as exc:
             return sub, stem, pdf_path, None, f"{type(exc).__name__}: {exc}"
 
@@ -153,28 +167,43 @@ def main() -> int:
             with ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as ex:
                 futs = [ex.submit(work, it) for it in pending]
                 for fut in as_completed(futs):
-                    sub, stem, pdf_path, res, err = fut.result()
+                    sub, stem, pdf_path, page_results, err = fut.result()
                     key = f"{sub}/{stem}"
                     with lock:
                         completed += 1
-                        if res is None:
+                        if not page_results:
                             errors += 1
                             print(f"[ERROR] {key}: {err}", file=sys.stderr, flush=True)
                         else:
+                            res0 = page_results[0]
+                            full_md = "\n\n".join(pr.markdown.strip() for pr in page_results if pr.markdown.strip()).strip()
                             rec = {
                                 "key": key,
                                 "subset": sub,
                                 "stem": stem,
                                 "pdf_path": str(pdf_path),
-                                "page_width_px": res.page_width_px,
-                                "page_height_px": res.page_height_px,
-                                "latency_ms": round(res.latency_ms, 2),
-                                "used_split_rescue": res.used_split_rescue,
-                                "used_markdown_fallback": res.used_markdown_fallback,
-                                "refined_charts": res.refined_charts,
-                                "refined_tables": res.refined_tables,
-                                "regions": res.regions,
-                                "markdown": res.markdown,
+                                "page_width_px": res0.page_width_px,
+                                "page_height_px": res0.page_height_px,
+                                "latency_ms": round(sum(pr.latency_ms for pr in page_results), 2),
+                                "auto_derotate_cw": int(res0.auto_derotate_cw),
+                                "used_split_rescue": any(pr.used_split_rescue for pr in page_results),
+                                "used_markdown_fallback": any(pr.used_markdown_fallback for pr in page_results),
+                                "refined_charts": sum(pr.refined_charts for pr in page_results),
+                                "refined_tables": sum(pr.refined_tables for pr in page_results),
+                                "regions": res0.regions,
+                                "markdown": full_md,
+                                "pages_raw": [
+                                    {
+                                        "page_index": p_idx,
+                                        "regions": pr.regions,
+                                        "markdown": pr.markdown,
+                                        "page_width_px": pr.page_width_px,
+                                        "page_height_px": pr.page_height_px,
+                                        "latency_ms": round(pr.latency_ms, 2),
+                                        "auto_derotate_cw": int(pr.auto_derotate_cw),
+                                    }
+                                    for p_idx, pr in enumerate(page_results)
+                                ],
                             }
                             cache_fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
                             cache_fp.flush()
@@ -198,22 +227,39 @@ def main() -> int:
                 continue
             r = json.loads(line)
             sub = r["subset"]
-            res_obj = CleanPageParseResult(
-                regions=r["regions"],
-                markdown=r["markdown"],
-                page_width_px=r["page_width_px"],
-                page_height_px=r["page_height_px"],
-                latency_ms=r["latency_ms"],
-                used_split_rescue=r.get("used_split_rescue", False),
-                used_markdown_fallback=r.get("used_markdown_fallback", False),
-                refined_charts=r.get("refined_charts", 0),
-                refined_tables=r.get("refined_tables", 0),
-            )
+            pages_raw = r.get("pages_raw")
+            if isinstance(pages_raw, list) and len(pages_raw) >= 1:
+                pr_objs = [
+                    CleanPageParseResult(
+                        regions=pr["regions"],
+                        markdown=pr.get("markdown") or "",
+                        page_width_px=int(pr["page_width_px"]),
+                        page_height_px=int(pr["page_height_px"]),
+                        latency_ms=float(pr.get("latency_ms", 0.0)),
+                        auto_derotate_cw=int(pr.get("auto_derotate_cw", 0)),
+                    )
+                    for pr in pages_raw
+                ]
+            else:
+                pr_objs = [
+                    CleanPageParseResult(
+                        regions=r["regions"],
+                        markdown=r["markdown"],
+                        page_width_px=r["page_width_px"],
+                        page_height_px=r["page_height_px"],
+                        latency_ms=r["latency_ms"],
+                        used_split_rescue=r.get("used_split_rescue", False),
+                        used_markdown_fallback=r.get("used_markdown_fallback", False),
+                        refined_charts=r.get("refined_charts", 0),
+                        refined_tables=r.get("refined_tables", 0),
+                        auto_derotate_cw=int(r.get("auto_derotate_cw", 0)),
+                    )
+                ]
             by_subset.setdefault(sub, []).append(
-                build_parsebench2_record(
+                build_parsebench2_multipage_record(
                     example_id=r["stem"],
                     pipeline_name=args.pipeline_name,
-                    result=res_obj,
+                    page_results=pr_objs,
                 )
             )
 

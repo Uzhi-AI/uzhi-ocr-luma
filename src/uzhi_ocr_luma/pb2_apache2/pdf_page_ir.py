@@ -1288,6 +1288,21 @@ def _detect_pdf_auto_derotate_cw(page: pdfium.PdfPage) -> int:
         textpage.close()
 
 
+def get_pdf_page_count(pdf_path: Path) -> int:
+    """Return total page count of a PDF via Apache-2.0 `pypdfium2` (`1` for raster images)."""
+    if pdf_path.suffix.lower() != ".pdf" or not pdf_path.is_file() or pdfium is None:
+        return 1
+    try:
+        with _PDFIUM_LOCK:
+            doc = pdfium.PdfDocument(str(pdf_path))
+            try:
+                return max(1, int(len(doc)))
+            finally:
+                doc.close()
+    except Exception:
+        return 1
+
+
 def extract_pdf_page_ir(
     pdf_path: Path,
     page_index: int = 0,

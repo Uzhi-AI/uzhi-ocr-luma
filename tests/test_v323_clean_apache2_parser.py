@@ -30,7 +30,7 @@ from uzhi_ocr_luma.pb2_apache2.single_weight_client import (
 
 
 def test_compliance_gate_zero_violations() -> None:
-    pkg_dir = Path(__file__).resolve().parents[1] / "scripts" / "luma32_pb2" / "clean_apache2_parser"
+    pkg_dir = Path(__file__).resolve().parents[1] / "src" / "uzhi_ocr_luma" / "pb2_apache2"
     assert audit_directory(pkg_dir) == []
 
 
@@ -1167,6 +1167,988 @@ def test_v13_pure_math_fkw_dec_sym25_title_and_vecview_selector() -> None:
     )
     assert unbox_borderless_prose_tables(regs_gl, ir_rot) == 0
     assert "<table" in regs_gl[0]["content"]
+
+
+def test_provider_parity_and_pure_vision_isolation(tmp_path: Path) -> None:
+    import json
+    from unittest.mock import patch
+
+    from PIL import Image
+
+    from uzhi_ocr_luma.pb2_apache2 import parsebench_provider as pp_mod
+    from uzhi_ocr_luma.pb2_apache2 import single_weight_client as swc_mod
+
+    # 1. Provider defaults MUST strictly equal SingleWeightVllmParser canonical defaults
+    p_pv = pp_mod.UzhiCleanApache2Provider(grounding_mode="pure_vision")
+    p_ow = pp_mod.UzhiCleanApache2Provider(grounding_mode="open_weight_grounding")
+    p_dp = pp_mod.UzhiCleanApache2Provider(grounding_mode="document_parser_full")
+    for prov in (p_pv, p_ow, p_dp):
+        assert prov.client.full_page_dpi == swc_mod.DEFAULT_FULL_PAGE_DPI == 260.0
+        assert prov.client.full_page_max_side == swc_mod.DEFAULT_FULL_PAGE_MAX_SIDE == 2600
+        assert prov.client.crop_dpi == swc_mod.DEFAULT_CROP_DPI == 350.0
+
+    # Strict mode isolation flags
+    assert p_pv.client.enable_pdf_ir_inspection is False
+    assert p_pv.client.enable_selective_vecview_charts is False
+    assert p_pv.client.enable_dualmode_pdf_grounding is False
+    assert p_ow.client.enable_pdf_ir_inspection is True
+    assert p_ow.client.enable_selective_vecview_charts is False
+    assert p_dp.client.enable_pdf_ir_inspection is True
+    assert p_dp.client.enable_selective_vecview_charts is True
+
+    # 2. Pure-vision cold-start proof: ZERO extract_pdf_page_ir calls & enable_thinking=False payload
+    fake_pdf = tmp_path / "dummy.pdf"
+    fake_pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    captured_payloads: list[dict[str, object]] = []
+
+    class _FakeResp:
+        def __init__(self, body: str) -> None:
+            self._body = body.encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    def _fake_urlopen(req: object, timeout: float = 180.0) -> _FakeResp:
+        raw_data = getattr(req, "data", b"{}")
+        captured_payloads.append(json.loads(raw_data.decode("utf-8")))
+        resp_obj = {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            [{"bbox": [50, 50, 900, 120], "category": "doc_title", "content": "# Pure Vision OK"}]
+                        )
+                    },
+                    "finish_reason": "stop",
+                }
+            ]
+        }
+        return _FakeResp(json.dumps(resp_obj))
+
+    def _forbid_pdf_ir(*args: object, **kwargs: object) -> object:
+        raise AssertionError("pure_vision mode must NEVER call extract_pdf_page_ir!")
+
+    with (
+        patch.object(swc_mod, "render_pdf_page_rgb", return_value=Image.new("RGB", (800, 1000), (255, 255, 255))),
+        patch.object(swc_mod, "extract_pdf_page_ir", side_effect=_forbid_pdf_ir),
+        patch.object(swc_mod.urllib.request, "urlopen", side_effect=_fake_urlopen),
+    ):
+        rec = p_pv.parse_file(fake_pdf, example_id="pv_test_01")
+
+    assert rec["output"]["example_id"] == "pv_test_01"
+    assert "# Pure Vision OK" in rec["output"]["markdown"]
+    assert len(captured_payloads) == 1
+    assert captured_payloads[0]["chat_template_kwargs"] == {"enable_thinking": False}
+
+
+def test_v20_dual_y_geom_dedup_thin_bars_and_mbr_median_selector() -> None:
+    from uzhi_ocr_luma.pb2_apache2.pdf_page_ir import PdfPolyline
+    from uzhi_ocr_luma.pb2_apache2.single_weight_client import select_best_chart_view_a2
+    from uzhi_ocr_luma.pb2_apache2.vector_chart_engine import (
+        _longest_uniform_tick_run,
+        score_chart_vector_lock_detailed,
+    )
+
+    # 1. Gap-tolerant linear tick regression (rescues axis with 1-2 missing interior ticks, R^2 >= 0.999)
+    gap_ticks = [
+        (80.0, 100.0, 310.0, False, ""),
+        (80.0, 140.0, 290.0, False, ""),
+        # 270 and 250 missing
+        (80.0, 260.0, 230.0, False, ""),
+        (80.0, 300.0, 210.0, False, ""),
+    ]
+    run = _longest_uniform_tick_run(gap_ticks, descending_vals=True, min_step_coord=6.0)
+    assert len(run) == 4 and [r[2] for r in run] == [310.0, 290.0, 230.0, 210.0]
+
+    # 2. Dual-Y geom_key dedup + explicit (left)/(right) axis hint + score_chart_vector_lock_detailed
+    ir_dy = PdfPageIR(
+        width_pt=612.0,
+        height_pt=792.0,
+        is_digital_pdf=True,
+        words=[
+            PdfWord("10", (75.0, 95.0, 95.0, 105.0)),
+            PdfWord("5", (80.0, 195.0, 95.0, 205.0)),
+            PdfWord("0", (80.0, 295.0, 95.0, 305.0)),
+            PdfWord("100", (420.0, 95.0, 445.0, 105.0)),
+            PdfWord("50", (420.0, 195.0, 440.0, 205.0)),
+            PdfWord("0", (420.0, 295.0, 435.0, 305.0)),
+        ],
+        rects=[
+            PdfRect(142.0, 260.0, 158.0, 300.0, filled=True, fill_color=(40, 80, 180)),  # 2.0 on left
+            PdfRect(192.0, 200.0, 208.0, 300.0, filled=True, fill_color=(40, 80, 180)),  # 5.0 on left
+            PdfRect(242.0, 140.0, 258.0, 300.0, filled=True, fill_color=(40, 80, 180)),  # 8.0 on left
+            PdfRect(292.0, 180.0, 308.0, 300.0, filled=True, fill_color=(40, 80, 180)),  # 6.0 on left
+        ],
+        polylines=[
+            PdfPolyline(
+                points=((150.0, 240.0), (200.0, 200.0), (250.0, 160.0), (300.0, 120.0)),  # 30, 50, 70, 90 on right
+                stroke_color=(200, 40, 40),
+                stroked=True,
+            )
+        ],
+    )
+    cj_dy = {
+        "title": "Dual Axis",
+        "values": {
+            "Volume (left)": {"Q1": "2.1", "Q2": "4.9", "Q3": "8.1", "Q4": "5.9"},
+            "Rate (right)": {"Q1": "29", "Q2": "51", "Q3": "69", "Q4": "91"},
+        },
+    }
+    cal_dy, mpts, mser, has_vec, daxes, is_dual_y = score_chart_vector_lock_detailed(cj_dy, (70.0, 80.0, 455.0, 320.0), ir_dy)
+    assert is_dual_y is True and has_vec is True and daxes == 2 and mser == 2 and mpts == 8
+    assert cal_dy["values"]["Volume (left)"] == {"Q1": "2.0", "Q2": "5.0", "Q3": "8.0", "Q4": "6.0"}
+    assert cal_dy["values"]["Rate (right)"] == {"Q1": "30", "Q2": "50", "Q3": "70", "Q4": "90"}
+
+    # 3. Additive near-zero thin filled bar (`is_filled_rect=True`) rescue on >=6-bar charts without polluting regular bars
+    ir_thin = PdfPageIR(
+        width_pt=612.0,
+        height_pt=792.0,
+        is_digital_pdf=True,
+        words=[
+            PdfWord("100", (75.0, 95.0, 95.0, 105.0)),
+            PdfWord("50", (80.0, 195.0, 95.0, 205.0)),
+            PdfWord("0", (80.0, 295.0, 95.0, 305.0)),
+        ],
+        rects=[
+            PdfRect(120.0, 200.0, 136.0, 300.0, filled=True, fill_color=(30, 150, 90)),  # 50
+            PdfRect(150.0, 140.0, 166.0, 300.0, filled=True, fill_color=(30, 150, 90)),  # 80
+            PdfRect(180.0, 240.0, 196.0, 300.0, filled=True, fill_color=(30, 150, 90)),  # 30
+            PdfRect(210.0, 180.0, 226.0, 300.0, filled=True, fill_color=(30, 150, 90)),  # 60
+            PdfRect(240.0, 160.0, 256.0, 300.0, filled=True, fill_color=(30, 150, 90)),  # 70
+            PdfRect(270.0, 220.0, 286.0, 300.0, filled=True, fill_color=(30, 150, 90)),  # 40
+        ],
+        h_lines=[
+            # Near-zero 7th bar (height 2.0 -> value 1.0) routed into h_lines as is_filled_rect=True
+            PdfSegment(300.0, 299.0, 316.0, 299.0, thickness=2.0, color=(30, 150, 90), is_filled_rect=True),
+            # Stroked colored line (is_filled_rect=False) MUST be ignored!
+            PdfSegment(330.0, 299.0, 346.0, 299.0, thickness=2.0, color=(30, 150, 90), is_filled_rect=False),
+        ],
+    )
+    regs_thin = [
+        {
+            "bbox": [70.0, 80.0, 380.0, 320.0],
+            "category": "chart",
+            "content": "",
+            "chart_json": {
+                "title": "Near-Zero Thin Bar",
+                "values": {"S": {"A": "49", "B": "81", "C": "31", "D": "59", "E": "71", "F": "39", "G": "2"}},
+            },
+        }
+    ]
+    assert ground_vector_charts(regs_thin, ir_thin) == 7
+    assert regs_thin[0]["chart_json"]["values"]["S"] == {"A": "50", "B": "80", "C": "30", "D": "60", "E": "70", "F": "40", "G": "1"}
+
+    # 4. Pure-math Grounded-MBR + Low-Spread Peer-Consensus Pointwise Median Fusion (with view dedup!)
+    v_bad = {"title": "Sales", "values": {"Rev": {"2020": "10", "2021": "90", "2022": "12", "2023": "15"}}}
+    v_ok1 = {"title": "Sales", "values": {"Rev": {"2020": "20", "2021": "40", "2022": "60", "2023": "80"}}}
+    v_ok2 = {"title": "Sales", "values": {"Rev": {"2020": "21", "2021": "40", "2022": "61", "2023": "80"}}}
+    v_ok3 = {"title": "Sales", "values": {"Rev": {"2020": "20", "2021": "41", "2022": "60", "2023": "79"}}}
+    # Duplicate v_bad twice (simulating v[0]==v[1]) -> dedup prevents double-voting, MBR picks consensus & median denoises!
+    picked = select_best_chart_view_a2([v_bad, dict(v_bad), v_ok1, v_ok2, v_ok3], (0.0, 0.0, 500.0, 400.0), None)
+    assert picked is not None
+    assert picked["values"]["Rev"]["2021"] == "40"
+    assert picked["values"]["Rev"]["2022"] == "60"
+
+
+def test_v21_coldstart_derotate_table_refine_and_loop_guard() -> None:
+    from uzhi_ocr_luma.pb2_apache2.single_weight_client import (
+        _has_repetition_loop,
+        _inv_bbox_derot_cw,
+    )
+    from uzhi_ocr_luma.pb2_apache2.vision_refiners import (
+        needs_table_refinement,
+        select_better_table_html,
+    )
+
+    # 1. Legitimate actuarial table with 12 repeated <td>0</td> cells MUST NOT false-positive as a loop!
+    actuarial = (
+        "<table><tr><td>Year</td>"
+        + "".join(f"<td>M{i}</td>" for i in range(12))
+        + "</tr><tr><td>2024</td>"
+        + ("<td>0</td>" * 12)
+        + "</tr></table>"
+        + " ".join(f"Note item {i} records development factor {1.0 + i * 0.03:.2f}." for i in range(8))
+    )
+    assert _has_repetition_loop(actuarial) is False
+    # True runaway 45-cell loop STILL caught cleanly
+    assert _has_repetition_loop("<table><tr>" + ("<td>1</td>" * 45) + "</tr></table>") is True
+
+    # 2. Exact inverse bbox rotation for 90 / 180 / 270 CW derotation
+    bb = [100.0, 200.0, 400.0, 500.0]
+    assert _inv_bbox_derot_cw(bb, 90) == [200.0, 600.0, 500.0, 900.0]
+    assert _inv_bbox_derot_cw(bb, 180) == [600.0, 500.0, 900.0, 800.0]
+    assert _inv_bbox_derot_cw(bb, 270) == [500.0, 100.0, 800.0, 400.0]
+
+    # 3. Monotonic Phase A-2 table refinement trigger & acceptance gate
+    bad_tbl = (
+        "<table><tr><td>Item</td><td>2023</td><td>2024</td></tr>"
+        "<tr><td>Rev</td><td>$</td><td>100</td><td>200</td></tr>"
+        "<tr><td>Net</td><td>10</td><td>20</td></tr></table>"
+    )
+    good_tbl = (
+        "<table><tr><td>Item</td><td>2023</td><td>2024</td></tr>"
+        "<tr><td>Rev</td><td>$100</td><td>$200</td></tr>"
+        "<tr><td>Net</td><td>10</td><td>20</td></tr></table>"
+    )
+    reg_bad = {"category": "table", "bbox": [40.0, 200.0, 960.0, 500.0], "content": bad_tbl}
+    should, reason = needs_table_refinement(reg_bad)
+    assert should is True and reason.startswith("col_mismatch")
+    chosen, accepted, _ = select_better_table_html(bad_tbl, good_tbl, reason)
+    assert accepted is True and "$100" in chosen
+
+    # Checkbox form table must NEVER be overwritten by table refinement
+    reg_form = {"category": "table", "bbox": [40.0, 200.0, 960.0, 500.0], "content": "<table><tr><td>☐ Yes</td></tr></table>"}
+    should_f, reason_f = needs_table_refinement(reg_form)
+    assert should_f is False and reason_f == "form_table_skip"
+
+
+def test_v22_split_currency_acroform_line_id_and_sup_icon_apache2() -> None:
+    from uzhi_ocr_luma.pb2_apache2.pdf_page_ir import PdfFormWidget
+    from uzhi_ocr_luma.pb2_apache2.vector_form_engine import canonicalize_acroform_line_ids_a2
+    from uzhi_ocr_luma.pb2_apache2.vector_text_layout_engine import (
+        ground_superscript_icon_hallucinations_a2,
+    )
+    from uzhi_ocr_luma.pb2_apache2.vision_refiners import merge_split_currency_columns_html
+
+    # 1. Pure-structural split-currency table column merger (`<td>$</td><td>1,234</td>` -> `<td>$1,234</td>`)
+    split_tbl = (
+        "<table><tr><td>Item</td><td colspan=\"2\">2024</td></tr>"
+        "<tr><td>Revenue</td><td>$</td><td>1,234</td></tr>"
+        "<tr><td>Income</td><td>$</td><td>567</td></tr></table>"
+    )
+    merged_tbl, n_m = merge_split_currency_columns_html(split_tbl)
+    assert n_m == 1 and "<td>$1,234</td>" in merged_tbl and "<td>$567</td>" in merged_tbl and 'colspan="2"' not in merged_tbl
+
+    # 2. Apache-2.0 AcroForm line-ID alignment (`pypdfium2` ir.widgets, zero fitz)
+    ir_af = PdfPageIR(
+        width_pt=612.0,
+        height_pt=792.0,
+        is_digital_pdf=True,
+        widgets=[PdfFormWidget(field_type="text", name="f1", value="", is_checked=False, bbox=(500.0, 100.0, 600.0, 120.0))],
+    )
+    regs_af = [
+        {
+            "category": "table",
+            "bbox": [40.0, 80.0, 950.0, 500.0],
+            "content": (
+                "<table>"
+                "<tr><td>1a</td><td>Wages and tips</td><td>1a</td><td></td></tr>"
+                "<tr><td>2b</td><td>Taxable interest</td><td>2b</td><td></td></tr>"
+                "<tr><td>3a</td><td>Qualified dividends</td><td>3a</td><td></td></tr>"
+                "</table>"
+            ),
+        }
+    ]
+    assert canonicalize_acroform_line_ids_a2(regs_af, ir_af) == 3
+    assert "<td>1a Wages and tips</td>" in regs_af[0]["content"]
+    assert "<td>3a Qualified dividends</td>" in regs_af[0]["content"]
+
+    # 3. Apache-2.0 Superscript icon-hallucination grounder (`pypdfium2` ir.words, zero fitz)
+    ir_sup = PdfPageIR(
+        width_pt=612.0,
+        height_pt=792.0,
+        is_digital_pdf=True,
+        median_font_size=11.0,
+        words=[
+            PdfWord("Alice", (50.0, 100.0, 90.0, 112.0), font_size=11.0),
+            PdfWord("1", (92.0, 96.0, 97.0, 104.0), font_size=7.0),
+            PdfWord("Bob", (120.0, 100.0, 150.0, 112.0), font_size=11.0),
+            PdfWord("2", (152.0, 96.0, 157.0, 104.0), font_size=7.0),
+        ],
+    )
+    regs_sup = [{"category": "text", "bbox": [40.0, 90.0, 300.0, 130.0], "content": "Alice¹ᵇ, Bob²ᵇ"}]
+    assert ground_superscript_icon_hallucinations_a2(regs_sup, ir_sup) == 2
+    assert regs_sup[0]["content"] == "Alice<sup>1</sup>, Bob<sup>2</sup>"
+
+
+def test_v23_vector_checkbox_neuro_symbolic_br_unpack_and_chart_ransac() -> None:
+    from uzhi_ocr_luma.pb2_apache2.single_weight_client import select_best_chart_view_a2
+    from uzhi_ocr_luma.pb2_apache2.vector_form_engine import recover_vector_and_glyph_checkboxes_a2
+    from uzhi_ocr_luma.pb2_apache2.vector_text_layout_engine import (
+        ground_digital_prose_neuro_symbolic_a2,
+    )
+    from uzhi_ocr_luma.pb2_apache2.vision_refiners import (
+        normalize_inline_chem_text,
+        unpack_br_packed_table_rows_html,
+    )
+
+    # 1. Pure Apache-2.0 flat-vector checkbox recovery (right-of-box label + comb-box exclusion)
+    # 3 vertical stroked 10x10pt squares at x=50pt (norm x0=81.7, x1=98.0 on 612x792 page)
+    def _sq_norm(x_pt: float, y_pt: float, sz: float = 10.0) -> PdfRect:
+        return PdfRect(
+            x0=x_pt * 1000.0 / 612.0,
+            y0=y_pt * 1000.0 / 792.0,
+            x1=(x_pt + sz) * 1000.0 / 612.0,
+            y1=(y_pt + sz) * 1000.0 / 792.0,
+            stroked=True,
+            filled=False,
+            stroke_color=(0, 0, 0),
+        )
+
+    def _w_norm(txt: str, x0: float, y0: float, x1: float, y1: float) -> PdfWord:
+        return PdfWord(txt, (x0 * 1000.0 / 612.0, y0 * 1000.0 / 792.0, x1 * 1000.0 / 612.0, y1 * 1000.0 / 792.0))
+
+    cb_words = [
+        _w_norm("Primary", 68.0, 100.0, 110.0, 110.0),
+        _w_norm("Residence", 114.0, 100.0, 165.0, 110.0),
+        _w_norm("Secondary", 68.0, 130.0, 118.0, 140.0),
+        _w_norm("Dwelling", 122.0, 130.0, 170.0, 140.0),
+        _w_norm("Investment", 68.0, 160.0, 120.0, 170.0),
+        _w_norm("Property", 124.0, 160.0, 170.0, 170.0),
+    ] + [_w_norm(f"filler{i}", 50.0 + i * 25.0, 300.0, 70.0 + i * 25.0, 310.0) for i in range(12)]
+    ir_vcb = PdfPageIR(
+        width_pt=612.0,
+        height_pt=792.0,
+        is_digital_pdf=True,
+        rects=[_sq_norm(50.0, 100.0), _sq_norm(50.0, 130.0), _sq_norm(50.0, 160.0)],
+        words=cb_words,
+    )
+    regs_vcb = [
+        {
+            "category": "text",
+            "bbox": [60.0, 100.0, 450.0, 250.0],
+            "content": "Occupancy: Primary Residence, Secondary Dwelling, Investment Property.",
+        }
+    ]
+    assert recover_vector_and_glyph_checkboxes_a2(regs_vcb, ir_vcb) == 3
+    assert "☐ Primary Residence" in regs_vcb[0]["content"]
+    assert "☐ Investment Property" in regs_vcb[0]["content"]
+
+    # 2. Neuro-symbolic prose grounder (I/l + diacritic + anchored typo, while protecting $ currency, ^ math & superscripts!)
+    ns_words = [
+        PdfWord(tok, (50.0 + i * 40.0, 100.0, 85.0 + i * 40.0, 115.0))
+        for i, tok in enumerate(
+            [
+                "Modern", "AIs", "reliably", "process", "café", "invoices", "totaling", "500", "with", "x2",
+                "for", "global", "clients", "Draghi2", "across", "many", "teams", "every", "single", "business", "day",
+            ]
+        )
+    ]
+    ir_ns = PdfPageIR(width_pt=612.0, height_pt=792.0, is_digital_pdf=True, words=ns_words)
+    regs_ns = [
+        {
+            "category": "text",
+            "bbox": [40.0, 90.0, 950.0, 130.0],
+            "content": "Modern Als reliably process cafe invoices totaling $500 with x^2 for global cllents Draghi² across many teams every single business day",
+        }
+    ]
+    assert ground_digital_prose_neuro_symbolic_a2(regs_ns, ir_ns) >= 3
+    out_ns = regs_ns[0]["content"]
+    assert "AIs" in out_ns and "café" in out_ns and "clients" in out_ns
+    assert "$500" in out_ns and "x^2" in out_ns and "Draghi²" in out_ns  # currency, math caret & superscript guarded!
+
+    # 3. Multi-header rowspan checkbox-matrix option binding (`<td>☐</td>` -> `<td>☐ Excellent</td>`)
+    from uzhi_ocr_luma.pb2_apache2.vector_form_engine import canonicalize_forms_universal
+
+    regs_mat = [
+        {
+            "category": "table",
+            "bbox": [40.0, 80.0, 960.0, 600.0],
+            "content": (
+                "<table>"
+                '<tr><td colspan="4">Section C</td></tr>'
+                '<tr><td rowspan="2">Skill</td><td colspan="3">Rating</td></tr>'
+                "<tr><td>Excellent</td><td>Good</td><td>Poor</td></tr>"
+                "<tr><td>Reading</td><td>☐</td><td>☑</td><td>☐</td></tr>"
+                "<tr><td>Writing</td><td>☑</td><td>☐</td><td>☐</td></tr>"
+                "<tr><td>Speaking</td><td>☐</td><td>☐</td><td>☑</td></tr>"
+                "</table>"
+            ),
+        }
+    ]
+    assert canonicalize_forms_universal(regs_mat) == 9
+    assert "<td>☑ Good</td>" in regs_mat[0]["content"] and "<td>☑ Excellent</td>" in regs_mat[0]["content"]
+
+    # 4. Pure-HTML <br> numeric row unpacker & inline chem normalizer (still unit-tested standalone)
+    br_html = (
+        "<table><tr><td>Metric</td><td>10<br>20<br>30</td><td>11<br>21<br>31</td>"
+        "<td>12<br>22<br>32</td><td>13<br>23<br>33</td></tr></table>"
+    )
+    unpacked, n_br = unpack_br_packed_table_rows_html(br_html)
+    assert n_br == 1 and unpacked.count("<tr>") == 3 and 'rowspan="3"' in unpacked
+    chem_out, n_ch = normalize_inline_chem_text("Water is $H_2O$ and carbon is $^{13}$C.")
+    assert n_ch == 1 and "H2O" in chem_out and "13C" in chem_out
+
+    # 5. Pure-physics chart constant-collapse rescue inside select_best_chart_view_a2
+    stuck = {"title": "Trend", "values": {"S": {str(y): "50" for y in range(2015, 2023)}}}
+    good1 = {"title": "Trend", "values": {"S": {str(y): str(10 + (y - 2015) * 7) for y in range(2015, 2023)}}}
+    good2 = {"title": "Trend", "values": {"S": {str(y): str(10 + (y - 2015) * 7 + 0.5) for y in range(2015, 2023)}}}
+    chosen = select_best_chart_view_a2([stuck, good1, good2], (100.0, 100.0, 800.0, 500.0), ir=None)
+    assert chosen is not None and chosen["values"]["S"]["2015"] != "50"
+
+    # 6. Form underscore blanks & TOC dot leaders MUST NOT false-trigger _is_garbled_text!
+    from uzhi_ocr_luma.pb2_apache2.pdf_page_ir import _is_garbled_text
+
+    assert _is_garbled_text("ANNUAL PHYSICAL EXAMINATION FORM Date: " + ("_" * 200) + " Signature: " + ("_" * 200)) is False
+    assert _is_garbled_text("11 Grievance Procedures " + ("." * 300) + " 103\n12 Appeals " + ("." * 300) + " 105") is False
+    assert _is_garbled_text("".join(chr(0xE000 + i) for i in range(60))) is True
+
+
+def test_omitted_margin_checkbox_rescuer_a2() -> None:
+    import numpy as np
+
+    from uzhi_ocr_luma.pb2_apache2.vector_form_engine import rescue_omitted_margin_checkboxes_a2
+
+    # 600x800 pt synthetic form with 2 Yes/No right-margin rows (4 labeled vector squares, 10x10 pt each)
+    pw, ph = 600.0, 800.0
+    sx, sy = 4.0, 4.0  # 288 DPI synthetic grayscale page
+    gray = np.full((int(ph * sy), int(pw * sx)), 255, dtype=np.uint8)
+
+    def _draw_box(x0_pt: float, y0_pt: float, checked: bool) -> PdfRect:
+        x1_pt, y1_pt = x0_pt + 10.0, y0_pt + 10.0
+        px0, py0, px1, py1 = int(x0_pt * sx), int(y0_pt * sy), int(x1_pt * sx), int(y1_pt * sy)
+        gray[py0 : py0 + 3, px0:px1] = 20
+        gray[py1 - 3 : py1, px0:px1] = 20
+        gray[py0:py1, px0 : px0 + 3] = 20
+        gray[py0:py1, px1 - 3 : px1] = 20
+        if checked:
+            for d in range(10, 30):
+                gray[py0 + d, px0 + d] = 20
+                gray[py0 + d, px1 - 1 - d] = 20
+                gray[py0 + d, px0 + d + 1] = 20
+                gray[py0 + d, px1 - 2 - d] = 20
+        return PdfRect(
+            x0=x0_pt * 1000.0 / pw,
+            y0=y0_pt * 1000.0 / ph,
+            x1=x1_pt * 1000.0 / pw,
+            y1=y1_pt * 1000.0 / ph,
+            stroked=True,
+        )
+
+    rects = [
+        _draw_box(420.0, 100.0, checked=True),
+        _draw_box(480.0, 100.0, checked=False),
+        _draw_box(420.0, 160.0, checked=False),
+        _draw_box(480.0, 160.0, checked=True),
+    ]
+    words = [
+        PdfWord(text="Yes", bbox=(434.0 * 1000 / pw, 100.0 * 1000 / ph, 455.0 * 1000 / pw, 110.0 * 1000 / ph)),
+        PdfWord(text="No", bbox=(494.0 * 1000 / pw, 100.0 * 1000 / ph, 512.0 * 1000 / pw, 110.0 * 1000 / ph)),
+        PdfWord(text="Yes", bbox=(434.0 * 1000 / pw, 160.0 * 1000 / ph, 455.0 * 1000 / pw, 170.0 * 1000 / ph)),
+        PdfWord(text="No", bbox=(494.0 * 1000 / pw, 160.0 * 1000 / ph, 512.0 * 1000 / pw, 170.0 * 1000 / ph)),
+    ]
+    ir = PdfPageIR(width_pt=pw, height_pt=ph, is_digital_pdf=True, rects=rects, words=words)
+    regions = [
+        {"bbox": [40.0, 120.0, 620.0, 145.0], "category": "text", "content": "1. Do you have prior coverage?"},
+        {"bbox": [40.0, 195.0, 620.0, 220.0], "category": "text", "content": "2. Are you a current resident? Yes No"},
+    ]
+    added = rescue_omitted_margin_checkboxes_a2(regions, ir, gray_page=gray)
+    assert added == 4
+    assert regions[0]["content"] == "1. Do you have prior coverage? [x] Yes [ ] No"
+    assert regions[1]["content"] == "2. Are you a current resident? [ ] Yes [x] No"
+
+
+def test_select_better_table_html_blocks_column_clip_and_rescues_low_recall() -> None:
+    from uzhi_ocr_luma.pb2_apache2.vision_refiners import select_better_table_html
+
+    # 1. Original 5-col table with 1 minor header colspan mismatch vs clipped 4-col crop: MUST REJECT!
+    orig_5col = (
+        '<table><tr><td colspan="4">Summary</td></tr>'
+        "<tr><td>Year</td><td>A</td><td>B</td><td>C</td><td>Pct%</td></tr>"
+        "<tr><td>2022</td><td>10</td><td>20</td><td>30</td><td>50%</td></tr>"
+        "<tr><td>2023</td><td>11</td><td>21</td><td>31</td><td>55%</td></tr></table>"
+    )
+    clipped_4col = (
+        '<table><tr><td colspan="4">Summary</td></tr>'
+        "<tr><td>Year</td><td>A</td><td>B</td><td>C</td></tr>"
+        "<tr><td>2022</td><td>10</td><td>20</td><td>30</td></tr>"
+        "<tr><td>2023</td><td>11</td><td>21</td><td>31</td></tr></table>"
+    )
+    _, acc1, reason1 = select_better_table_html(orig_5col, clipped_4col, "col_mismatch(1/4)")
+    assert acc1 is False and "reject_col_drop" in reason1
+
+    # 2. PDF lexical recall drop guard: MUST REJECT even with same column count
+    _, acc2, reason2 = select_better_table_html(
+        orig_5col, orig_5col, "col_mismatch(1/4)", orig_pdf_recall=0.95, ref_pdf_recall=0.80
+    )
+    assert acc2 is False and "reject_pdf_recall_drop" in reason2
+
+    # 3. Low PDF recall rescue (half-dropped dense table): MUST ACCEPT full table
+    half_tbl = "<table><tr><td>A</td><td>10</td></tr><tr><td>B</td><td>20</td></tr></table>"
+    full_tbl = (
+        "<table><tr><td>A</td><td>10</td><td>C</td><td>30</td></tr>"
+        "<tr><td>B</td><td>20</td><td>D</td><td>40</td></tr></table>"
+    )
+    _, acc3, reason3 = select_better_table_html(
+        half_tbl, full_tbl, "low_pdf_recall", orig_pdf_recall=0.51, ref_pdf_recall=0.96
+    )
+    assert acc3 is True and "accept_pdf_recall_gain" in reason3
+
+
+def test_v28_apex_fusion_and_v29_chart_collapse_rescues() -> None:
+    """Verify V28.3_APEX pure-physics upgrades & regression guards (zero fitz, zero subset routing)."""
+    from uzhi_ocr_luma.pb2_apache2.pdf_page_ir import PdfLine, PdfPageIR, PdfWord
+    from uzhi_ocr_luma.pb2_apache2.single_weight_client import (
+        CleanPageParseResult,
+        build_parsebench2_multipage_record,
+        chart_json_to_html_markdown,
+        select_best_chart_view_a2,
+    )
+    from uzhi_ocr_luma.pb2_apache2.vector_chart_engine import _prune_value_dict
+    from uzhi_ocr_luma.pb2_apache2.vector_table_engine import unpack_br_packed_numeric_rows
+    from uzhi_ocr_luma.pb2_apache2.vector_text_layout_engine import (
+        ground_digital_prose_neuro_symbolic_a2,
+        normalize_inline_chem_prose,
+    )
+
+    # 1. unpack_br_packed_numeric_rows: unpack when col 0 is ALSO `<br>`-packed k times, NEVER unpack dual-metric rows!
+    dual_metric_tbl = [
+        {
+            "category": "table",
+            "content": (
+                "<table><tr><td>1</td><td>2.6000<br>832.00</td><td>3.3000<br>1,056.00</td>"
+                "<td>0.8000<br>256.00</td><td>0.6000<br>192.00</td></tr></table>"
+            ),
+        }
+    ]
+    assert unpack_br_packed_numeric_rows(dual_metric_tbl) == 0
+
+    packed_rows_tbl = [
+        {
+            "category": "table",
+            "content": (
+                "<table><tr><td>2021<br>2022</td><td>10.1<br>11.2</td><td>20.3<br>21.4</td>"
+                "<td>30.5<br>31.6</td><td>40.7<br>41.8</td></tr></table>"
+            ),
+        }
+    ]
+    assert unpack_br_packed_numeric_rows(packed_rows_tbl) == 1
+    assert packed_rows_tbl[0]["content"].count("<tr>") == 2
+
+    # 2. normalize_inline_chem_prose cleans inline `$CO_2$` while preserving `$$...$$` display math
+    chem_regs = [{"category": "text", "content": "Emit $CO_2$ and $^3He$ while keeping $$E = mc^2$$ intact."}]
+    assert normalize_inline_chem_prose(chem_regs) == 1
+    assert "CO2" in chem_regs[0]["content"] and "3He" in chem_regs[0]["content"] and "$$E = mc^2$$" in chem_regs[0]["content"]
+
+    # 3. Neuro-symbolic prose grounder NEVER corrupts inline `~~up~~on` strikeout tokens or broken-ToUnicode pages
+    ir_ok = PdfPageIR(
+        width_pt=612.0,
+        height_pt=792.0,
+        is_digital_pdf=True,
+        words=[
+            PdfWord(text=t, bbox=(50 + i * 35, 100, 80 + i * 35, 114), font_size=10.0)
+            for i, t in enumerate(
+                ["take", "deposition", "upon", "oral", "examination", "of", "any", "party", "here", "today",
+                 "under", "applicable", "civil", "procedure", "rules", "now"]
+            )
+        ],
+        lines=[PdfLine(text="take deposition upon oral examination of any party here today under applicable civil procedure rules now", bbox=(50, 100, 580, 114), font_size=10.0)],
+    )
+    regs_st = [{"category": "text", "bbox": [40, 90, 590, 125], "content": "take deposition ~~up~~on oral examination of any party here today under applicable civil procedure rules now"}]
+    ground_digital_prose_neuro_symbolic_a2(regs_st, ir_ok)
+    assert "~~up~~on" in regs_st[0]["content"]
+
+    # 4. Mixed nested+flat chart panels rendered cleanly AND literal "None" formatted as empty cell
+    mixed_chart = {
+        "title": "Figure 24",
+        "values": {
+            "left": {"'18": "117", "'19": "None"},
+            "right": {"Ireland": {"'18": "125.3"}, "Belgium": {"'18": "126.4"}},
+        },
+    }
+    html_mixed = chart_json_to_html_markdown(mixed_chart)
+    assert "Ireland" in html_mixed and "117" in html_mixed and ">None<" not in html_mixed
+
+    # 5. Degenerate `[unnamed data series #0]` loop pruned completely
+    bad_loop = {f"[unnamed data series #{i}]": "0.0" for i in range(15)}
+    cleaned_d, n_chg = _prune_value_dict(bad_loop)
+    assert cleaned_d == {} and n_chg == 15
+
+    # 6. Rule 3c rescues all-`None` base view, cloned-curve loop, and preserves real title over literal `"None"`
+    empty_base = {"title": "Real Chart Title", "values": {f"S{i}": {f"C{j}": "None" for j in range(5)} for i in range(4)}}
+    good_peer = {"title": "None", "values": {"S0": {"C0": "12.3", "C1": "45.6", "C2": "78.9", "C3": "23.4"}}}
+    best_ne = select_best_chart_view_a2([empty_base, good_peer], (50.0, 50.0, 500.0, 400.0), None)
+    assert best_ne is not None and best_ne["title"] == "Real Chart Title" and best_ne["values"]["S0"]["C0"] == "12.3"
+
+    cloned_seq = {"1": "2.55", "2": "2.65", "3": "2.75", "4": "2.85"}
+    cloned_base = {"title": "Inflation", "values": {"US": {str(y): dict(cloned_seq) for y in range(2019, 2025)}}}
+    real_p1 = {"title": "None", "values": {"US": {"2019": "2.6", "2020": "2.2", "2021": "3.2", "2022": "4.7"}}}
+    real_p2 = {"title": "None", "values": {"US": {"2019": "2.65", "2020": "2.15", "2021": "3.25", "2022": "4.75"}}}
+    best_cl = select_best_chart_view_a2([cloned_base, real_p1, real_p2], (50.0, 50.0, 500.0, 400.0), None)
+    assert best_cl is not None and best_cl["title"] == "Inflation" and "2019" in best_cl["values"]["US"] and isinstance(best_cl["values"]["US"]["2019"], str)
+
+    # 7. Multi-page record builder preserves all pages
+    mp = build_parsebench2_multipage_record(
+        example_id="multi_doc",
+        pipeline_name="uzhi_ocr_luma_3_2_3",
+        page_results=[
+            CleanPageParseResult(regions=[], markdown="Page 1 text", page_width_px=1000, page_height_px=1400, latency_ms=10.0),
+            CleanPageParseResult(regions=[], markdown="Page 2 text", page_width_px=1000, page_height_px=1400, latency_ms=12.0),
+        ],
+    )
+    assert len(mp["output"]["pages"]) == 2 and "Page 2 text" in mp["output"]["markdown"]
+
+
+def test_v284_apex_superscript_chars_ext_latin_ligature_and_margin_rule() -> None:
+    from uzhi_ocr_luma.pb2_apache2.apache2_grounding import align_vector_text_decorations
+    from uzhi_ocr_luma.pb2_apache2.pdf_page_ir import PdfChar, PdfSegment
+    from uzhi_ocr_luma.pb2_apache2.vector_text_layout_engine import (
+        ground_digital_prose_neuro_symbolic_a2,
+        ground_superscript_icon_hallucinations_a2,
+        verify_digital_prose_tokens,
+    )
+
+    # 1. Char-level small-font superscript extraction handles surname-glued numeric superscripts AND leading `¹*Text` spacing
+    ch_line = PdfLine(
+        text="Aalizadeh2, Antignac4",
+        bbox=(50.0, 100.0, 400.0, 114.0),
+        font_size=11.0,
+        chars=[
+            PdfChar("A", (50, 100, 58, 112), font_size=11.0),
+            PdfChar("2", (58, 98, 63, 106), font_size=6.5),
+            PdfChar(",", (63, 100, 66, 112), font_size=11.0),
+            PdfChar(" ", (66, 100, 70, 112), font_size=11.0),
+            PdfChar("A", (70, 100, 78, 112), font_size=11.0),
+            PdfChar("4", (78, 98, 83, 106), font_size=6.5),
+        ],
+    )
+    ir_sup = PdfPageIR(width_pt=612.0, height_pt=792.0, is_digital_pdf=True, median_font_size=11.0, lines=[ch_line])
+    regs_sup = [
+        {"category": "text", "bbox": [40, 90, 420, 120], "content": "Reza Aalizadeh²ᵇ, Jean Antignac⁴ᵇ"},
+        {"category": "text", "bbox": [40, 130, 420, 160], "content": "¹*Stanford University*\n²*NTT Research*"},
+    ]
+    n_sup = ground_superscript_icon_hallucinations_a2(regs_sup, ir_sup)
+    assert n_sup >= 4
+    assert "Aalizadeh<sup>2</sup>" in regs_sup[0]["content"] and "Antignac<sup>4</sup>" in regs_sup[0]["content"]
+    assert "¹ *Stanford University*" in regs_sup[1]["content"] and "² *NTT Research*" in regs_sup[1]["content"]
+
+    # 2. Extended Latin folding restores Turkish dotless `ı` (`Hirsizlik` -> `Hırsızlık`)
+    ir_tr = PdfPageIR(
+        width_pt=612.0,
+        height_pt=792.0,
+        is_digital_pdf=True,
+        median_font_size=10.0,
+        lines=[PdfLine("Aşağıda sayılanlar Hırsızlık Sigortası teminat kapsamı dışındadır.", (50, 100, 600, 114), font_size=10.0)],
+    )
+    regs_tr = [{"category": "text", "bbox": [40, 90, 610, 125], "content": "Aşağıda sayılanlar Hirsizlik Sigortası teminat kapsamı dışındadır."}]
+    assert verify_digital_prose_tokens(regs_tr, ir_tr) >= 1
+    assert "Hırsızlık" in regs_tr[0]["content"]
+
+    # 3. Neuro-symbolic prose grounder NEVER substitutes broken-ligature `!` (`o!ers`) or truncated `f` (`cooling-o`)
+    ir_lig = PdfPageIR(
+        width_pt=612.0,
+        height_pt=792.0,
+        is_digital_pdf=True,
+        words=[
+            PdfWord(text=t, bbox=(50 + i * 32, 100, 78 + i * 32, 114), font_size=10.0)
+            for i, t in enumerate(
+                ["You", "must", "tell", "us", "if", "anyone", "o!ers", "to", "settle", "during", "the", "cooling-o", "period", "with", "full", "refund"]
+            )
+        ],
+        lines=[PdfLine("You must tell us if anyone o!ers to settle during the cooling-o period with full refund", (50, 100, 580, 114), font_size=10.0)],
+    )
+    regs_lig = [{"category": "text", "bbox": [40, 90, 590, 125], "content": "You must tell us if anyone ofers to settle during the cooling-of period with full refund"}]
+    ground_digital_prose_neuro_symbolic_a2(regs_lig, ir_lig)
+    assert "o!ers" not in regs_lig[0]["content"] and "cooling-of" in regs_lig[0]["content"]
+
+    # 4. Full-width running header divider rule (`y < 120`, span >= 700) NEVER becomes a false `<u>` underline
+    hdr_chars = [
+        PdfChar(ch, (550.0 + i * 8.0, 57.0, 557.0 + i * 8.0, 68.0), font_size=9.0, font_size_norm=11.0, baseline_y=66.0)
+        for i, ch in enumerate("1997D0107 - SV - 2012")
+    ]
+    ir_hdr = PdfPageIR(
+        width_pt=612.0,
+        height_pt=792.0,
+        is_digital_pdf=True,
+        median_font_size=10.0,
+        lines=[PdfLine("1997D0107 - SV - 2012", (550.0, 57.0, 720.0, 68.0), font_size=9.0, chars=hdr_chars)],
+        h_lines=[PdfSegment(x0=80.0, y0=70.5, x1=920.0, y1=70.5, thickness=1.0)],
+    )
+    regs_hdr = [{"category": "header", "bbox": [540.0, 52.0, 730.0, 72.0], "content": "1997D0107 - SV - 2012"}]
+    align_vector_text_decorations(regs_hdr, ir_hdr)
+    assert "<u>" not in regs_hdr[0]["content"]
+
+    # 5. Pure-physics 5-invariant chart calibration guard rejects constant collapse, offset shift, and printed-label overwrite
+    from uzhi_ocr_luma.pb2_apache2.vector_chart_engine import _vce_guard_accept_series
+
+    old_s = {"1997": "12", "1998": "24", "1999": "36", "2000": "48", "2001": "60"}
+    assert _vce_guard_accept_series(old_s, {k: "10" for k in old_s}, set()) is False  # constant collapse
+    assert _vce_guard_accept_series(old_s, {k: str(int(v) + 15) for k, v in old_s.items()}, set()) is False  # constant offset
+    assert _vce_guard_accept_series(old_s, {"1997": "12.1", "1998": "24.2", "1999": "36.2", "2000": "48.1", "2001": "60.2"}, set()) is False  # micro-jitter
+    assert _vce_guard_accept_series(old_s, {"1997": "15", "1998": "29", "1999": "42", "2000": "55", "2001": "71"}, {"12", "24", "36"}) is False  # printed labels
+    assert _vce_guard_accept_series(old_s, {"1997": "18", "1998": "21", "1999": "44", "2000": "51", "2001": "73"}, set()) is True
+
+
+def test_v286_apex_closed_vector_grid_table_rescue_and_empty_row_trim() -> None:
+    from uzhi_ocr_luma.pb2_apache2.pdf_page_ir import PdfSegment
+    from uzhi_ocr_luma.pb2_apache2.vector_table_engine import rescue_collapsed_vector_grid_tables_a2
+
+    # Build a synthetic 12x5 closed ISO-32000 grid with an empty leading spacer row and 180 words
+    xs = [50.0, 200.0, 350.0, 500.0, 650.0, 800.0]
+    ys = [100.0 + i * 30.0 for i in range(13)]
+    h_lines = [PdfSegment(x0=xs[0], y0=y, x1=xs[-1], y1=y, thickness=1.0) for y in ys]
+    v_lines = [PdfSegment(x0=x, y0=ys[0], x1=x, y1=ys[-1], thickness=1.0) for x in xs]
+    words: list[PdfWord] = []
+    # Leave row 0 empty to verify leading empty-row trimming; populate rows 1..11 with 4 words per cell (= 220 words)
+    for r in range(1, 12):
+        for c in range(5):
+            for k in range(4):
+                wx0 = xs[c] + 5.0 + k * 25.0
+                wy0 = ys[r] + 8.0
+                words.append(PdfWord(f"r{r}c{c}k{k}", (wx0, wy0, wx0 + 20.0, wy0 + 10.0), font_size=9.0))
+    ir_grid = PdfPageIR(
+        width_pt=612.0,
+        height_pt=792.0,
+        is_digital_pdf=True,
+        median_font_size=9.0,
+        words=words,
+        h_lines=h_lines,
+        v_lines=v_lines,
+    )
+    regs_no_tbl = [
+        {"bbox": [50.0, 20.0, 400.0, 45.0], "category": "doc_title", "content": "# Rate Schedule"},
+        {"bbox": [60.0, 150.0, 790.0, 440.0], "category": "text", "content": "flat dumped text inside grid"},
+    ]
+    assert rescue_collapsed_vector_grid_tables_a2(regs_no_tbl, ir_grid) == 1
+    assert len(regs_no_tbl) == 2
+    assert regs_no_tbl[0]["category"] == "doc_title"
+    assert regs_no_tbl[1]["category"] == "table"
+    assert regs_no_tbl[1]["content"].count("<tr>") == 11  # empty row 0 trimmed!
+    assert "r1c0k0" in regs_no_tbl[1]["content"] and "r11c4k3" in regs_no_tbl[1]["content"]
+
+    # Must NOT fire when a valid non-empty <table> already matches the grid words
+    regs_good = [
+        {"bbox": [50.0, 100.0, 800.0, 460.0], "category": "table", "content": "<table><tr><td>r1c0k0</td><td>r1c1k0</td></tr></table>"},
+    ]
+    assert rescue_collapsed_vector_grid_tables_a2(regs_good, ir_grid) == 0
+
+
+def test_v287_apex_reject_synthetic_split_panel_anchor() -> None:
+    from uzhi_ocr_luma.pb2_apache2.single_weight_client import select_best_chart_view_a2
+
+    corrupt_panel_v0 = {
+        "title": "Growth Rate",
+        "source": "OECD",
+        "panels": {
+            "Panel 1": {"values": {"": {"2000": "3.5%", "2001": "3.5%"}}},
+            "Panel 2": {"values": {"": {"2002": "4.5%", "2003": "4.5%"}}},
+        },
+    }
+    clean_v1 = {
+        "title": "None",
+        "source": "None",
+        "values": {"GDP in PPP": {"2015/2016": "4.2%", "2016/2017": "4.4%", "2017/2018": "4.5%"}},
+    }
+    clean_v2 = {
+        "title": "None",
+        "source": "None",
+        "values": {"GDP in PPP": {"2015/2016": "4.1%", "2016/2017": "4.4%", "2017/2018": "4.6%"}},
+    }
+    best = select_best_chart_view_a2([corrupt_panel_v0, clean_v1, clean_v2], (50.0, 50.0, 500.0, 400.0), None)
+    assert best is not None
+    assert "panels" not in best
+    assert "GDP in PPP" in best["values"]
+    assert best["title"] == "Growth Rate" and best["source"] == "OECD"
+
+
+def test_v290_apex_multilens_expanded_bbox_and_multipage_count(monkeypatch: object, tmp_path: Path) -> None:
+    from PIL import Image
+
+    from uzhi_ocr_luma.pb2_apache2.pdf_page_ir import get_pdf_page_count
+    from uzhi_ocr_luma.pb2_apache2.single_weight_client import (
+        SingleWeightVllmParser,
+        _compute_region_aware_expanded_bbox,
+    )
+
+    # 1. Non-PDF image always reports page count 1
+    dummy_png = tmp_path / "img.png"
+    Image.new("RGB", (64, 64), (255, 255, 255)).save(dummy_png)
+    assert get_pdf_page_count(dummy_png) == 1
+
+    # 2. Region-aware expanded bbox absorbs directly-above `figure_title` and ignores distant ones
+    regs_layout = [
+        {"bbox": [120.0, 150.0, 780.0, 185.0], "category": "figure_title", "content": "Figure 1. Growth"},
+        {"bbox": [100.0, 210.0, 800.0, 620.0], "category": "chart", "content": ""},
+        {"bbox": [120.0, 20.0, 780.0, 50.0], "category": "figure_title", "content": "Far Header"},
+    ]
+    exp = _compute_region_aware_expanded_bbox((100.0, 210.0, 800.0, 620.0), regs_layout)
+    assert exp[1] <= 142.0 and exp[1] >= 100.0  # absorbed Figure 1 (y0=150-8=142), NOT Far Header (y0=20)
+    assert exp[3] > 620.0
+
+    # 3. 5-lens + 2-vecprompt-lens collection keeps pure-vision `chart_json` intact while collecting `chart_views`
+    fake_pdf = tmp_path / "sample.pdf"
+    fake_pdf.write_bytes(b"%PDF-1.4\n")
+    ir_c = PdfPageIR(
+        width_pt=612.0,
+        height_pt=792.0,
+        is_digital_pdf=True,
+        words=[
+            PdfWord("100", (110.0, 220.0, 140.0, 234.0)),
+            PdfWord("50", (115.0, 410.0, 140.0, 424.0)),
+            PdfWord("0", (120.0, 600.0, 140.0, 614.0)),
+            PdfWord("2023", (220.0, 612.0, 250.0, 624.0)),
+            PdfWord("2024", (340.0, 612.0, 370.0, 624.0)),
+        ],
+        rects=[
+            PdfRect(210.0, 410.0, 250.0, 600.0, filled=True, fill_color=(30, 90, 200)),
+            PdfRect(330.0, 300.0, 370.0, 600.0, filled=True, fill_color=(30, 90, 200)),
+        ],
+    )
+    parser = SingleWeightVllmParser(
+        "http://127.0.0.1:9999/v1",
+        "uzhi-test",
+        enable_dualmode_pdf_grounding=True,
+        enable_selective_vecview_charts=True,
+    )
+    call_prompts: list[str] = []
+
+    def _fake_crop(*_a: object, **_kw: object) -> Image.Image:
+        return Image.new("RGB", (320, 240), (255, 255, 255))
+
+    def _fake_chat(_img: Image.Image, prompt: str, **_kw: object) -> tuple[str, str]:
+        call_prompts.append(prompt)
+        idx = len(call_prompts)
+        val = 50 + idx
+        return f'{{"title":"T","source":"None","x_title":"Y","y_title":"V","values":{{"S":{{"2023":"{val}","2024":"75"}}}}}}', "stop"
+
+    import uzhi_ocr_luma.pb2_apache2.single_weight_client as swc
+
+    monkeypatch.setattr(parser, "_render_crop_oriented", _fake_crop)  # type: ignore[attr-defined]
+    monkeypatch.setattr(parser, "_chat_image", _fake_chat)  # type: ignore[attr-defined]
+    monkeypatch.setattr(swc, "detect_chart_linear_axes_ir", lambda *_a, **_kw: [])  # type: ignore[attr-defined]
+    monkeypatch.setattr(swc, "overlay_calibrated_ruler_on_crop", lambda *_a, **_kw: (Image.new("RGB", (360, 240), (255, 255, 255)), []))  # type: ignore[attr-defined]
+
+    regs = [
+        {"bbox": [120.0, 160.0, 780.0, 190.0], "category": "figure_title", "content": "Chart A"},
+        {"bbox": [100.0, 200.0, 800.0, 640.0], "category": "chart", "content": "<img src='a.jpg' />"},
+    ]
+    n_ref = parser._refine_charts(fake_pdf, 0, regs, page_ir=ir_c, derot_cw=0)
+    assert n_ref == 1
+    assert regs[1]["chart_json"]["values"]["S"]["2023"] == "51"  # pure-vision view 0 intact!
+    assert regs[1]["chart_view_tags"] == [
+        "base450",
+        "ruler350",
+        "expanded400",
+        "div350_t030",
+        "retry450_t045",
+        "vecprompt450",
+        "vecprompt_ruler350",
+    ]
+    assert len(regs[1]["chart_views"]) == 7
+    assert any("[ISO-32000 PDF CHART GROUNDING]" in p for p in call_prompts[-2:])
+
+
+def test_v290_apex_deco_laws_acd_and_table_dup_loop_defect() -> None:
+    from uzhi_ocr_luma.pb2_apache2.single_weight_client import _table_deterministic_score
+
+    # 1. Mixed-page Law A cross-tag conflict + Law C trailing-char completion + Law D nested <u> flatten
+    w_s = PdfWord("removed", (100.0, 100.0, 170.0, 118.0), font_size=12.0)
+    w_u1 = PdfWord("effective", (100.0, 150.0, 165.0, 168.0), font_size=12.0)
+    w_u2 = PdfWord("amendmen", (170.0, 150.0, 245.0, 168.0), font_size=12.0)
+    ir = PdfPageIR(
+        width_pt=612.0,
+        height_pt=792.0,
+        is_digital_pdf=True,
+        median_font_size=12.0,
+        words=[w_s, w_u1, w_u2],
+        lines=[
+            PdfLine("removed", (100.0, 100.0, 170.0, 118.0), words=(w_s,), font_size=12.0),
+            PdfLine("effective amendmen", (100.0, 150.0, 245.0, 168.0), words=(w_u1, w_u2), font_size=12.0),
+        ],
+        h_lines=[
+            PdfSegment(99.0, 109.0, 171.0, 109.0, 0.8),
+            PdfSegment(99.0, 170.0, 246.0, 170.0, 0.8),
+        ],
+    )
+    regs = [
+        {
+            "bbox": [90.0, 90.0, 400.0, 200.0],
+            "category": "text",
+            "content": "Clause <u>removed</u> with <u>nested <u>tag</u></u> and effective amendments.",
+        }
+    ]
+    align_vector_text_decorations(regs, ir)
+    out_c = regs[0]["content"]
+    assert "~~removed~~" in out_c
+    assert "<u>nested tag</u>" in out_c
+    assert "<u>effective amendments</u>" in out_c
+
+    # 2. Repeated-row loop table triggers defect flag
+    loop_rows = "".join("<tr><td>Alpha Beta</td><td>1435</td></tr>" for _ in range(14))
+    sc_loop, diag_loop = _table_deterministic_score(f"<table>{loop_rows}</table>")
+    assert diag_loop["defect"] is True and diag_loop["dup_row_rate"] > 0.30 and sc_loop < 0.60
+
+
+def test_v292_apex_massive_vector_lock_upgrade_preserves_metadata() -> None:
+    from uzhi_ocr_luma.pb2_apache2.single_weight_client import select_best_chart_view_a2
+
+    # 10-bar vertical chart (y=300..100 -> val=0..100); base view is stuck at wrong values (mpts=0),
+    # while alternate lens omits title ("None") yet matches all 10 physical vector bars!
+    ir_v = PdfPageIR(
+        width_pt=612.0,
+        height_pt=792.0,
+        is_digital_pdf=True,
+        words=[
+            PdfWord("Annual", (120.0, 55.0, 175.0, 70.0)),
+            PdfWord("Output", (180.0, 55.0, 235.0, 70.0)),
+            PdfWord("Growth", (240.0, 55.0, 295.0, 70.0)),
+            PdfWord("100", (80.0, 95.0, 105.0, 105.0)),
+            PdfWord("50", (85.0, 195.0, 105.0, 205.0)),
+            PdfWord("0", (90.0, 295.0, 105.0, 305.0)),
+        ],
+        rects=[
+            PdfRect(120.0 + i * 32.0, 300.0 - 2.0 * (10 + i * 8), 140.0 + i * 32.0, 300.0, filled=True, fill_color=(30, 90, 200))
+            for i in range(10)
+        ],
+    )
+    base_bad = {
+        "title": "Annual Output Growth",
+        "source": "OECD",
+        "values": {"Output": {str(2015 + i): "50" for i in range(10)}},
+    }
+    vec_good = {
+        "title": "None",
+        "source": "None",
+        "values": {"Output": {str(2015 + i): str(10 + i * 8 + (1 if i % 2 else -1)) for i in range(10)}},
+    }
+    best = select_best_chart_view_a2([base_bad, vec_good], (70.0, 50.0, 480.0, 330.0), ir_v)
+    assert best is not None
+    assert best["title"] == "Annual Output Growth" and best["source"] == "OECD"
+    assert best["values"]["Output"]["2024"] == "83"
+
+
+def test_open_weight_layout_only_preserves_markdown_verbatim(monkeypatch, tmp_path) -> None:
+    from uzhi_ocr_luma.pb2_apache2 import apache2_grounding as ag
+
+    ir_lo = PdfPageIR(
+        width_pt=612.0,
+        height_pt=792.0,
+        is_digital_pdf=True,
+        median_font_size=12.0,
+        words=[
+            PdfWord("Hello", (120.0, 200.0, 180.0, 218.0), font_size=12.0),
+            PdfWord("Clean", (185.0, 200.0, 240.0, 218.0), font_size=12.0),
+            PdfWord("World", (245.0, 200.0, 300.0, 218.0), font_size=12.0),
+        ],
+    )
+    monkeypatch.setattr(ag, "extract_pdf_page_ir", lambda *a, **kw: ir_lo)
+    regs_in = [{"bbox": [100.0, 190.0, 330.0, 230.0], "category": "text", "content": "Hello Clean World"}]
+    dummy_pdf = tmp_path / "dummy.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4\n")
+    regs_out, md_out, st = ag.apply_apache2_grounding(regs_in, dummy_pdf, mode="open_weight_layout_only")
+    assert md_out.strip() == "Hello Clean World"
+    assert st.bboxes_snapped == 1
+    assert regs_out[0]["bbox"][0] >= 115.0 and regs_out[0]["bbox"][2] <= 310.0
+    assert st.strikeouts_applied == 0 and st.underlines_applied == 0 and st.prose_tokens_repaired == 0
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 

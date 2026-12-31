@@ -593,13 +593,13 @@ def repair_table_colspans_pdf_geom(regions: list[dict[str, Any]], ir: PdfPageIR)
                                 continue
                             if any(c[4] > 1 for c in cells):
                                 continue
-                            # Skip multi-panel repeating headers (e.g. side-by-side IRS tax tables with duplicate cell labels)
+                            # Skip multi-panel repeating headers (e.g. side-by-side IRS tax tables repeating an entire panel)
                             cell_norms = [
                                 re.sub(r"\s+", " ", _TAG_STRIP_RE.sub("", c[2])).strip().lower()
                                 for c in cells
                                 if _TAG_STRIP_RE.sub("", c[2]).strip()
                             ]
-                            if len(cell_norms) >= 2 and len(set(cell_norms)) < len(cell_norms):
+                            if len(cell_norms) >= 2 and len(set(cell_norms)) <= int(len(cell_norms) * 0.55):
                                 continue
                             tr_text = " ".join(c[2] for c in cells)
                             best_pr = max(_phys_rows[:8], key=lambda pr: _row_token_overlap(tr_text, pr), default=None)
@@ -634,6 +634,84 @@ def repair_table_colspans_pdf_geom(regions: list[dict[str, Any]], ir: PdfPageIR)
             reg["content"] = new_html
 
     return repaired
+
+
+_BR_SPLIT_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+_NUMISH_UNPACK_RE = re.compile(r"^[\s$€£¥%+-]*\d[\d,./:%()-]*\s*$")
+
+
+def unpack_br_packed_numeric_rows(regions: list[dict[str, Any]]) -> int:
+    """Pure-HTML unpacker for `<br>`-packed multi-row numeric table rows (k=2..6, >=85% numeric)."""
+    changed_total = 0
+    for reg in regions:
+        if str(reg.get("category") or "").lower() != "table":
+            continue
+        html_str = str(reg.get("content") or "")
+        if "<br" not in html_str.lower() or "<tr" not in html_str.lower():
+            continue
+        local_changed = 0
+
+        def _proc_tr(m: re.Match[str]) -> str:
+            nonlocal local_changed
+            tr = m.group(0)
+            cells = list(_CELL_PARTS_RE.finditer(tr))
+            if len(cells) < 5:
+                return tr
+            parsed: list[tuple[str, str, str, list[str]]] = []
+            for cm in cells:
+                tag, attrs, body = cm.group(1), cm.group(2), cm.group(3)
+                csm = _CS_ATTR_RE.search(attrs)
+                rsm = _RS_ATTR_RE.search(attrs)
+                if (csm and int(csm.group(1)) > 1) or (rsm and int(rsm.group(1)) > 1):
+                    return tr
+                parts = [p.strip() for p in _BR_SPLIT_RE.split(body)]
+                parsed.append((tag, attrs, body, parts))
+            multi_lens = [len(p[3]) for p in parsed if len(p[3]) >= 2]
+            if len(multi_lens) < 4:
+                return tr
+            k, cnt = Counter(multi_lens).most_common(1)[0]
+            # Require col 0 row labels to ALSO be `<br>`-packed `k` times (protects single-label dual-metric paired rows!)
+            if k < 2 or k > 6 or len(parsed[0][3]) != k or cnt < max(4, int(0.60 * len(parsed))):
+                return tr
+            n_num = 0
+            n_nonempty = 0
+            for _, _, _, parts in parsed:
+                if len(parts) == k:
+                    for seg in parts:
+                        s = _TAG_STRIP_RE.sub("", seg).strip()
+                        if not s:
+                            continue
+                        n_nonempty += 1
+                        if _NUMISH_UNPACK_RE.match(s):
+                            n_num += 1
+            if n_nonempty < 8 or (n_num / n_nonempty) < 0.85:
+                return tr
+            out_rows: list[str] = []
+            for r_idx in range(k):
+                row_cells: list[str] = []
+                for tag, attrs, _body, parts in parsed:
+                    if len(parts) == k:
+                        row_cells.append(f"<{tag}{attrs}>{parts[r_idx]}</{tag}>")
+                    elif len(parts) == 1:
+                        if r_idx == 0:
+                            if parts[0]:
+                                row_cells.append(f'<{tag}{attrs} rowspan="{k}">{parts[0]}</{tag}>')
+                            else:
+                                row_cells.append(f"<{tag}{attrs}></{tag}>")
+                        elif not parts[0]:
+                            row_cells.append(f"<{tag}{attrs}></{tag}>")
+                    else:
+                        val = parts[r_idx] if r_idx < len(parts) else ""
+                        row_cells.append(f"<{tag}{attrs}>{val}</{tag}>")
+                out_rows.append("<tr>" + "".join(row_cells) + "</tr>")
+            local_changed += 1
+            return "".join(out_rows)
+
+        new_html = _TR_BLOCK_RE.sub(_proc_tr, html_str)
+        if local_changed > 0 and new_html != html_str:
+            reg["content"] = new_html
+            changed_total += local_changed
+    return changed_total
 
 
 def merge_contiguous_bordered_tables(regions: list[dict[str, Any]], ir: PdfPageIR) -> int:
@@ -717,3 +795,236 @@ def merge_contiguous_bordered_tables(regions: list[dict[str, Any]], ir: PdfPageI
     if merged_count > 0:
         regions[:] = [r for r, k in zip(regions, keep, strict=True) if k]
     return merged_count
+
+
+def _merge_collinear_h_grid(segs: list[Any], y_tol: float = 2.0, gap_tol: float = 6.0) -> list[tuple[float, float, float]]:
+    pts = [(float(s.x0), float(s.x1), 0.5 * (float(s.y0) + float(s.y1))) for s in segs if (not s.is_white) and (float(s.x1) - float(s.x0)) >= 8.0]
+    if not pts:
+        return []
+    pts.sort(key=lambda t: (t[2], t[0]))
+    groups: list[list[Any]] = []
+    for x0, x1, y in pts:
+        if groups and abs(y - groups[-1][0]) <= y_tol:
+            groups[-1][1].append((x0, x1, y))
+        else:
+            groups.append([y, [(x0, x1, y)]])
+    out: list[tuple[float, float, float]] = []
+    for _, g in groups:
+        g.sort()
+        cx0, cx1, cy_s, cnt = g[0][0], g[0][1], g[0][2], 1
+        for x0, x1, y in g[1:]:
+            if x0 <= cx1 + gap_tol:
+                cx1 = max(cx1, x1)
+                cy_s += y
+                cnt += 1
+            else:
+                out.append((cx0, cx1, cy_s / cnt))
+                cx0, cx1, cy_s, cnt = x0, x1, y, 1
+        out.append((cx0, cx1, cy_s / cnt))
+    return out
+
+
+def _merge_collinear_v_grid(segs: list[Any], x_tol: float = 2.0, gap_tol: float = 6.0) -> list[tuple[float, float, float]]:
+    pts = [(float(s.y0), float(s.y1), 0.5 * (float(s.x0) + float(s.x1))) for s in segs if (not s.is_white) and (float(s.y1) - float(s.y0)) >= 6.0]
+    if not pts:
+        return []
+    pts.sort(key=lambda t: (t[2], t[0]))
+    groups: list[list[Any]] = []
+    for y0, y1, x in pts:
+        if groups and abs(x - groups[-1][0]) <= x_tol:
+            groups[-1][1].append((y0, y1, x))
+        else:
+            groups.append([x, [(y0, y1, x)]])
+    out: list[tuple[float, float, float]] = []
+    for _, g in groups:
+        g.sort()
+        cy0, cy1, cx_s, cnt = g[0][0], g[0][1], g[0][2], 1
+        for y0, y1, x in g[1:]:
+            if y0 <= cy1 + gap_tol:
+                cy1 = max(cy1, y1)
+                cx_s += x
+                cnt += 1
+            else:
+                out.append((cy0, cy1, cx_s / cnt))
+                cy0, cy1, cx_s, cnt = y0, y1, x, 1
+        out.append((cy0, cy1, cx_s / cnt))
+    return out
+
+
+def _build_closed_grid_html(
+    ir: PdfPageIR,
+    xs: list[float],
+    ys: list[float],
+    all_h: list[tuple[float, float, float]],
+    all_v: list[tuple[float, float, float]],
+) -> tuple[str, tuple[float, float, float, float]] | None:
+    """Reconstruct exact cell-by-cell HTML `<table>` with `rowspan`/`colspan` from ISO-32000 grid segments."""
+    r_cnt, c_cnt = len(ys) - 1, len(xs) - 1
+    if r_cnt < 4 or c_cnt < 3:
+        return None
+    gx0, gy0, gx1, gy1 = xs[0], ys[0], xs[-1], ys[-1]
+
+    cell_words: list[list[list[PdfWord]]] = [[[] for _ in range(c_cnt)] for _ in range(r_cnt)]
+    for w in ir.words:
+        wx = 0.5 * (w.bbox[0] + w.bbox[2])
+        wy = 0.5 * (w.bbox[1] + w.bbox[3])
+        if not (gx0 - 4.0 <= wx <= gx1 + 4.0 and gy0 - 4.0 <= wy <= gy1 + 4.0):
+            continue
+        ri = next((i for i in range(r_cnt) if ys[i] - 2.0 <= wy <= ys[i + 1] + 2.0), None)
+        ci = next((j for j in range(c_cnt) if xs[j] - 2.0 <= wx <= xs[j + 1] + 2.0), None)
+        if ri is not None and ci is not None:
+            cell_words[ri][ci].append(w)
+
+    # Trim empty outer border-padding rows/columns so spurious header spacer strips never shift row indices
+    r0, r1 = 0, r_cnt
+    while r0 < r1 and all(not cell_words[r0][c] for c in range(c_cnt)):
+        r0 += 1
+    while r1 > r0 and all(not cell_words[r1 - 1][c] for c in range(c_cnt)):
+        r1 -= 1
+    c0, c1 = 0, c_cnt
+    while c0 < c1 and all(not cell_words[r][c0] for r in range(r0, r1)):
+        c0 += 1
+    while c1 > c0 and all(not cell_words[r][c1 - 1] for r in range(r0, r1)):
+        c1 -= 1
+    if (r1 - r0) < 4 or (c1 - c0) < 3:
+        return None
+
+    def _has_v_sep(c_edge: int, r_idx: int) -> bool:
+        ex = xs[c_edge]
+        y0, y1 = ys[r_idx], ys[r_idx + 1]
+        h_span = max(1.0, y1 - y0)
+        for vy0, vy1, vx in all_v:
+            if abs(vx - ex) <= 4.5 and (min(vy1, y1) - max(vy0, y0)) >= 0.50 * h_span:
+                return True
+        return False
+
+    def _has_h_sep(r_edge: int, c_idx: int) -> bool:
+        ey = ys[r_edge]
+        x0, x1 = xs[c_idx], xs[c_idx + 1]
+        w_span = max(1.0, x1 - x0)
+        for hx0, hx1, hy in all_h:
+            if abs(hy - ey) <= 4.5 and (min(hx1, x1) - max(hx0, x0)) >= 0.50 * w_span:
+                return True
+        return False
+
+    used = [[False] * c_cnt for _ in range(r_cnt)]
+    rows_html: list[str] = []
+    for r in range(r0, r1):
+        tds: list[str] = []
+        for c in range(c0, c1):
+            if used[r][c]:
+                continue
+            cs = 1
+            while c + cs < c1 and (not used[r][c + cs]) and (not _has_v_sep(c + cs, r)):
+                cs += 1
+            rs = 1
+            while r + rs < r1:
+                if any(used[r + rs][cc] or _has_h_sep(r + rs, cc) for cc in range(c, c + cs)):
+                    break
+                if any(_has_v_sep(cc, r + rs) for cc in range(c + 1, c + cs)):
+                    break
+                rs += 1
+            ws: list[PdfWord] = []
+            for dr in range(rs):
+                for dc in range(cs):
+                    used[r + dr][c + dc] = True
+                    ws.extend(cell_words[r + dr][c + dc])
+            ws.sort(key=lambda w: (round(0.5 * (w.bbox[1] + w.bbox[3]) / 3.0), w.bbox[0]))
+            txt = _html.escape(" ".join(w.text.strip() for w in ws if w.text.strip()))
+            attrs = (f' rowspan="{rs}"' if rs > 1 else "") + (f' colspan="{cs}"' if cs > 1 else "")
+            tds.append(f"<td{attrs}>{txt}</td>")
+        if tds:
+            rows_html.append("<tr>" + "".join(tds) + "</tr>")
+    if len(rows_html) < 4:
+        return None
+    eff_bb = (round(xs[c0], 2), round(ys[r0], 2), round(xs[c1], 2), round(ys[r1], 2))
+    return "<table>" + "".join(rows_html) + "</table>", eff_bb
+
+
+def rescue_collapsed_vector_grid_tables_a2(regions: list[dict[str, Any]], ir: PdfPageIR) -> int:
+    """Rescue dense digital bordered tables when the VLM omitted `<table>` or emitted a hallucinated sliver.
+
+    Pure ISO-32000 computational geometry (`pypdfium2` `ir.h_lines` × `ir.v_lines` + `ir.words`, zero fitz):
+      - Triggers ONLY on clean born-digital non-form, non-chart pages with a dense closed vector grid.
+      - Case A (no existing `<table>`): requires `>= 5` rows, `>= 4` cols, `>= 150` grid words, `>= 0.35` words/cell.
+      - Case B (existing `<table>` is a catastrophic hallucination): requires a huge closed grid (`>= 20` rows,
+        `>= 8` cols, `>= 800` grid words) AND `< 0.05` token recall & `< 0.05` precision against the grid words.
+    """
+    if not ir.is_digital_pdf or ir.is_garbled_text or not ir.tounicode_clean or len(ir.widgets) >= 2:
+        return 0
+    if len(ir.words) < 150:
+        return 0
+    if any(str(r.get("category") or "").lower() == "chart" or r.get("chart_json") for r in regions):
+        return 0
+    all_content = "\n".join(str(r.get("content") or "") for r in regions)
+    if any(cb in all_content for cb in ("☐", "☑", "[ ]", "[x]", "[X]")):
+        return 0
+
+    all_h = _merge_collinear_h_grid(ir.h_lines)
+    all_v = _merge_collinear_v_grid(ir.v_lines)
+    hs = [h for h in all_h if (h[1] - h[0]) >= 180.0]
+    vs = [v for v in all_v if (v[1] - v[0]) >= 40.0]
+    if len(hs) < 4 or len(vs) < 3:
+        return 0
+
+    good_h = [h for h in hs if sum(1 for v in vs if (h[0] - 8.0 <= v[2] <= h[1] + 8.0) and (v[0] - 8.0 <= h[2] <= v[1] + 8.0)) >= 3]
+    good_v = [v for v in vs if sum(1 for h in good_h if (h[0] - 8.0 <= v[2] <= h[1] + 8.0) and (v[0] - 8.0 <= h[2] <= v[1] + 8.0)) >= 3]
+    if len(good_h) < 4 or len(good_v) < 3:
+        return 0
+
+    ys = _cluster_coords([h[2] for h in good_h], tol=4.0)
+    xs = _cluster_coords([v[2] for v in good_v], tol=4.0)
+    r_cnt, c_cnt = len(ys) - 1, len(xs) - 1
+    if r_cnt < 5 or c_cnt < 4:
+        return 0
+    gx0, gy0, gx1, gy1 = xs[0], ys[0], xs[-1], ys[-1]
+    if (gx1 - gx0) < 250.0 or (gy1 - gy0) < 120.0:
+        return 0
+
+    in_w = [
+        w
+        for w in ir.words
+        if (gx0 - 5.0) <= 0.5 * (w.bbox[0] + w.bbox[2]) <= (gx1 + 5.0)
+        and (gy0 - 5.0) <= 0.5 * (w.bbox[1] + w.bbox[3]) <= (gy1 + 5.0)
+    ]
+    if len(in_w) < 150 or (len(in_w) / max(1, len(ir.words))) < 0.25 or (len(in_w) / max(1, r_cnt * c_cnt)) < 0.35:
+        return 0
+
+    has_tbl = "<table" in all_content.lower()
+    if has_tbl:
+        if r_cnt < 20 or c_cnt < 8 or len(in_w) < 800:
+            return 0
+        tbl_htmls = re.findall(r"<table\b[^>]*>.*?</table>", all_content, re.IGNORECASE | re.DOTALL)
+        tbl_toks = Counter(t.lower() for th in tbl_htmls for t in _WORD_TOK_RE.findall(_TAG_STRIP_RE.sub(" ", th)))
+        grid_toks = Counter(t.lower() for w in in_w for t in _WORD_TOK_RE.findall(w.text))
+        if not grid_toks:
+            return 0
+        inter = sum((tbl_toks & grid_toks).values())
+        rec = inter / max(1, sum(grid_toks.values()))
+        prec = inter / max(1, sum(tbl_toks.values()))
+        if rec >= 0.05 or prec >= 0.05:
+            return 0
+
+    built = _build_closed_grid_html(ir, xs, ys, all_h, all_v)
+    if built is None:
+        return 0
+    tbl_html, eff_bb = built
+
+    kept: list[dict[str, Any]] = []
+    for reg in regions:
+        cat = str(reg.get("category") or "").lower()
+        c_str = str(reg.get("content") or "")
+        if has_tbl and (cat == "table" or "<table" in c_str.lower()):
+            continue
+        bb = reg.get("bbox")
+        if isinstance(bb, (list, tuple)) and len(bb) == 4:
+            cx = 0.5 * (float(bb[0]) + float(bb[2]))
+            cy = 0.5 * (float(bb[1]) + float(bb[3]))
+            if (gx0 - 12.0) <= cx <= (gx1 + 12.0) and (gy0 - 12.0) <= cy <= (gy1 + 12.0):
+                continue
+        kept.append(reg)
+
+    kept.append({"bbox": list(eff_bb), "category": "table", "content": tbl_html})
+    kept.sort(key=lambda r: (float(r["bbox"][1]) if isinstance(r.get("bbox"), (list, tuple)) and len(r["bbox"]) == 4 else 0.0, float(r["bbox"][0]) if isinstance(r.get("bbox"), (list, tuple)) and len(r["bbox"]) == 4 else 0.0))
+    regions[:] = kept
+    return 1

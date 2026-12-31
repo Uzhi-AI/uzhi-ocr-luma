@@ -65,8 +65,31 @@ def _clean_ligatures(s: str) -> str:
     return unicodedata.normalize("NFC", s.translate(_LIGATURE_MAP))
 
 
+_EXT_LATIN_FOLD = str.maketrans(
+    {
+        "ƙ": "k",
+        "Ƙ": "k",
+        "ɗ": "d",
+        "Ɗ": "d",
+        "ɓ": "b",
+        "Ɓ": "b",
+        "ƴ": "y",
+        "Ƴ": "y",
+        "ı": "i",
+        "İ": "i",
+        "ł": "l",
+        "Ł": "l",
+        "đ": "d",
+        "Đ": "d",
+        "ø": "o",
+        "Ø": "o",
+    }
+)
+_VALID_LATIN_EXT_B = frozenset("ƙƘɓƁɗƊƴƳơƠưƯ")
+
+
 def _fold_ascii_lower(s: str) -> str:
-    nfkd = unicodedata.normalize("NFKD", _clean_ligatures(s))
+    nfkd = unicodedata.normalize("NFKD", _clean_ligatures(s).translate(_EXT_LATIN_FOLD))
     return "".join(ch for ch in nfkd if not unicodedata.combining(ch)).lower()
 
 
@@ -77,7 +100,7 @@ def _is_clean_phys_token(t: str) -> bool:
         oc = ord(ch)
         if ch == "\ufffd" or (0xE000 <= oc <= 0xF8FF):
             return False
-        if 0x0180 <= oc <= 0x024F and not (0x0218 <= oc <= 0x021B):
+        if 0x0180 <= oc <= 0x024F and not (0x0218 <= oc <= 0x021B) and ch not in _VALID_LATIN_EXT_B:
             return False
     return True
 
@@ -365,7 +388,19 @@ def unbox_borderless_prose_tables(regions: list[dict[str, Any]], ir: PdfPageIR) 
             continue
         bx0, by0, bx1, by1 = (float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3]))
         area_frac = ((bx1 - bx0) * (by1 - by0)) / 1_000_000.0
-        if area_frac < 0.42:
+        if area_frac < 0.20:
+            continue
+        # Detect genuine PDF dot-leader Table of Contents (e.g. "Section ...... 103 101"), immune to numeric data tables
+        reg_pdf_lines = [
+            ln
+            for ln in ir.lines
+            if (bx0 - 8.0) <= 0.5 * (ln.bbox[0] + ln.bbox[2]) <= (bx1 + 8.0)
+            and (by0 - 8.0) <= 0.5 * (ln.bbox[1] + ln.bbox[3]) <= (by1 + 8.0)
+            and ln.text.strip()
+        ]
+        dot_leader_lines = [ln for ln in reg_pdf_lines if re.search(r"(?:\.{5,}|(?:\.\s){4,})", ln.text)]
+        has_dot_leaders = len(dot_leader_lines) >= 5 and len(dot_leader_lines) >= int(len(reg_pdf_lines) * 0.35)
+        if area_frac < 0.42 and not has_dot_leaders:
             continue
         # Never unbox tables containing stroked form input boxes (`ir.rects`)!
         stroked_boxes = sum(
@@ -391,18 +426,30 @@ def unbox_borderless_prose_tables(regions: list[dict[str, Any]], ir: PdfPageIR) 
         nonempty = [c for r in rows for c in r if c]
         if not nonempty:
             continue
-        # Allow pure 2-col TOC (col 0 = prose, col 1 = monotonically non-decreasing >=3-digit page/section numbers)
+        # Allow pure 2-col TOC (dot-leader TOC OR col 0 = prose, col 1 = monotonically non-decreasing >=3-digit page numbers)
         # OR 2-col prose (<15% numeric overall), while strictly protecting data tables & tax forms
         col0_vals = [r[0] for r in rows if len(r) >= 1 and r[0]]
         col1_vals = [r[1] for r in rows if len(r) >= 2 and r[1]]
         num_frac = sum(1 for c in nonempty if _NUMERIC_CELL_UNBOX_RE.match(c)) / float(len(nonempty))
-        col1_nums = [int(c) for c in col1_vals if re.fullmatch(r"\d{3,6}", c)]
-        is_toc_2col = (
+        col1_nums = [int(c) for c in col1_vals if re.fullmatch(r"[1-9]\d{2,5}", c)]
+        is_toc_2col = has_dot_leaders or (
             len(col0_vals) >= 8
             and len(col1_vals) == len(rows)
             and len(col1_nums) >= int(len(rows) * 0.85)
             and all(col1_nums[i] <= col1_nums[i + 1] for i in range(len(col1_nums) - 1))
-            and (sum(1 for c in col0_vals if len(c.split()) >= 2 and not _NUMERIC_CELL_UNBOX_RE.match(c)) / len(col0_vals)) >= 0.70
+            and not (
+                len(rows) >= 25
+                and (sum(1 for c in col0_vals if len(c.split()) == 1) / len(col0_vals)) >= 0.75
+            )
+            and (
+                sum(
+                    1
+                    for c in col0_vals
+                    if any(ch.isalpha() for ch in c) and not _NUMERIC_CELL_UNBOX_RE.match(c)
+                )
+                / len(col0_vals)
+            )
+            >= 0.70
         )
         if num_frac >= 0.15 and not is_toc_2col:
             continue
@@ -426,6 +473,23 @@ def unbox_borderless_prose_tables(regions: list[dict[str, Any]], ir: PdfPageIR) 
         if (long_h + long_v) > 2:
             continue
         if is_toc_2col:
+            if has_dot_leaders and reg_pdf_lines:
+                reg_pdf_lines.sort(key=lambda ln: (round(ln.bbox[1] / 4.0), ln.bbox[0]))
+                pdf_toc_lines = [
+                    re.sub(r"\s*(?:\.{4,}|(?:\.\s){3,})\s*", " ", _clean_ligatures(ln.text.strip())).strip()
+                    for ln in reg_pdf_lines
+                ]
+                pdf_toc_joined = "\n".join(x for x in pdf_toc_lines if x)
+                out_t = _UNI_WORD_RE.findall(pdf_toc_joined)
+                orig_t = _UNI_WORD_RE.findall(_TAG_STRIP_RE.sub(" ", content))
+                if out_t and orig_t and (
+                    sum((Counter(t.lower() for t in out_t) & Counter(t.lower() for t in orig_t)).values())
+                    / float(len(orig_t))
+                ) >= 0.50:
+                    reg["content"] = pdf_toc_joined
+                    reg["category"] = "text"
+                    unboxed += 1
+                    continue
             lines_out = [" ".join(c for c in r if c) for r in rows]
             reg["content"] = "\n".join(lines_out)
             reg["category"] = "text"
@@ -476,8 +540,7 @@ def recover_omitted_digital_blocks(regions: list[dict[str, Any]], ir: PdfPageIR)
         return 0
     for r in regions:
         cat = str(r.get("category") or "").lower()
-        c = str(r.get("content") or "")
-        if cat in ("chart", "table") or r.get("chart_json") or "<table" in c.lower():
+        if cat == "chart" or r.get("chart_json"):
             return 0
     page_vlm = "\n".join(str(r.get("content") or "") for r in regions)
     if not page_vlm.strip() or not _script_family_compatible(page_vlm, ir):
@@ -580,7 +643,7 @@ def recover_omitted_digital_blocks(regions: list[dict[str, Any]], ir: PdfPageIR)
         if cur_p:
             paras.append(" ".join(cur_p).strip())
         text_body = "\n\n".join(p for p in paras if p).strip()
-        if not _is_clean_phys_token(text_body):
+        if not _is_clean_phys_token(text_body) or _has_broken_tounicode_prose(text_body):
             continue
         bx = [
             round(min(ln.bbox[0] for ln in blk), 2),
@@ -678,8 +741,15 @@ def verify_digital_prose_tokens(regions: list[dict[str, Any]], ir: PdfPageIR) ->
                     pt = phys_tokens[j1 + k]
                     vt_nfc = unicodedata.normalize("NFC", vt)
                     if vt_nfc != pt and _is_clean_phys_token(pt):
-                        if any(ord(c) > 127 for c in pt) and not any(ord(c) > 127 for c in vt_nfc):
-                            if len(vt_nfc) == len(pt) and vt_nfc.isupper() == pt.isupper() and vt_nfc[0].isupper() == pt[0].isupper():
+                        if (
+                            any(ord(c) > 127 for c in pt)
+                            and len(vt_nfc) == len(pt)
+                            and vt_nfc.isupper() == pt.isupper()
+                            and vt_nfc[0].isupper() == pt[0].isupper()
+                        ):
+                            n_ext_p = sum(1 for c in pt if ord(c) > 127)
+                            n_ext_v = sum(1 for c in vt_nfc if ord(c) > 127)
+                            if n_ext_p >= n_ext_v:
                                 replacements.append((s0, s1, pt))
             elif tag == "replace" and (i2 - i1) == 1 and (j2 - j1) == 1:
                 s0, s1, vt = vlm_matches[i1]
@@ -712,10 +782,19 @@ def verify_digital_prose_tokens(regions: list[dict[str, Any]], ir: PdfPageIR) ->
                     elif ed == 2 and left_eq and right_eq and len(vt) >= 6 and len(pt) >= 6:
                         do_fix = True
                 elif (not page_alpha_cmap_dirty) and (not has_d_v) and (not has_d_p) and left_eq and right_eq:
-                    if _is_nonlatin_eu_token(pt) and len(pt) >= 3 and len(vt) >= 3:
-                        vt_mixed = any("a" <= c.lower() <= "z" for c in vt) and any(ord(c) >= 0x0370 for c in vt)
+                    vt_mixed_script = any("a" <= c.lower() <= "z" for c in vt) and any(ord(c) >= 0x0370 for c in vt)
+                    pt_mixed_script = any("a" <= c.lower() <= "z" for c in pt) and any(ord(c) >= 0x0370 for c in pt)
+                    if (
+                        vt_mixed_script
+                        and (not pt_mixed_script)
+                        and len(pt) >= 3
+                        and len(vt) >= 3
+                        and abs(len(vt) - len(pt)) <= 2
+                    ):
+                        do_fix = True
+                    elif _is_nonlatin_eu_token(pt) and len(pt) >= 3 and len(vt) >= 3:
                         ed = _edit_dist_max(vf, pf, max_d=3)
-                        if vt_mixed or ed <= 2 or (len(pt) >= 7 and ed <= 3):
+                        if ed <= 2 or (len(pt) >= 7 and ed <= 3):
                             do_fix = True
                     elif len(vt) >= 4 and len(pt) >= 4:
                         if all(ch.isalpha() or ch in "-'" for ch in vt) and all(ch.isalpha() or ch in "-'" for ch in pt):
@@ -737,6 +816,58 @@ def verify_digital_prose_tokens(regions: list[dict[str, Any]], ir: PdfPageIR) ->
             reg["content"] = out
             repaired += len(replacements)
 
+    # Pass 2: Repair remaining mixed-script OCR hallucinations (ASCII Latin + Greek/Cyrillic inside 1 alphabetic word)
+    # against unique single-script PDFium words on the same page.
+    if not page_alpha_cmap_dirty:
+        page_clean_words = {
+            _clean_ligatures(tok)
+            for ln in ir.lines
+            for tok in _SPAN_TOKEN_RE.findall(_clean_ligatures(ln.text))
+            if len(tok) >= 4
+            and _is_clean_phys_token(tok)
+            and not (any("a" <= c.lower() <= "z" for c in tok) and any(ord(c) >= 0x0370 for c in tok))
+        }
+        for reg in regions:
+            cat = str(reg.get("category") or "text").lower()
+            if cat in ("table", "chart", "image", "header_image", "footer_image", "seal", "display_formula", "inline_formula"):
+                continue
+            content = str(reg.get("content") or "")
+            if not content or "<table" in content.lower() or _LATEX_SKIP_RE.search(content):
+                continue
+            mix_reps: list[tuple[int, int, str]] = []
+            for m in _SPAN_TOKEN_RE.finditer(content):
+                vt = m.group(0)
+                if len(vt) < 4 or not vt.isalpha():
+                    continue
+                if not (any("a" <= c.lower() <= "z" for c in vt) and any(ord(c) >= 0x0370 for c in vt)):
+                    continue
+                exact_cands = [
+                    pt
+                    for pt in page_clean_words
+                    if len(pt) == len(vt)
+                    and pt[0].isupper() == vt[0].isupper()
+                    and sum(1 for a, b in zip(pt.lower(), vt.lower(), strict=False) if a != b) <= 3
+                    and (pt[:3].lower() == vt[:3].lower() or pt[-3:].lower() == vt[-3:].lower())
+                ]
+                if len(exact_cands) == 1:
+                    mix_reps.append((m.start(), m.end(), exact_cands[0]))
+                else:
+                    cands = [
+                        pt
+                        for pt in page_clean_words
+                        if abs(len(pt) - len(vt)) <= 1
+                        and pt[0].isupper() == vt[0].isupper()
+                        and (pt[:3].lower() == vt[:3].lower() or pt[-3:].lower() == vt[-3:].lower())
+                    ]
+                    if len(cands) == 1:
+                        mix_reps.append((m.start(), m.end(), cands[0]))
+            if mix_reps:
+                out = content
+                for s0, s1, pt in reversed(mix_reps):
+                    out = out[:s0] + pt + out[s1:]
+                reg["content"] = out
+                repaired += len(mix_reps)
+
     return repaired
 
 
@@ -748,43 +879,100 @@ _SUP_LET_MAP = {
 }
 _SUP_NUM_LET_RE = re.compile(r"\s*([⁰¹²³⁴⁵⁶⁷⁸⁹]+(?:,[⁰¹²³⁴⁵⁶⁷⁸⁹]+)*)([ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻ])")
 _SUP_NUM_ONLY_RE = re.compile(r"\s*([⁰¹²³⁴⁵⁶⁷⁸⁹]+(?:,[⁰¹²³⁴⁵⁶⁷⁸⁹]+)*)(?=[,.;:\s]|$)")
+_LEAD_SUP_EMPH_RE = re.compile(r"(^|\n)([⁰¹²³⁴⁵⁶⁷⁸⁹]+)(\*[A-Za-z])")
 
 
-def ground_superscript_icon_hallucinations_a2(regions: list[dict[str, Any]], ir: PdfPageIR) -> int:
-    """100% Apache-2.0 ISO-32000 Superscript Icon-Hallucination Grounder (`pypdfium2` `ir.words`, zero fitz).
+def separate_leading_superscript_italics_a2(regions: list[dict[str, Any]]) -> int:
+    """Insert space between leading Unicode superscript marker and italic affiliation (`¹*Text` -> `¹ *Text`)."""
+    changed = 0
+    for reg in regions:
+        cat = str(reg.get("category") or "").lower()
+        if cat in ("table", "chart", "image", "header_image", "footer_image", "display_formula"):
+            continue
+        c = str(reg.get("content") or "")
+        if not c or "<table" in c.lower():
+            continue
+        c2, n_sp = _LEAD_SUP_EMPH_RE.subn(r"\1\2 \3", c)
+        if n_sp > 0 and c2 != c:
+            reg["content"] = c2
+            changed += n_sp
+    return changed
 
-    When visual badge icons (e.g. ORCID/envelope circles) adjacent to author numeric superscripts cause a VLM
-    to hallucinate a trailing superscript letter (`¹ᵇ`, `²ᵇ`), strip the non-PDF letter and emit clean
-    `<sup>digits</sup>` ONLY when the born-digital PDF contains pure numeric small-font superscripts and ZERO
-    matching superscripts ending in that letter.
-    """
-    if not ir.is_digital_pdf or not ir.words:
-        return 0
-    all_txt = "\n".join(str(r.get("content") or "") for r in regions if str(r.get("category") or "").lower() != "chart")
-    hits = _SUP_NUM_LET_RE.findall(all_txt)
-    if len(hits) < 2:
-        return 0
 
-    sup_sz_lim = max(8.5, 0.78 * ir.median_font_size) if ir.median_font_size > 0.0 else 8.5
+def _collect_ir_numeric_sups(ir: PdfPageIR) -> tuple[set[str], set[str]]:
+    """Extract pure numeric small-font superscripts from BOTH char runs (`ln.chars`) and word boxes."""
     num_sups: set[str] = set()
     end_lets: set[str] = set()
-    for w in ir.words:
-        t = w.text.strip()
-        if not t or (w.font_size > 0.0 and w.font_size > sup_sz_lim):
-            continue
+    med_fs = max(6.0, float(ir.median_font_size or 10.0))
+    sup_lim = max(8.5, 0.78 * med_fs)
+
+    def _record_sup_token(t: str) -> None:
+        t = t.strip()
+        if not t:
+            return
         if re.fullmatch(r"\d+(?:,\d+)*", t):
             num_sups.add(t)
+            for part in t.split(","):
+                if part:
+                    num_sups.add(part)
         m_end = re.fullmatch(r"\d+(?:,\d+)*([a-z])", t, re.IGNORECASE)
         if m_end:
             end_lets.add(m_end.group(1).lower())
+
+    for ln in ir.lines:
+        if ln.chars:
+            run: list[str] = []
+            for ch in ln.chars:
+                is_sup = ch.font_size > 0.0 and ch.font_size <= sup_lim
+                if is_sup and not ch.ch.isspace():
+                    run.append(ch.ch)
+                else:
+                    if run:
+                        _record_sup_token("".join(run))
+                        run = []
+            if run:
+                _record_sup_token("".join(run))
+        for w in ln.words:
+            if w.font_size > 0.0 and w.font_size <= sup_lim:
+                _record_sup_token(w.text)
+    if not num_sups and ir.words:
+        for w in ir.words:
+            if w.font_size <= 0.0 or w.font_size <= sup_lim:
+                _record_sup_token(w.text)
+    return num_sups, end_lets
+
+
+def ground_superscript_icon_hallucinations_a2(regions: list[dict[str, Any]], ir: PdfPageIR) -> int:
+    """100% Apache-2.0 ISO-32000 Superscript Icon-Hallucination Grounder (`pypdfium2`, zero fitz).
+
+    1. Separates glued leading Unicode superscript markers before italic affiliation lines (`¹*Text` -> `¹ *Text`).
+    2. When visual badge icons adjacent to numeric superscripts cause a VLM to hallucinate a trailing superscript
+       letter (`¹ᵇ`, `²ᵇ`), strips the non-PDF letter and emits clean `<sup>digits</sup>` ONLY when the born-digital
+       PDF char/word stream contains matching small-font numeric superscripts and ZERO superscripts ending in that letter.
+    """
+    if not ir.is_digital_pdf:
+        return 0
+    fixed = separate_leading_superscript_italics_a2(regions)
+
+    all_txt = "\n".join(str(r.get("content") or "") for r in regions if str(r.get("category") or "").lower() != "chart")
+    hits = _SUP_NUM_LET_RE.findall(all_txt)
+    if len(hits) < 2:
+        return fixed
+
+    num_sups, end_lets = _collect_ir_numeric_sups(ir)
     if not num_sups:
-        return 0
+        return fixed
 
-    bad_lets = {_SUP_LET_MAP.get(lt, "") for _, lt in hits}
-    if any((not lt) or (lt in end_lets) for lt in bad_lets):
-        return 0
+    bad_lets: set[str] = set()
+    for nums, let in hits:
+        ascii_l = _SUP_LET_MAP.get(let, "")
+        ascii_n = nums.translate(_SUP_DIG_MAP)
+        parts = [p for p in ascii_n.split(",") if p]
+        if ascii_l and ascii_l not in end_lets and (ascii_n in num_sups or any(p in num_sups for p in parts)):
+            bad_lets.add(let)
+    if not bad_lets:
+        return fixed
 
-    fixed = 0
     for reg in regions:
         cat = str(reg.get("category") or "").lower()
         if cat in ("chart", "table", "image"):
@@ -795,16 +983,24 @@ def ground_superscript_icon_hallucinations_a2(regions: list[dict[str, Any]], ir:
 
         def _repl_let(m: re.Match[str]) -> str:
             nonlocal fixed
-            digs = m.group(1).translate(_SUP_DIG_MAP)
+            nums, let = m.group(1), m.group(2)
+            digs = nums.translate(_SUP_DIG_MAP)
             parts = [p for p in digs.split(",") if p]
-            if any(p in num_sups for p in parts) or digs in num_sups:
+            if let in bad_lets and (digs in num_sups or any(p in num_sups for p in parts)):
                 fixed += 1
                 return f"<sup>{digs}</sup>"
             return m.group(0)
 
         c2 = _SUP_NUM_LET_RE.sub(_repl_let, c)
         if c2 != c:
-            c2 = _SUP_NUM_ONLY_RE.sub(lambda m: f"<sup>{m.group(1).translate(_SUP_DIG_MAP)}</sup>", c2)
+            def _repl_only(m: re.Match[str]) -> str:
+                digs = m.group(1).translate(_SUP_DIG_MAP)
+                parts = [p for p in digs.split(",") if p]
+                if digs in num_sups or any(p in num_sups for p in parts):
+                    return f"<sup>{digs}</sup>"
+                return m.group(0)
+
+            c2 = _SUP_NUM_ONLY_RE.sub(_repl_only, c2)
             reg["content"] = c2
     return fixed
 
@@ -874,7 +1070,7 @@ def _ns_is_clean_pdf_tok(s: str) -> bool:
 
 
 def _ns_strip_accents_lower(s: str) -> str:
-    nfd = unicodedata.normalize("NFKD", s.translate(_NS_COSMETIC_TRANS))
+    nfd = unicodedata.normalize("NFKD", s.translate(_NS_COSMETIC_TRANS).translate(_EXT_LATIN_FOLD))
     return "".join(c for c in nfd if not unicodedata.combining(c)).lower()
 
 
@@ -944,6 +1140,8 @@ def _ns_is_broken_ligature_pair(v: str, p: str) -> bool:
 def _ns_should_snap_1to1(v: str, p: str, strict_anchored: bool) -> bool:
     if not v or not p or v == p:
         return False
+    if any(ch in v for ch in "~<>"):
+        return False
     if not _ns_is_clean_pdf_tok(p):
         return False
     if not any(ch.isalnum() for ch in v) or not any(ch.isalnum() for ch in p):
@@ -952,6 +1150,17 @@ def _ns_should_snap_1to1(v: str, p: str, strict_anchored: bool) -> bool:
     if not p_core:
         p_core = p
     if not _ns_is_clean_pdf_tok(p_core) or v == p_core:
+        return False
+    # Reject broken PDF double-initial artifacts (e.g. `bBoard`) or mixed-case ToUnicode shift
+    if len(p_core) >= 2 and p_core[0].islower() and p_core[1].isupper() and not (len(v) >= 2 and v[0].islower() and v[1].isupper()):
+        return False
+    # Reject broken-ligature ASCII punctuation injected inside an alphabetic word (e.g. `ofers` -> `o!ers`)
+    if all(ch.isalpha() or ch in "-'" for ch in v) and any(
+        ch in "!?@#$%^&*_|\\/=+<>" for ch in p_core
+    ):
+        return False
+    # Reject broken `ff`/`fi`/`fl` ligature drops truncating an alphabetic word ending in `f` (`cooling-of` -> `cooling-o`)
+    if all(ch.isalpha() or ch in "-'" for ch in v) and v.lower().endswith("f") and p_core.lower() == v.lower()[:-1]:
         return False
     if v.translate(_NS_COSMETIC_TRANS) == p_core.translate(_NS_COSMETIC_TRANS):
         return False
@@ -1007,7 +1216,7 @@ def ground_digital_prose_neuro_symbolic_a2(regions: list[dict[str, Any]], ir: Pd
     if _ns_has_full_page_scan(ir, thresh=0.85):
         return 0
     sample_txt = " ".join(w.text for w in ir.words[:400])
-    if "\ufffd" in sample_txt:
+    if "\ufffd" in sample_txt or _has_broken_tounicode_prose(sample_txt):
         return 0
     pua = sum(1 for ch in sample_txt if 0xE000 <= ord(ch) <= 0xF8FF)
     if pua / max(1, len(sample_txt)) > 0.01:
@@ -1077,6 +1286,8 @@ def ground_digital_prose_neuro_symbolic_a2(regions: list[dict[str, Any]], ir: Pd
             if tag == "equal":
                 for k in range(i2 - i1):
                     p_idx, pref, v_core, suf = v_meta[i1 + k]
+                    if any(ch in pieces[p_idx] for ch in "~<>"):
+                        continue
                     p_core = p_cores[j1 + k]
                     if (
                         v_core != p_core
@@ -1096,12 +1307,16 @@ def ground_digital_prose_neuro_symbolic_a2(regions: list[dict[str, Any]], ir: Pd
             if vn == pn and vn <= 4:
                 for k in range(vn):
                     p_idx, pref, v_core, suf = v_meta[i1 + k]
+                    if any(ch in pieces[p_idx] for ch in "~<>"):
+                        continue
                     p_core = p_cores[j1 + k]
                     if _ns_should_snap_1to1(v_core, p_core, strict_anchored):
                         out_pieces[p_idx] = f"{pref}{p_core}{suf}"
                         changed += 1
             elif strict_anchored and vn == 1 and pn == 2:
-                v_core = v_meta[i1][2]
+                p_idx, pref, v_core, suf = v_meta[i1]
+                if any(ch in pieces[p_idx] for ch in "~<>"):
+                    continue
                 p1, p2 = p_cores[j1], p_cores[j1 + 1]
                 y1_p, h1_p, y2_p = pdf_toks[j1][1], max(6.0, pdf_toks[j1][2]), pdf_toks[j1 + 1][1]
                 if (
@@ -1116,7 +1331,6 @@ def ground_digital_prose_neuro_symbolic_a2(regions: list[dict[str, Any]], ir: Pd
                     and len(p2) >= 2
                     and _ns_strip_accents_lower(v_core) == _ns_strip_accents_lower(p1 + p2)
                 ):
-                    p_idx, pref, _, suf = v_meta[i1]
                     out_pieces[p_idx] = f"{pref}{p1} {p2}{suf}"
                     changed += 1
 
@@ -1133,27 +1347,126 @@ def _is_clean_nonlatin_script_char(ch: str) -> bool:
         (0x0370 <= cp <= 0x03FF)  # Greek
         or (0x0400 <= cp <= 0x04FF)  # Cyrillic
         or (0x0530 <= cp <= 0x058F)  # Armenian
-        or (0x0900 <= cp <= 0x0D7F)  # Indic Unicode
+        or (0x0900 <= cp <= 0x09FF)  # Devanagari, Bengali
+        or (0x0A80 <= cp <= 0x0D7F)  # Gujarati, Oriya, Tamil, Telugu, Kannada, Malayalam (excludes legacy Gurmukhi visual-order sihari)
         or (0x0E00 <= cp <= 0x109F)  # Thai, Lao, Tibetan, Myanmar
         or (0x10A0 <= cp <= 0x10FF)  # Georgian
         or (0x1780 <= cp <= 0x17FF)  # Khmer
     )
 
 
+_CHEM_HYPHEN_RE = re.compile(r"([A-Za-z0-9]+-)\s+\$([A-Za-z]{1,4})_\{?([A-Za-z0-9]{1,3})\}?\$")
+_ISO_SUP_RE = re.compile(r"\$\^\{?(\d{1,3})\}?\$([A-Z][a-z]?)")
+_ISO_SUP_IN_RE = re.compile(r"\$\^\{?(\d{1,3})\}?([A-Z][a-z]?)\$")
+_NAKED_SUB_RE = re.compile(r"([A-Za-z])\s*\$_\{?(\d{1,3})\}?\$")
+_SIMPLE_MULTI_CHEM_RE = re.compile(r"\$((?:[A-Z][a-z]?(?:_\{?\d{1,2}\}?)?){2,6})\$")
+_SIMPLE_SUBSUP_RE = re.compile(
+    r"\$([A-Za-z][A-Za-z0-9]{0,7})(?:_\{?([A-Za-z0-9+-]{1,4})\}?|\^\{?([A-Za-z0-9+-]{1,4})\}?)\$"
+)
+_WEIRD_INLINE_SYM_RE = re.compile(r"[=<>!\\\[\]{}^]|(?<=[A-Za-z])[0-9](?=[A-Za-z])")
+_MIXED_CID_NONLATIN_RE = re.compile(
+    r"(?:[\u0370-\u17FF][A-Za-z0-9()!:;\\\[\]{}<>=]|"
+    r"[A-Za-z0-9()!:;\\\[\]{}<>=][\u0370-\u17FF])"
+)
+
+
+def _has_broken_tounicode_prose(text: str) -> bool:
+    """Detect legacy CID / Caesar-shifted broken ToUnicode streams."""
+    toks = [t for t in text.split() if len(t) >= 2]
+    if len(toks) < 4:
+        return False
+    bad = 0
+    for t in toks:
+        core = t.strip(".,;:\"'()[]{}!?-")
+        if not core:
+            continue
+        if _MIXED_CID_NONLATIN_RE.search(core):
+            bad += 1
+            continue
+        if any(ch.isalpha() for ch in core) and _WEIRD_INLINE_SYM_RE.search(core):
+            bad += 1
+            continue
+        if len(core) >= 5 and core.isalpha() and core.isascii():
+            inner_caps = sum(1 for k in range(1, len(core)) if core[k].isupper() and core[k - 1].islower())
+            if inner_caps >= 1 and any(c.islower() for c in core) and not core.isupper():
+                if inner_caps >= 2 or core[-1].isupper():
+                    bad += 1
+    return (bad / len(toks)) >= 0.06 or bad >= 3
+
+
+def normalize_inline_chem_prose(regions: list[dict[str, Any]]) -> int:
+    """Clean spurious inline LaTeX chemical/isotope/unit tags (`$CO_2$` -> `CO2`) while preserving `$$...$$` display math."""
+    fixed = 0
+    for reg in regions:
+        cat = str(reg.get("category") or "").lower()
+        if cat in ("display_formula", "inline_formula", "algorithm", "chart", "image"):
+            continue
+        text = str(reg.get("content") or "")
+        if "$" not in text or "<table" in text.lower():
+            continue
+        orig = text
+        blocks: list[str] = []
+
+        def _hide(m: re.Match[str], _blks: list[str] = blocks) -> str:
+            _blks.append(m.group(0))
+            return f"\x00BLK{len(_blks) - 1}\x00"
+
+        t = re.sub(r"\$\$.*?\$\$", _hide, text, flags=re.S)
+        t = _CHEM_HYPHEN_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}", t)
+        t = _ISO_SUP_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}", t)
+        t = _ISO_SUP_IN_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}", t)
+        for _ in range(4):
+            t2 = _NAKED_SUB_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}", t)
+            if t2 == t:
+                break
+            t = t2
+
+        def _unchem(m: re.Match[str]) -> str:
+            inner = m.group(1)
+            return re.sub(r"_\{?(\d{1,2})\}?", r"\1", inner) if "_" in inner else m.group(0)
+
+        t = _SIMPLE_MULTI_CHEM_RE.sub(_unchem, t)
+
+        def _unsub(m: re.Match[str]) -> str:
+            base, sub, sup = m.group(1), m.group(2), m.group(3)
+            idx = sub if sub is not None else sup
+            if len(base) >= 2 and idx.isdigit():
+                return f"{base}{idx}"
+            if base in ("d", "H", "C", "N", "O", "F", "P", "S", "K", "m", "s", "g", "L") and idx.isdigit():
+                return f"{base}{idx}"
+            return m.group(0)
+
+        t = _SIMPLE_SUBSUP_RE.sub(_unsub, t)
+        t = re.sub(r"([,(;]\s) +([A-Za-z0-9])", r"\1\2", t)
+        for i, b in enumerate(blocks):
+            t = t.replace(f"\x00BLK{i}\x00", b)
+        if t != orig:
+            reg["content"] = t
+            fixed += 1
+    return fixed
+
+
 def ground_clean_nonlatin_regions_a2(regions: list[dict[str, Any]], ir: PdfPageIR) -> int:
-    """100% Apache-2.0 ISO-32000 Unicode grounding for clean non-Latin born-digital PDF regions (`pypdfium2`, zero fitz)."""
+    """100% Apache-2.0 ISO-32000 Unicode grounding for clean non-Latin born-digital PDF regions (`pypdfium2` bounded `ir.words`)."""
     if not ir.is_digital_pdf or ir.is_garbled_text or not ir.tounicode_clean or not ir.lines:
         return 0
     if _ns_has_full_page_scan(ir, thresh=0.85):
         return 0
-    full_txt = " ".join(ln.text for ln in ir.lines)
-    if "\ufffd" in full_txt or any(0xE000 <= ord(c) <= 0xF8FF for c in full_txt):
+    full_txt = " ".join(ln.text.strip() for ln in ir.lines if ln.text.strip())
+    if (
+        len(full_txt) < 60
+        or "\ufffd" in full_txt
+        or any(0xE000 <= ord(c) <= 0xF8FF for c in full_txt)
+        or _has_broken_tounicode_prose(full_txt)
+    ):
         return 0
     alphas = [c for c in full_txt if c.isalpha()]
     if len(alphas) < 40:
         return 0
     # Exclude RTL scripts (Arabic/Hebrew visual order can differ from logical order in PDF streams)
-    rtl_cnt = sum(1 for c in alphas if 0x0590 <= ord(c) <= 0x06FF or 0x0750 <= ord(c) <= 0x077F)
+    rtl_cnt = sum(
+        1 for c in alphas if (0x0590 <= ord(c) <= 0x06FF) or (0x0750 <= ord(c) <= 0x077F) or (0x08A0 <= ord(c) <= 0x08FF)
+    )
     if (rtl_cnt / float(len(alphas))) >= 0.25:
         return 0
     nl_share = sum(1 for c in alphas if _is_clean_nonlatin_script_char(c)) / float(len(alphas))
@@ -1168,36 +1481,62 @@ def ground_clean_nonlatin_regions_a2(regions: list[dict[str, Any]], ir: PdfPageI
         bb = reg.get("bbox")
         if not (isinstance(bb, (list, tuple)) and len(bb) == 4):
             continue
-        x0, y0, x1, y1 = (float(bb[0]) - 6.0, float(bb[1]) - 6.0, float(bb[2]) + 6.0, float(bb[3]) + 6.0)
-        rlines = [
-            ln
-            for ln in ir.lines
-            if x0 <= 0.5 * (ln.bbox[0] + ln.bbox[2]) <= x1
-            and y0 <= 0.5 * (ln.bbox[1] + ln.bbox[3]) <= y1
-            and ln.text.strip()
-        ]
-        if not rlines:
-            continue
-        rlines.sort(key=lambda ln: (round(ln.bbox[1] / 5.0), ln.bbox[0]))
-        ptxt = " ".join(" ".join(ln.text.split()) for ln in rlines).strip()
-        if len(ptxt) < 10:
+        rb = (float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3]))
+        # Build physical text strictly from horizontally-bounded `ir.words` inside `rb` (NEVER cross-column `ir.lines`!)
+        if ir.words:
+            reg_words = [
+                w
+                for w in ir.words
+                if (rb[0] - 2.0) <= 0.5 * (w.bbox[0] + w.bbox[2]) <= (rb[2] + 2.0)
+                and (rb[1] - 2.0) <= 0.5 * (w.bbox[1] + w.bbox[3]) <= (rb[3] + 2.0)
+                and w.bbox[0] >= (rb[0] - 10.0)
+                and w.bbox[2] <= (rb[2] + 10.0)
+                and w.text.strip()
+            ]
+            if not reg_words:
+                continue
+            reg_words.sort(key=lambda w: (round(0.5 * (w.bbox[1] + w.bbox[3]) / 6.0), w.bbox[0]))
+            ptxt = " ".join(w.text.strip() for w in reg_words).strip()
+        else:
+            rlines = [
+                ln
+                for ln in ir.lines
+                if (rb[0] - 1.5) <= 0.5 * (ln.bbox[0] + ln.bbox[2]) <= (rb[2] + 1.5)
+                and (rb[1] - 1.5) <= 0.5 * (ln.bbox[1] + ln.bbox[3]) <= (rb[3] + 1.5)
+                and ln.bbox[0] >= (rb[0] - 10.0)
+                and ln.bbox[2] <= (rb[2] + 10.0)
+                and ln.text.strip()
+            ]
+            if not rlines:
+                continue
+            rlines.sort(key=lambda ln: (round(ln.bbox[1] / 6.0), ln.bbox[0]))
+            ptxt = " ".join(" ".join(ln.text.split()) for ln in rlines).strip()
+        if len(ptxt) < 10 or _has_broken_tounicode_prose(ptxt):
             continue
         p_alphas = [c for c in ptxt if c.isalpha()]
-        if len(p_alphas) < 8:
-            continue
-        if (sum(1 for c in p_alphas if _is_clean_nonlatin_script_char(c)) / float(len(p_alphas))) < 0.40:
+        if len(p_alphas) < 8 or (sum(1 for c in p_alphas if _is_clean_nonlatin_script_char(c)) / float(len(p_alphas))) < 0.40:
             continue
         vtxt = str(reg.get("content") or "")
-        if "<table" in vtxt.lower():
+        if "<table" in vtxt.lower() or "$$" in vtxt:
             continue
         m_hdr = re.match(r"^(#{1,6}\s+)", vtxt)
         hdr = m_hdr.group(1) if m_hdr else ""
         v_body = vtxt[len(hdr) :].strip()
-        # Require at least basic length sanity so we never overwrite a small region with a whole-column dump
+        if not v_body:
+            continue
+        # Only replace when VLM actually corrupted the non-Latin script (never overwrite already-clean Cyrillic/Indic!)
+        v_alphas = [c for c in v_body if c.isalpha()]
+        v_nl_share = (
+            sum(1 for c in v_alphas if _is_clean_nonlatin_script_char(c)) / len(v_alphas)
+            if v_alphas
+            else 0.0
+        )
+        sim = difflib.SequenceMatcher(None, v_body, ptxt).ratio()
+        if v_nl_share >= 0.60 and sim >= 0.55:
+            continue
         if len(v_body) >= 8 and not (0.45 <= (len(ptxt) / max(1, len(v_body))) <= 2.2):
             continue
-        sim = difflib.SequenceMatcher(None, v_body, ptxt).ratio()
-        if sim < 0.92:
+        if sim < 0.90:
             reg["content"] = hdr + ptxt
             fixed += 1
     return fixed

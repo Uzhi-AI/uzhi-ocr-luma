@@ -224,6 +224,13 @@ def _prune_value_dict(node: Any) -> tuple[Any, int]:
 
     changed = 0
     items = list(node.items())
+    # Reject degenerate autoregressive `[unnamed data series #0]` constant-value loops (`>= 10` items)
+    if len(items) >= 10:
+        unnamed_cnt = sum(1 for k, v in items if not isinstance(v, (dict, list)) and str(k).strip().lower().startswith("[unnamed data series"))
+        if unnamed_cnt >= max(10, int(0.80 * len(items))):
+            vals_u = {str(v).strip() for _, v in items if not isinstance(v, (dict, list))}
+            if len(vals_u) <= 2:
+                return {}, len(items)
     # Strip empty-key spam when >= 4 empty keys exist
     n_empty = sum(1 for k, _ in items if str(k).strip() == "")
     if n_empty >= 4:
@@ -675,16 +682,23 @@ def _apply_axis_pct_hygiene(
     c_words: list[PdfWord],
     y_left: _AxisFit | None,
     y_right: _AxisFit | None,
+    x_axis: _AxisFit | None = None,
 ) -> int:
     vals = chart_obj.get("values")
     if not isinstance(vals, dict) or not vals:
         return 0
     fixed = 0
-    # Global check: zero `%` anywhere in chart words & title/y_title
+    # Global check: zero `%` anywhere in chart words & title/x_title/y_title
     joined_w = " ".join(w.text for w in c_words)
     plain_n = sum(1 for w in c_words if _PLAIN_NUM_RE.match(w.text.strip()))
     pct_n = sum(1 for w in c_words if _PCT_NUM_RE.match(w.text.strip()))
-    title_low = (str(chart_obj.get("title") or "") + " " + str(chart_obj.get("y_title") or "")).lower()
+    title_low = (
+        str(chart_obj.get("title") or "")
+        + " "
+        + str(chart_obj.get("x_title") or "")
+        + " "
+        + str(chart_obj.get("y_title") or "")
+    ).lower()
 
     if plain_n >= 4 and pct_n == 0 and "%" not in joined_w and "percent" not in joined_w.lower() and "%" not in title_low and "percent" not in title_low:
         for v in vals.values():
@@ -697,6 +711,39 @@ def _apply_axis_pct_hygiene(
             if n_p >= 3 and n_p >= 0.7 * max(1, len(vals)):
                 fixed += _strip_pct_in_series(vals)
         return fixed
+
+    # Single non-% axis with explicit non-percentage unit (currency/magnitude) in chart text:
+    # strip spurious `%` from series whose `%` strings are NOT printed in PDF words (preserves printed `%` callout columns!)
+    single_ax = (
+        x_axis
+        if (y_left is None and y_right is None and x_axis is not None)
+        else (y_left if (y_left is not None and y_right is None) else None)
+    )
+    if (
+        single_ax is not None
+        and not single_ax.is_percent
+        and "%" not in title_low
+        and "percent" not in title_low
+        and "share" not in title_low
+        and re.search(
+            r"\b(usd|eur|gbp|billion|million|thousand|trillion|tonnes|twh|gwh|mwh|gw|mw)\b|[$€£¥]",
+            joined_w.lower() + " " + title_low,
+        )
+    ):
+        printed_pcts = {w.text.strip() for w in c_words if _PCT_NUM_RE.match(w.text.strip())}
+        for sname, smap in vals.items():
+            if not isinstance(smap, dict) or not all(not isinstance(sv, dict) for sv in smap.values()):
+                continue
+            sl = str(sname).lower()
+            if "%" in sl or "percent" in sl or "share" in sl or "ratio" in sl or "over previous" in sl:
+                continue
+            vs_str = [str(sv).strip() for sv in smap.values() if str(sv).strip()]
+            n_p = sum(1 for sv in vs_str if _PCT_NUM_RE.match(sv))
+            n_printed = sum(1 for sv in vs_str if sv in printed_pcts)
+            if n_p >= 3 and n_p >= 0.7 * max(1, len(vs_str)) and n_printed < 0.4 * max(1, len(vs_str)):
+                fixed += _strip_pct_in_series(smap)
+        if fixed > 0:
+            return fixed
 
     # Dual-axis per-series hygiene: if one axis is non-% and the other is %, OR chart has zero `%`
     # tick words while an explicit `(right)` series mentions `%`/`percentage`, strip `%` from `(left)` series
@@ -900,6 +947,16 @@ def _extract_vector_candidates(
         for r in pl_rects:
             if not dedup or abs(r.x0 - dedup[-1].x0) > 1.5 or abs(r.y0 - dedup[-1].y0) > 1.5:
                 dedup.append(r)
+        # Exclude tiny legend swatches or off-span ornaments when a clear majority of bars lie in-plot
+        if len(dedup) >= 4:
+            med_w = float(np.median([r.width for r in dedup]))
+            if med_w >= 5.0:
+                dedup = [r for r in dedup if r.width >= 0.50 * med_w]
+            in_span = [
+                r for r in dedup if (yax.min_coord - 8.0) <= min(r.y0, r.y1) and max(r.y0, r.y1) <= (yax.max_coord + 8.0)
+            ]
+            if len(in_span) >= max(3, int(len(dedup) * 0.65)):
+                dedup = in_span
         if not (3 <= len(dedup) <= 85):
             return
         srects = sorted(dedup, key=lambda r: 0.5 * (r.x0 + r.x1))
@@ -1056,6 +1113,17 @@ def _extract_vector_candidates(
             for r in pl_rects:
                 if not dedup_h or abs(r.y0 - dedup_h[-1].y0) > 1.2 or abs(r.x0 - dedup_h[-1].x0) > 1.5:
                     dedup_h.append(r)
+            # Exclude tiny legend swatches / off-axis ornaments when a clear majority of bars lie on one side of x_axis
+            if len(dedup_h) >= 4:
+                med_hh = float(np.median([r.height for r in dedup_h]))
+                if med_hh >= 6.0:
+                    dedup_h = [r for r in dedup_h if r.height >= 0.55 * med_hh]
+                above_ax = [r for r in dedup_h if r.y1 <= x_axis.anchor_orth + 6.0]
+                below_ax = [r for r in dedup_h if r.y0 >= x_axis.anchor_orth - 6.0]
+                if len(above_ax) >= max(3, int(len(dedup_h) * 0.65)) and len(above_ax) < len(dedup_h):
+                    dedup_h = above_ax
+                elif len(below_ax) >= max(3, int(len(dedup_h) * 0.65)) and len(below_ax) < len(dedup_h):
+                    dedup_h = below_ax
             if not (3 <= len(dedup_h) <= 85):
                 return
             srects = sorted(dedup_h, key=lambda r: 0.5 * (r.y0 + r.y1))
@@ -1191,6 +1259,44 @@ def _extract_vector_candidates(
                                 )
                             )
 
+        # 2c. Horizontal Marker / Arrowhead / Dot-Plot Clusters against X-axis (e.g. dumbbell & evolution charts!)
+        for ck, mpts in markers_by_col.items():
+            in_plot = [p for p in mpts if (x_axis.min_coord - 18.0) <= p[0] <= (x_axis.max_coord + 18.0)]
+            in_plot.sort(key=lambda p: p[1])
+            dedup_hm: list[tuple[float, float]] = []
+            for p in in_plot:
+                if not dedup_hm or abs(p[1] - dedup_hm[-1][1]) > 2.5:
+                    dedup_hm.append(p)
+            if 3 <= len(dedup_hm) <= 85:
+                cys = tuple(p[1] for p in dedup_hm)
+                vals = tuple(x_axis.val_at(p[0]) for p in dedup_hm)
+                gk_hm = ("hmarker", ck, len(cys), round(cys[0], 1), round(cys[-1], 1), round(dedup_hm[0][0], 1))
+                cands.append(_VectorCandidate("hmarker", ck, cys, vals, x_axis, geom_key=gk_hm))
+        all_hm = [
+            p
+            for pts in markers_by_col.values()
+            for p in pts
+            if (x_axis.min_coord - 18.0) <= p[0] <= (x_axis.max_coord + 18.0)
+        ]
+        if 3 <= len(all_hm) <= 85:
+            all_hm.sort(key=lambda p: p[1])
+            dedup_all_hm: list[tuple[float, float]] = []
+            for p in all_hm:
+                if not dedup_all_hm or abs(p[1] - dedup_all_hm[-1][1]) > 2.5:
+                    dedup_all_hm.append(p)
+            if len(dedup_all_hm) == len(all_hm) and len(dedup_all_hm) > max((len(v) for v in markers_by_col.values()), default=0):
+                cys = tuple(p[1] for p in dedup_all_hm)
+                cands.append(
+                    _VectorCandidate(
+                        "hmarker",
+                        (0, 0, 0),
+                        cys,
+                        tuple(x_axis.val_at(p[0]) for p in dedup_all_hm),
+                        x_axis,
+                        geom_key=("hmarker_all", len(cys), round(cys[0], 1), round(cys[-1], 1)),
+                    )
+                )
+
     # 3. Native + Stitched Stroked Polylines against every Y-axis
     if y_axes:
         stitched = _stitch_stroked_polylines(ir.polylines, rb)
@@ -1217,10 +1323,10 @@ def _extract_vector_candidates(
                 if all(lo <= v <= hi for v in vals):
                     cands.append(_VectorCandidate("polyline", ck, cxs, vals, yax, geom_key=gk_pl))
 
-        # 4. Small same-color Marker Clusters (dots/diamonds/squares)
-        for ck, mpts in markers_by_col.items():
-            # Deduplicate close markers and restrict to plot vertical span
-            for yax in y_axes:
+        # 4. Small same-color Marker Clusters (dots/diamonds/squares) + 4b accent-color unification (1-3 EU/OECD markers)
+        for yax in y_axes:
+            col_dedups: list[tuple[tuple[int, int, int], list[tuple[float, float]]]] = []
+            for ck, mpts in markers_by_col.items():
                 in_plot = [
                     p for p in mpts if (yax.min_coord - 15.0) <= p[1] <= (yax.max_coord + 15.0)
                 ]
@@ -1229,11 +1335,46 @@ def _extract_vector_candidates(
                 for p in in_plot:
                     if not dedup_m or abs(p[0] - dedup_m[-1][0]) > 2.5:
                         dedup_m.append(p)
+                if 1 <= len(dedup_m) <= 85:
+                    col_dedups.append((ck, dedup_m))
                 if 3 <= len(dedup_m) <= 85:
                     cxs = tuple(p[0] for p in dedup_m)
                     vals = tuple(yax.val_at(p[1]) for p in dedup_m)
                     gk_mk = ("marker", ck, len(cxs), round(cxs[0], 1), round(cxs[-1], 1), round(dedup_m[0][1], 1))
                     cands.append(_VectorCandidate("marker", ck, cxs, vals, yax, geom_key=gk_mk))
+            # 4b. Unify a main marker series (N >= 6) with 1-3 single-color accent markers in unoccupied X slots!
+            for ck_m, dm in col_dedups:
+                if not (6 <= len(dm) <= 80):
+                    continue
+                dxs = [dm[i + 1][0] - dm[i][0] for i in range(len(dm) - 1) if dm[i + 1][0] > dm[i][0]]
+                if not dxs:
+                    continue
+                med_dx = float(np.median(dxs))
+                if med_dx < 4.0:
+                    continue
+                accents: list[tuple[float, float]] = []
+                for ck_o, dm_o in col_dedups:
+                    if ck_o == ck_m or not (1 <= len(dm_o) <= 3):
+                        continue
+                    for p in dm_o:
+                        if all(abs(p[0] - q[0]) >= 0.55 * med_dx for q in dm) and (
+                            dm[0][0] - 1.6 * med_dx <= p[0] <= dm[-1][0] + 1.6 * med_dx
+                        ):
+                            accents.append(p)
+                if 1 <= len(accents) <= 3:
+                    merged_m = sorted(dm + accents, key=lambda p: p[0])
+                    if all((merged_m[i + 1][0] - merged_m[i][0]) >= 0.45 * med_dx for i in range(len(merged_m) - 1)):
+                        cxs_m = tuple(p[0] for p in merged_m)
+                        cands.append(
+                            _VectorCandidate(
+                                "marker",
+                                (0, 0, 0),
+                                cxs_m,
+                                tuple(yax.val_at(p[1]) for p in merged_m),
+                                yax,
+                                geom_key=("marker_acc", ck_m, len(cxs_m), round(cxs_m[0], 1), round(cxs_m[-1], 1)),
+                            )
+                        )
 
         # 5. Filled Area Polygons (single AND stacked area charts!)
         cw = max(1.0, rb[2] - rb[0])
@@ -1743,7 +1884,7 @@ def calibrate_charts_universal(regions: list[dict[str, Any]], ir: PdfPageIR) -> 
 
                 # 1) Per-axis spurious `%` strip
                 if isinstance(chart_obj.get("values"), dict):
-                    n_pct = _apply_axis_pct_hygiene(chart_obj, c_words, y_left, y_right)
+                    n_pct = _apply_axis_pct_hygiene(chart_obj, c_words, y_left, y_right, x_axis=x_axis)
                     if n_pct > 0:
                         total_calibrated += n_pct
                         changed = True
@@ -1864,9 +2005,10 @@ def calibrate_charts_universal(regions: list[dict[str, Any]], ir: PdfPageIR) -> 
                             if pfv is not None
                             and not _is_round_tick(pn)
                             and len(pn) == len(s)
+                            and len(s) >= 4
                             and pn.endswith("%") == s.endswith("%")
                             and _edit_dist(s, pn) == 1
-                            and abs(pfv - fv) <= max(1.0, abs(fv) * 0.12)
+                            and abs(pfv - fv) <= max(0.05, abs(fv) * 0.12)
                         ]
                         if len(set(cands)) == 1:
                             total_calibrated += 1
@@ -1876,6 +2018,48 @@ def calibrate_charts_universal(regions: list[dict[str, Any]], ir: PdfPageIR) -> 
 
                 values = snap_direct(chart_obj["values"])
                 chart_obj["values"] = values
+
+                # 2b) Pure Apache-2.0 Born-Digital Chart Key Spelling Repair (same-length 1-char Hamming-1 in chart words)
+                if ir.tounicode_clean and not ir.is_garbled_text:
+                    key_word_re = re.compile(r"[A-Za-z]{6,}")
+                    pdf_kw_low: dict[str, str] = {}
+                    for w in c_words:
+                        for m_kw in key_word_re.finditer(w.text):
+                            pdf_kw_low[m_kw.group(0).lower()] = m_kw.group(0)
+                    if pdf_kw_low:
+                        def _repair_keys(
+                            node: Any,
+                            _pkw: dict[str, str] = pdf_kw_low,
+                            _kre: re.Pattern[str] = key_word_re,
+                        ) -> Any:
+                            nonlocal total_calibrated, changed
+                            if not isinstance(node, dict):
+                                return node
+                            out_d: dict[str, Any] = {}
+                            for k, v in node.items():
+                                nk = str(k)
+                                for m_kw in list(_kre.finditer(nk)):
+                                    wd = m_kw.group(0)
+                                    wl = wd.lower()
+                                    if wl not in _pkw:
+                                        sub1 = [
+                                            pw
+                                            for pl, pw in _pkw.items()
+                                            if len(pl) == len(wl)
+                                            and sum(1 for a, b in zip(pl, wl, strict=True) if a != b) == 1
+                                        ]
+                                        if len(sub1) == 1:
+                                            tgt = sub1[0]
+                                            if wd[0].isupper() and tgt[0].islower():
+                                                tgt = tgt[0].upper() + tgt[1:]
+                                            nk = nk.replace(wd, tgt, 1)
+                                            total_calibrated += 1
+                                            changed = True
+                                out_d[nk] = _repair_keys(v, _pkw, _kre)
+                            return out_d
+
+                        chart_obj["values"] = _repair_keys(chart_obj["values"])
+                        values = chart_obj["values"]
 
                 named_series = _collect_named_series(chart_obj, include_panels=False)
                 series_maps: list[dict[str, Any]] = [sm for _, sm in named_series]
@@ -1898,7 +2082,14 @@ def calibrate_charts_universal(regions: list[dict[str, Any]], ir: PdfPageIR) -> 
                         .lstrip("$€£¥")
                     )
 
-                int_lbl_set = frozenset(_norm_lbl_num(s) for s in (interior_nums + char_reconstructed_nums) if s)
+                wide_lbl_nums = [
+                    w.text.strip()
+                    for w in ir.words
+                    if _box_contains_center(rb, w.bbox, pad=36.0)
+                    and not _is_axis_tick_word(w)
+                    and _NUM_TOKEN_RE.match(w.text.strip())
+                ]
+                int_lbl_set = frozenset(_norm_lbl_num(s) for s in (interior_nums + char_reconstructed_nums + wide_lbl_nums) if s)
                 axis_tick_set = frozenset(_norm_lbl_num(s) for s in axis_tick_nums if s)
                 # Non-tick distinctive printed labels (decimal or >=2 digits, never matching an axis tick value)
                 distinct_printed_lbls = frozenset(
@@ -2327,6 +2518,32 @@ def score_chart_vector_lock_detailed(
         return obj_cp, 0, 0, False, 0, is_dual_y
 
     named_series = _collect_named_series(obj_cp, include_panels=False)
+
+    def _is_tick_w_lock(w: PdfWord) -> bool:
+        wx = 0.5 * (w.bbox[0] + w.bbox[2])
+        wy = 0.5 * (w.bbox[1] + w.bbox[3])
+        if y_left is not None and abs(wx - y_left.anchor_orth) <= 22.0:
+            return True
+        if y_right is not None and abs(wx - y_right.anchor_orth) <= 22.0:
+            return True
+        if (
+            x_axis is not None
+            and ((y_left is None and y_right is None) or x_axis.anchor_orth >= bbox[3] - 28.0)
+            and abs(wy - x_axis.anchor_orth) <= 14.0
+        ):
+            return True
+        return False
+
+    def _norm_n_lock(s: str) -> str:
+        return s.strip().replace("\u2212", "-").replace("\u2013", "-").replace(",", "").rstrip("%").lstrip("$€£¥")
+
+    interior_nums_lock = [_norm_n_lock(w.text) for w in c_words if (not _is_tick_w_lock(w)) and _NUM_TOKEN_RE.match(w.text.strip())]
+    axis_tick_set_lock = frozenset(_norm_n_lock(w.text) for w in c_words if _is_tick_w_lock(w) and _NUM_TOKEN_RE.match(w.text.strip()))
+    int_lbl_set_lock = frozenset(t for t in interior_nums_lock if t)
+    distinct_printed_lbls_lock = frozenset(
+        t for t in int_lbl_set_lock if t not in axis_tick_set_lock and ("." in t or len(t.lstrip("+-")) >= 2)
+    )
+
     used_cands: set[int] = set()
     used_geoms: set[tuple[Any, ...]] = set()
     matched_axes: set[str] = set()
@@ -2338,6 +2555,12 @@ def score_chart_vector_lock_detailed(
     ]
     for si in lock_order:
         sname, smap = named_series[si]
+        vals_s = [str(v).strip() for v in smap.values() if str(v).strip()]
+        is_printed_ser = False
+        if vals_s and len(set(vals_s)) > 2:
+            hits_l = sum(1 for s in vals_s if _norm_n_lock(s) in int_lbl_set_lock)
+            if (hits_l / len(vals_s)) >= 0.42:
+                is_printed_ser = True
         hint = _infer_series_axis_hint(sname) if is_dual_y else None
         scored: list[tuple[float, int, dict[str, float], _VectorCandidate]] = []
         for ci, cand in enumerate(cands):
@@ -2360,8 +2583,12 @@ def score_chart_vector_lock_detailed(
         matched_axes.add(f"{best_cand.axis.orientation}:{best_cand.axis.side}")
         matched_ser += 1
         matched_pts += len(best_map)
+        if is_printed_ser:
+            continue
         for k, gval in best_map.items():
             orig_s = str(smap[k]).strip()
+            if _norm_n_lock(orig_s) in distinct_printed_lbls_lock:
+                continue
             smap[k] = _format_calibrated_value(gval, orig_s, axis_span=best_cand.axis.val_span)
     return obj_cp, matched_pts, matched_ser, True, len(matched_axes), is_dual_y
 
@@ -2374,3 +2601,183 @@ def score_chart_vector_lock(
     """Return `(calibrated_obj_copy, matched_points, matched_series, has_vector_axes)` using pure `PdfPageIR`."""
     obj_cp, matched_pts, matched_ser, has_vec, _, _ = score_chart_vector_lock_detailed(chart_obj, bbox, ir)
     return obj_cp, matched_pts, matched_ser, has_vec
+
+
+# ---------------------------------------------------------------------------
+# Pure-Physics 5-Invariant Guarded Vector Chart Calibration (`V28.5_APEX`)
+# ---------------------------------------------------------------------------
+_VCE_GUARD_NUM_RE = re.compile(r"[-+]?\d+(?:,\d{3})*(?:\.\d+)?")
+
+
+def _vce_guard_pnum(v: Any) -> float | None:
+    if v is None:
+        return None
+    m = _VCE_GUARD_NUM_RE.search(str(v).strip())
+    if not m:
+        return None
+    try:
+        return float(m.group(0).replace(",", ""))
+    except Exception:
+        return None
+
+
+def _vce_guard_is_non_trivial_label(fv: float) -> bool:
+    if abs(fv) < 1e-9:
+        return False
+    if float(fv).is_integer():
+        ai = int(abs(fv))
+        # Exclude round axis-tick multiples of 5/10/20/50 so Y-axis ticks never masquerade as printed data labels
+        if ai % 5 == 0:
+            return False
+    return True
+
+
+def _vce_guard_accept_series(old_s: dict[str, Any], new_s: dict[str, Any], pdf_nums: set[str]) -> bool:
+    """Validate a single calibrated series against 4 strict pure-physics safety invariants."""
+    import statistics
+
+    if old_s == new_s:
+        return False
+    common = [ck for ck in old_s if ck in new_s]
+    old_nums: list[float] = []
+    new_nums: list[float] = []
+    diffs: list[float] = []
+    rels: list[float] = []
+    ch_old: list[float] = []
+    ch_new: list[float] = []
+    old_in_pdf = 0
+    non_triv_cnt = 0
+    old_int_cnt = 0
+    new_dec_cnt = 0
+
+    for ck in common:
+        ov, nv = _vce_guard_pnum(old_s[ck]), _vce_guard_pnum(new_s[ck])
+        if ov is None or nv is None:
+            continue
+        old_nums.append(ov)
+        new_nums.append(nv)
+        if abs(nv - ov) > 1e-6:
+            ch_old.append(ov)
+            ch_new.append(nv)
+            diffs.append(nv - ov)
+            rels.append(abs(nv - ov) / max(1.0, abs(ov)))
+            if float(ov).is_integer():
+                old_int_cnt += 1
+            if not float(nv).is_integer():
+                new_dec_cnt += 1
+        if _vce_guard_is_non_trivial_label(ov):
+            non_triv_cnt += 1
+            os_clean = re.sub(r"[^0-9.\-+]", "", str(old_s[ck]))
+            if os_clean and (os_clean in pdf_nums or f"{ov:.4g}" in pdf_nums):
+                old_in_pdf += 1
+
+    changed_pts = len(ch_old)
+    # Never revert pure key-spelling repairs or None->value fills where zero existing numeric values changed
+    if changed_pts == 0:
+        return True
+
+    # Invariant 1: Prevent constant collapse of a varying series
+    if len({round(x, 3) for x in ch_old}) >= 3 and len({round(x, 3) for x in ch_new}) <= 1:
+        return False
+    if len({round(x, 3) for x in old_nums}) >= 4 and len({round(x, 3) for x in new_nums}) <= 2:
+        return False
+
+    # Invariant 2: Strict non-tick printed interior data-label shield
+    if non_triv_cnt >= 3 and (old_in_pdf / non_triv_cnt) >= 0.50:
+        return False
+
+    # Invariant 3: Reject exact constant baseline-tick shift (sd < 4% of |mu|) or catastrophic wrong-axis jump (|mu| >= 40)
+    if len(diffs) >= 4:
+        mu = statistics.mean(diffs)
+        sd = statistics.pstdev(diffs)
+        if abs(mu) >= 2.0 and sd < 0.04 * abs(mu):
+            return False
+        if abs(mu) >= 40.0 and sd < 0.25 * abs(mu):
+            return False
+
+    # Invariant 4: Reject sub-2.5% decimal micro-jitter on clean integer labels
+    if (
+        changed_pts >= 3
+        and rels
+        and max(rels) < 0.025
+        and max(abs(d) for d in diffs) < 1.5
+        and old_int_cnt >= int(0.8 * changed_pts)
+        and new_dec_cnt >= int(0.5 * changed_pts)
+    ):
+        return False
+
+    return True
+
+
+def _reconcile_guarded_chart_dict(
+    old_d: dict[str, Any],
+    new_d: dict[str, Any],
+    pdf_nums: set[str],
+) -> tuple[int, bool]:
+    """Recursively guard flat/nested/panel value dicts; return `(accepted_series, reverted_any)`."""
+    if old_d == new_d:
+        return 0, False
+    is_leaf = not any(isinstance(v, dict) for v in old_d.values()) and not any(isinstance(v, dict) for v in new_d.values())
+    if is_leaf:
+        if _vce_guard_accept_series(old_d, new_d, pdf_nums):
+            return 1, False
+        new_d.clear()
+        new_d.update(old_d)
+        return 0, True
+
+    accepted = 0
+    reverted = False
+    for k in list(new_d.keys()):
+        ov = old_d.get(k)
+        nv = new_d.get(k)
+        if isinstance(ov, dict) and isinstance(nv, dict) and ov != nv:
+            acc_k, rev_k = _reconcile_guarded_chart_dict(ov, nv, pdf_nums)
+            accepted += acc_k
+            if rev_k:
+                reverted = True
+    return accepted, reverted
+
+
+def calibrate_charts_guarded_a2(regions: list[dict[str, Any]], ir: PdfPageIR) -> int:
+    """Wrap `calibrate_charts_universal` with 5 pure-physics per-series safety invariants (`pypdfium2`, zero fitz)."""
+    import copy
+
+    snaps: dict[int, dict[str, Any]] = {}
+    for idx, reg in enumerate(regions):
+        co = reg.get("chart_json")
+        if isinstance(co, dict) and isinstance(co.get("values"), dict):
+            snaps[idx] = copy.deepcopy(co)
+
+    n_raw = int(calibrate_charts_universal(regions, ir) or 0)
+    if not snaps or not ir.is_digital_pdf:
+        return n_raw
+
+    accepted_changes = 0
+    for idx, old_co in snaps.items():
+        reg = regions[idx]
+        new_co = reg.get("chart_json")
+        if not isinstance(new_co, dict) or not isinstance(new_co.get("values"), dict):
+            continue
+        old_vals = old_co.get("values") or {}
+        new_vals = new_co.get("values") or {}
+        if old_vals == new_vals:
+            continue
+
+        bb = reg.get("bbox")
+        pdf_nums: set[str] = set()
+        if isinstance(bb, (list, tuple)) and len(bb) == 4 and ir.words:
+            bx0, by0, bx1, by1 = (float(v) for v in bb)
+            for w in ir.words:
+                wx = 0.5 * (w.bbox[0] + w.bbox[2])
+                wy = 0.5 * (w.bbox[1] + w.bbox[3])
+                if bx0 - 20.0 <= wx <= bx1 + 20.0 and by0 - 20.0 <= wy <= by1 + 20.0:
+                    for m in _VCE_GUARD_NUM_RE.findall(w.text):
+                        pdf_nums.add(m.replace(",", ""))
+
+        acc, reverted_any = _reconcile_guarded_chart_dict(old_vals, new_vals, pdf_nums)
+        accepted_changes += acc
+        if reverted_any:
+            reg["chart_json"] = new_co
+            reg["chart_markdown"] = chart_json_to_html_markdown(new_co)
+
+    return accepted_changes
