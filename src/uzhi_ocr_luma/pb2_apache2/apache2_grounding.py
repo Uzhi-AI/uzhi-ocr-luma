@@ -25,7 +25,15 @@ from pathlib import Path
 from typing import Any
 
 from .apache2_typography import calibrate_heading_hierarchy_ir, detect_rich_inline_styles_ir
-from .pdf_page_ir import PdfChar, PdfPageIR, PdfSegment, PdfWord, extract_pdf_page_ir
+from .pdf_page_ir import (
+    PdfChar,
+    PdfLine,
+    PdfPageIR,
+    PdfSegment,
+    PdfWord,
+    extract_pdf_page_ir,
+    split_pdf_line_by_column_gaps,
+)
 from .single_weight_client import chart_json_to_html_markdown, regions_to_markdown, select_best_chart_view_a2
 from .vector_chart_engine import calibrate_charts_guarded_a2, calibrate_charts_universal
 from .vector_form_engine import (
@@ -37,9 +45,14 @@ from .vector_form_engine import (
     verify_forms_universal,
 )
 from .vector_table_engine import (
+    collapse_stacked_top_banner_rows_a2,
+    dedup_overlapping_tables_a2,
     merge_contiguous_bordered_tables,
+    repair_expired_left_rowspans_a2,
     repair_table_colspans_pdf_geom,
     rescue_collapsed_vector_grid_tables_a2,
+    rescue_defective_region_grids_a2,
+    split_collapsed_table_numcols_a2,
     unpack_br_packed_numeric_rows,
     verify_tables_universal,
 )
@@ -54,7 +67,12 @@ from .vector_text_layout_engine import (
     unbox_borderless_prose_tables,
     verify_digital_prose_tokens,
 )
-from .vision_refiners import merge_split_currency_columns_html
+from .vision_refiners import (
+    close_truncated_html_table,
+    merge_split_currency_columns_html,
+    normalize_table_strikethrough_html,
+    select_best_chart_view_pure_vision,
+)
 
 _TAG_STRIP_RE = re.compile(r"</?[A-Za-z][^>\n]*>")
 _LATEX_CMD_RE = re.compile(r"\\[a-zA-Z]+")
@@ -598,7 +616,7 @@ def _is_cjk_char(ch: str) -> bool:
 
 
 def _alnum_len(text: str) -> int:
-    return len(re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", "", text))
+    return sum(1 for ch in text if ch.isalnum())
 
 
 def _trim_context_words(text: str, *, from_end: bool, max_words: int = 3) -> str:
@@ -700,10 +718,29 @@ def _prepare_solid_hsegs(ir: PdfPageIR) -> list[PdfSegment]:
     return out
 
 
-def _is_table_grid_border(seg: PdfSegment, v_lines: list[PdfSegment]) -> bool:
+def _is_table_grid_border(
+    seg: PdfSegment,
+    v_lines: list[PdfSegment],
+    all_hsegs: list[PdfSegment] | None = None,
+) -> bool:
     if len(v_lines) < 2:
         return False
-    w = seg.x1 - seg.x0
+    sx0, sx1 = seg.x0, seg.x1
+    # Merge collinear contiguous same-color horizontal segments (e.g. split table borders)
+    if all_hsegs:
+        changed = True
+        while changed:
+            changed = False
+            for o in all_hsegs:
+                if o is seg or o.is_white != seg.is_white or o.color != seg.color:
+                    continue
+                if abs(o.y0 - seg.y0) <= 0.8 and o.x0 <= sx1 + 2.5 and o.x1 >= sx0 - 2.5:
+                    nx0 = min(sx0, o.x0)
+                    nx1 = max(sx1, o.x1)
+                    if nx0 < sx0 - 0.1 or nx1 > sx1 + 0.1:
+                        sx0, sx1 = nx0, nx1
+                        changed = True
+    w = sx1 - sx0
     if w < 120.0:
         return False
     touching = sum(
@@ -711,7 +748,7 @@ def _is_table_grid_border(seg: PdfSegment, v_lines: list[PdfSegment]) -> bool:
         for v in v_lines
         if (not v.is_dashed)
         and (v.y0 - 6.0) <= seg.y0 <= (v.y1 + 6.0)
-        and (seg.x0 - 8.0) <= v.x0 <= (seg.x1 + 8.0)
+        and (sx0 - 8.0) <= v.x0 <= (sx1 + 8.0)
     )
     return touching >= 2
 
@@ -792,6 +829,8 @@ def _is_table_or_double_underline(
 def _extract_runs_from_char_flags(
     lchars: tuple[PdfChar, ...],
     flags: list[bool],
+    *,
+    allow_single_char_line: bool = False,
 ) -> list[dict[str, Any]]:
     n = len(lchars)
     if n == 0 or not any(flags):
@@ -835,7 +874,7 @@ def _extract_runs_from_char_flags(
             if alnum >= 1:
                 prev_ctx = _trim_context_words(full_line[:s], from_end=True, max_words=3)
                 next_ctx = _trim_context_words(full_line[e:], from_end=False, max_words=3)
-                if alnum >= 2 or prev_ctx or next_ctx:
+                if alnum >= 2 or prev_ctx or next_ctx or allow_single_char_line:
                     sub_cs = [c for c in lchars[s:e] if not c.ch.isspace()]
                     bx = (
                         min(c.bbox[0] for c in sub_cs),
@@ -870,6 +909,18 @@ def _detect_vector_decorated_phrases(
         for c in ln.chars
         if not c.ch.isspace()
     ]
+    char_baseline_boxes: list[tuple[float, float, float, float]] = [
+        (
+            c.bbox[0],
+            c.bbox[2],
+            c.baseline_y if c.baseline_y > 0.0 else (c.bbox[3] - 0.2 * max(4.0, c.font_size_norm or 10.0)),
+            max(4.0, c.font_size_norm or 10.0),
+        )
+        for ln in ir.lines
+        for c in ln.chars
+        if not c.ch.isspace()
+    ]
+
     def _is_page_margin_rule(seg: PdfSegment) -> bool:
         if not (seg.y0 < 120.0 or seg.y0 > 880.0):
             return False
@@ -877,12 +928,37 @@ def _detect_vector_decorated_phrases(
         if not row_segs:
             return False
         span = max(o.x1 for o in row_segs) - min(o.x0 for o in row_segs)
-        return span >= 700.0 and (seg.x1 - seg.x0) >= 500.0
+        if not (span >= 700.0 and (seg.x1 - seg.x0) >= 500.0):
+            return False
+        # Real footnote/header hyperlink underlines sit tightly at text underline depth directly under text
+        seg_w = max(1.0, seg.x1 - seg.x0)
+        is_link_blue = (seg.color[2] - seg.color[0]) >= 50 and seg.color[2] >= 120
+        u_spans = [
+            (max(seg.x0, cx0), min(seg.x1, cx1))
+            for cx0, cx1, cby, cfsn in char_baseline_boxes
+            if (cby + 0.02 * cfsn) <= seg.y0 <= (cby + 0.34 * cfsn)
+            and cx1 > seg.x0
+            and cx0 < seg.x1
+        ]
+        if u_spans:
+            u_spans.sort()
+            cov = 0.0
+            ca, cb = u_spans[0]
+            for a, b in u_spans[1:]:
+                if a <= cb + 6.0:
+                    cb = max(cb, b)
+                else:
+                    cov += cb - ca
+                    ca, cb = a, b
+            cov += cb - ca
+            if cov / seg_w >= (0.45 if is_link_blue else 0.72):
+                return False
+        return True
 
     non_border_h = [
         s
         for s in solid_h
-        if (not _is_table_grid_border(s, ir.v_lines))
+        if (not _is_table_grid_border(s, ir.v_lines, solid_h))
         and (not _is_table_or_double_underline(s, solid_h, char_boxes))
         and (not _is_page_margin_rule(s))
     ]
@@ -890,7 +966,8 @@ def _detect_vector_decorated_phrases(
     strike_items: list[dict[str, Any]] = []
     under_items: list[dict[str, Any]] = []
 
-    for line in ir.lines:
+    col_lines: list[PdfLine] = [sl for ln in ir.lines for sl in split_pdf_line_by_column_gaps(ln)]
+    for li_idx, line in enumerate(col_lines):
         lchars = line.chars
         if not lchars:
             continue
@@ -930,50 +1007,127 @@ def _detect_vector_decorated_phrases(
                 if left_al and right_al:
                     strike_flags[idx_c] = False
 
-        strike_items.extend(_extract_runs_from_char_flags(lchars, strike_flags))
-        under_items.extend(_extract_runs_from_char_flags(lchars, under_flags))
+        st_l = _extract_runs_from_char_flags(lchars, strike_flags)
+        ul_l = _extract_runs_from_char_flags(lchars, under_flags, allow_single_char_line=True)
+        # Record exact line-edge flags & immediate next same-column line index BEFORE context propagation
+        next_same_col_idx = -1
+        for _nk in range(li_idx + 1, min(len(col_lines), li_idx + 12)):
+            _nl = col_lines[_nk]
+            dy_n = _nl.bbox[1] - line.bbox[3]
+            if dy_n > 22.0:
+                break
+            if -2.0 <= dy_n <= 22.0 and min(line.bbox[2], _nl.bbox[2]) > max(line.bbox[0], _nl.bbox[0]):
+                next_same_col_idx = _nk
+                break
 
-    # Universal cross-line hyphen-wrap decoration joiner (e.g. "or per" at line end + "sonal" at next line start -> "or personal")
-    def _join_wrapped_runs(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        for _lst in (st_l, ul_l):
+            for _it in _lst:
+                _it["_line_idx"] = li_idx
+                _it["_next_line_idx"] = next_same_col_idx
+                _it["_starts_line"] = not bool(_it.get("prev"))
+                _it["_ends_line"] = not bool(_it.get("next"))
+                if _it["_starts_line"] and li_idx > 0:
+                    # Find nearest same-column line directly above
+                    for _pk in range(li_idx - 1, max(-1, li_idx - 12), -1):
+                        _pl = col_lines[_pk]
+                        dy_p = line.bbox[1] - _pl.bbox[3]
+                        if dy_p > 22.0:
+                            break
+                        if 0.0 <= dy_p <= 22.0 and min(line.bbox[2], _pl.bbox[2]) > max(line.bbox[0], _pl.bbox[0]):
+                            _it["prev"] = _trim_context_words(_pl.text, from_end=True, max_words=3)
+                            break
+                if _it["_ends_line"] and next_same_col_idx >= 0:
+                    _it["next"] = _trim_context_words(col_lines[next_same_col_idx].text, from_end=False, max_words=3)
+        strike_items.extend(st_l)
+        under_items.extend(ul_l)
+
+    # Universal cross-line URL & explicit hyphen-wrap decoration joiner (strictly adjacent same-column lines only!)
+    _url_like_re = re.compile(r"(?:https?://|www\.|mailto:)", re.IGNORECASE)
+
+    def _join_wrapped_runs(items: list[dict[str, Any]], *, allow_url_join: bool = False) -> list[dict[str, Any]]:
         if len(items) < 2:
             return items
         out: list[dict[str, Any]] = []
-        i = 0
-        while i < len(items):
+        used: set[int] = set()
+        for i in range(len(items)):
+            if i in used:
+                continue
             cur = items[i]
-            if i + 1 < len(items):
-                nxt = items[i + 1]
-                cb, nb = cur["bbox"], nxt["bbox"]
-                ch = max(4.0, cb[3] - cb[1])
-                dy = nb[1] - cb[3]
-                if (
-                    -2.0 <= dy <= max(18.0, 2.2 * ch)
-                    and not nxt.get("prev")
-                    and cur["text"]
-                    and nxt["text"]
-                    and nxt["text"][0].islower()
-                    and (cur["text"].endswith("-") or (len(cur["text"].split()[-1]) >= 2 and cur["text"][-1].isalpha()))
-                ):
-                    joined_word = cur["text"].rstrip("-") + nxt["text"]
-                    merged_b = (min(cb[0], nb[0]), min(cb[1], nb[1]), max(cb[2], nb[2]), max(cb[3], nb[3]))
-                    out.append(
-                        {
-                            "text": joined_word,
-                            "prev": cur.get("prev", ""),
-                            "next": nxt.get("next", ""),
-                            "bbox": merged_b,
-                        }
-                    )
-                    # Also keep originals as fallback in case VLM kept the line break/hyphen
+            chain: list[dict[str, Any]] = [cur]
+            cur_last = cur
+            while True:
+                ct = cur_last["text"]
+                nxt_li = cur_last.get("_next_line_idx", -1)
+                if not ct or nxt_li < 0 or not cur_last.get("_ends_line", False):
+                    break
+                is_url_chain = allow_url_join and bool(_url_like_re.search("".join(x["text"] for x in chain)))
+                if not (is_url_chain or ct.endswith("-")):
+                    break
+                found_j = -1
+                for j in range(i + 1, min(len(items), i + 12)):
+                    if j in used:
+                        continue
+                    nxt = items[j]
+                    if nxt.get("_line_idx", -2) != nxt_li or not nxt.get("_starts_line", False):
+                        continue
+                    nt = nxt["text"]
+                    if not nt:
+                        continue
+                    if is_url_chain:
+                        first_tok = nt.split()[0]
+                        if (not nt[0].isspace()) and (
+                            nt[0].islower()
+                            or nt[0] in "/?&=._-%#"
+                            or ("/" in first_tok or "." in first_tok or "=" in first_tok)
+                        ):
+                            found_j = j
+                            break
+                    elif ct.endswith("-") and nt[0].islower():
+                        found_j = j
+                        break
+                if found_j < 0:
+                    break
+                used.add(found_j)
+                chain.append(items[found_j])
+                cur_last = items[found_j]
+
+            if len(chain) >= 2:
+                is_url_chain = allow_url_join and bool(_url_like_re.search("".join(x["text"] for x in chain)))
+                merged_b = (
+                    min(x["bbox"][0] for x in chain),
+                    min(x["bbox"][1] for x in chain),
+                    max(x["bbox"][2] for x in chain),
+                    max(x["bbox"][3] for x in chain),
+                )
+                joined = chain[0]["text"]
+                for nxt_x in chain[1:]:
+                    nt_x = nxt_x["text"]
+                    if is_url_chain:
+                        if joined.endswith("/-") and nt_x.startswith("/"):
+                            joined = joined[:-2] + nt_x
+                        elif joined.endswith("-") and nt_x.startswith("/"):
+                            joined = joined[:-1] + nt_x
+                        else:
+                            joined = joined + nt_x
+                    else:
+                        joined = joined.rstrip("-") + nt_x
+                out.append(
+                    {
+                        "text": joined,
+                        "prev": chain[0].get("prev", ""),
+                        "next": chain[-1].get("next", ""),
+                        "bbox": merged_b,
+                    }
+                )
+                # Keep original line pieces as fallback if VLM preserved line breaks
+                out.extend(chain)
+            else:
+                # Drop orphan 1-char line fragments that did not join a wrapped URL/phrase
+                if _alnum_len(cur["text"]) >= 2 or (not cur.get("_starts_line", False)) or (not cur.get("_ends_line", False)):
                     out.append(cur)
-                    out.append(nxt)
-                    i += 2
-                    continue
-            out.append(cur)
-            i += 1
         return out
 
-    return _join_wrapped_runs(strike_items), _join_wrapped_runs(under_items)
+    return _join_wrapped_runs(strike_items, allow_url_join=False), _join_wrapped_runs(under_items, allow_url_join=True)
 
 
 def _detect_vector_decorated_phrases_word_fallback(
@@ -1057,13 +1211,21 @@ def _detect_inline_font_style_phrases(
         plain_frac = sum(1 for c in all_nonws_chars if (not c.is_bold) and (not c.is_italic)) / len(all_nonws_chars)
     else:
         plain_frac = 0.0
+    _mono_font_re = re.compile(
+        r"(?:consolas|courier|menlo|monaco|mono|inconsolata|firacode|jetbrains|sourcecodepro|dejavusansmono|liberationmono)",
+        re.IGNORECASE,
+    )
     allow_standalone = plain_frac >= 0.55
+    style_lines = [sl for ln in ir.lines for sl in split_pdf_line_by_column_gaps(ln)]
 
-    for line in ir.lines:
+    for line in style_lines:
         lchars = line.chars
         if lchars:
             nonws = [c for c in lchars if not c.ch.isspace()]
             if len(nonws) < 3:
+                continue
+            # Never inject syntax-highlighting bold/italic from monospace code fonts
+            if sum(1 for c in nonws if c.font_name and _mono_font_re.search(c.font_name)) * 2 >= len(nonws):
                 continue
             n_b = sum(1 for c in nonws if c.is_bold)
             n_i = sum(1 for c in nonws if c.is_italic)
@@ -1072,7 +1234,16 @@ def _detect_inline_font_style_phrases(
             if 0 < n_b < len(nonws):
                 b_flags = [(not c.ch.isspace()) and c.is_bold and (not c.is_italic) for c in lchars]
                 for it in _extract_runs_from_char_flags(lchars, b_flags):
-                    if _alnum_len(it["text"]) >= 2 and (any(ch.isalpha() for ch in it["text"]) or _alnum_len(it["text"]) >= 4):
+                    t_b = it["text"].strip()
+                    is_trailing_toc_num = (
+                        bool(it.get("prev"))
+                        and (not it.get("next"))
+                        and t_b.isdigit()
+                        and 1 <= len(t_b) <= 4
+                    )
+                    if is_trailing_toc_num or (
+                        _alnum_len(t_b) >= 2 and (any(ch.isalpha() for ch in t_b) or _alnum_len(t_b) >= 4)
+                    ):
                         bold_items.append(it)
             elif (
                 allow_standalone
@@ -1226,19 +1397,26 @@ def _phrase_to_pattern(
     return rf"{prefix}{pat}{suffix}"
 
 
+_CODE_PROTECT_PAT = r"```[\s\S]*?```|`[^`\n]+`"
+
+
 def _protected_intervals(markdown: str, open_tag: str) -> list[tuple[int, int]]:
     if open_tag == "~~":
-        rx = re.compile(r"(~~.*?~~|<del\b[^>]*>.*?</del>|</?[A-Za-z][^>\n]*>)", re.DOTALL | re.IGNORECASE)
+        rx = re.compile(rf"({_CODE_PROTECT_PAT}|~~.*?~~|<del\b[^>]*>.*?</del>|</?[A-Za-z][^>\n]*>)", re.DOTALL | re.IGNORECASE)
     elif open_tag == "<u>":
-        rx = re.compile(r"(<u>.*?</u>|</?[A-Za-z][^>\n]*>)", re.DOTALL | re.IGNORECASE)
+        rx = re.compile(rf"({_CODE_PROTECT_PAT}|<u>.*?</u>|</?[A-Za-z][^>\n]*>)", re.DOTALL | re.IGNORECASE)
     elif open_tag == "<mark>":
-        rx = re.compile(r"(<mark\b[^>]*>.*?</mark>|</?[A-Za-z][^>\n]*>)", re.DOTALL | re.IGNORECASE)
-    else:
-        # Protect `<u>...</u>` from raw Markdown emphasis (CommonMark parsers fail to parse `**` inside inline HTML)
         rx = re.compile(
-            r"(~~.*?~~|<del\b[^>]*>.*?</del>|<u>.*?</u>|<mark>.*?</mark>|<b>.*?</b>|<i>.*?</i>|"
+            rf"({_CODE_PROTECT_PAT}|^[ \t]*#{{1,6}}[ \t]+[^\n]+|<mark\b[^>]*>.*?</mark>|</?[A-Za-z][^>\n]*>)",
+            re.DOTALL | re.IGNORECASE | re.MULTILINE,
+        )
+    else:
+        # Protect fenced/inline code, Markdown heading lines, and inline HTML/existing emphasis
+        rx = re.compile(
+            rf"({_CODE_PROTECT_PAT}|^[ \t]*#{{1,6}}[ \t]+[^\n]+|"
+            r"~~.*?~~|<del\b[^>]*>.*?</del>|<u>.*?</u>|<mark>.*?</mark>|<b>.*?</b>|<i>.*?</i>|"
             r"\*\*\*[^*\n]+\*\*\*|\*\*[^*\n]+\*\*|\*[^*\n]+\*|</?[A-Za-z][^>\n]*>)",
-            re.DOTALL | re.IGNORECASE,
+            re.DOTALL | re.IGNORECASE | re.MULTILINE,
         )
     return [(m.start(), m.end()) for m in rx.finditer(markdown)]
 
@@ -1285,6 +1463,7 @@ def _wrap_phrase_in_markdown(
     prev_ctx: str = "",
     next_ctx: str = "",
     allow_glued_fallback: bool = False,
+    rel_y: float | None = None,
 ) -> tuple[str, bool]:
     """Context-anchored, interval-protected Markdown/HTML wrapper (uses `<del>` inside `<table>`)."""
     clean_phrase = phrase.lstrip("•·▪▫◦○●*-–— ").strip()
@@ -1419,11 +1598,15 @@ def _wrap_phrase_in_markdown(
             if _alnum_len(cand) >= 2 and allow_unanchored:
                 pat_list.append(rf"(?P<target>{t_pat})")
 
+            prev_tok_set = set(_norm_tokens(prev_ctx)[-4:]) if prev_ctx else set()
+            next_tok_set = set(_norm_tokens(next_ctx)[:4]) if next_ctx else set()
+            c_len_f = float(max(1, len(content)))
             for pat_s in pat_list:
                 try:
                     rx = re.compile(pat_s, re.DOTALL)
                 except re.error:
                     continue
+                valid_spans: list[tuple[float, int, int, str]] = []
                 for m in rx.finditer(content):
                     s, e = m.start("target"), m.end("target")
                     # Balance Markdown emphasis markers so we NEVER emit cross-nested `**<u>word**</u>`!
@@ -1453,8 +1636,22 @@ def _wrap_phrase_in_markdown(
                     in_tbl = _in_any_interval(s, e, tbl_intervals)
                     ot, ct = html_tag_map.get(prefix, (prefix, suffix)) if in_tbl else (prefix, suffix)
                     wrapped = _wrap_segment_safely(matched_txt, ot, ct)
-                    if wrapped != matched_txt:
-                        return content[:s] + wrapped + content[e:], True
+                    if wrapped == matched_txt:
+                        continue
+                    # Context-anchored occurrence scoring (eliminates duplicate-word wrong-occurrence penalties!)
+                    ctx_sc = 0.0
+                    if prev_tok_set:
+                        l_toks = set(_norm_tokens(content[max(0, s - 90) : s])[-4:])
+                        ctx_sc += 2.0 * len(prev_tok_set & l_toks)
+                    if next_tok_set:
+                        r_toks = set(_norm_tokens(content[e : min(len(content), e + 90)])[:4])
+                        ctx_sc += 2.0 * len(next_tok_set & r_toks)
+                    pos_pen = abs((s / c_len_f) - rel_y) if rel_y is not None else (s / c_len_f) * 0.01
+                    valid_spans.append((ctx_sc - pos_pen, s, e, wrapped))
+                if valid_spans:
+                    valid_spans.sort(key=lambda t: t[0], reverse=True)
+                    _, bs, be, bwrap = valid_spans[0]
+                    return content[:bs] + bwrap + content[be:], True
     return content, False
 
 
@@ -1688,12 +1885,305 @@ def _is_eligible_table_for_underline(
     return has_letters or has_strike
 
 
+
+_OPAQUE_OR_VAR_FONT_RE = re.compile(r"(?:^font[0-9a-f]{6,}|variable|multiplemaster)", re.IGNORECASE)
+_MONO_CODE_FONT_RE = re.compile(
+    r"(?:consolas|courier|menlo|monaco|mono|inconsolata|firacode|jetbrains|sourcecodepro|dejavusansmono|liberationmono)",
+    re.IGNORECASE,
+)
+_CODE_LINE_SYNTAX_RE = re.compile(
+    r"(?:\b(?:def|class|import|from|return|for|while|elif|except|try|public|private|static|void|const|let|var|func|struct|package)\b"
+    r"|\w+\.\w+\s*\("
+    r"|[A-Za-z_]\w*\s*=\s*[^=]"
+    r"|\b0x[0-9a-fA-F]{2,}\b"
+    r"|(?:^|\s)[0-9a-fA-F]{2}\s+[0-9a-fA-F]{2}\s+[0-9a-fA-F]{2}\s+[0-9a-fA-F]{2})"
+)
+
+
+def _strip_subset_prefix(font_name: str) -> str:
+    s = (font_name or "").strip()
+    if len(s) > 7 and s[6] == "+" and (
+        (s[:6].isupper() and s[:6].isalpha()) or all(c in "0123456789abcdefABCDEF" for c in s[:6])
+    ):
+        return s[7:]
+    return s
+
+
+def _normalize_monospace_code_regions(regions: list[dict[str, Any]], ir: PdfPageIR) -> int:
+    """Wrap unfenced monospace programming-code `algorithm` regions in fenced code blocks and strip syntax-highlight bold."""
+    if not ir.is_digital_pdf or not ir.tounicode_clean or not ir.words:
+        return 0
+    changed = 0
+    for reg in regions:
+        if str(reg.get("category") or "").lower() != "algorithm":
+            continue
+        cnt = str(reg.get("content") or "")
+        if not cnt.strip() or "```" in cnt:
+            continue
+        bb = reg.get("bbox")
+        if not isinstance(bb, (list, tuple)) or len(bb) != 4:
+            continue
+        rb = (float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3]))
+        rws = [w for w in ir.words if _box_contains_center(rb, w.bbox, pad=18.0)]
+        if len(rws) < 8:
+            continue
+        mono_frac = sum(1 for w in rws if _MONO_CODE_FONT_RE.search(w.font_name or "")) / len(rws)
+        if mono_frac < 0.70:
+            continue
+        lines = [ln for ln in cnt.splitlines() if ln.strip()]
+        code_hits = sum(1 for ln in lines if _CODE_LINE_SYNTAX_RE.search(ln))
+        if code_hits < 3 or (code_hits / max(1, len(lines))) < 0.35:
+            continue
+        cleaned = re.sub(r"\*\*([^*\n]{1,60})\*\*", r"\1", cnt)
+        cleaned = re.sub(r"(?<!\*)\*([^*\n]{1,60})\*(?!\*)", r"\1", cleaned)
+        reg["content"] = f"```\n{cleaned.strip()}\n```"
+        changed += 1
+    return changed
+
+
+def _strip_hallucinated_plain_font_bold(regions: list[dict[str, Any]], ir: PdfPageIR) -> int:
+    """Strip VLM `**bold**` on clean digital PDFs when PDFium proves the span uses the exact plain body font."""
+    if not ir.is_digital_pdf or not ir.tounicode_clean or ir.is_garbled_text or ir.has_stroke_bold or not ir.words:
+        return 0
+    if not any(w.is_bold for w in ir.words):
+        return 0
+    bold_span_re = re.compile(r"\*\*([^*\n]{2,120})\*\*")
+    elig_cats = ("text", "footnote", "aside_text", "reference_content", "abstract", "caption", "figure_title")
+    stripped_cnt = 0
+
+    for reg in regions:
+        cat = str(reg.get("category") or "").lower()
+        if cat not in elig_cats:
+            continue
+        content = str(reg.get("content") or "")
+        if "**" not in content or "<table" in content.lower() or "```" in content:
+            continue
+        bb = reg.get("bbox")
+        if not isinstance(bb, (list, tuple)) or len(bb) != 4:
+            continue
+        rb = (float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3]))
+        rws = [w for w in ir.words if _box_contains_center(rb, w.bbox, pad=22.0)]
+        if len(rws) < 10:
+            continue
+        plain_fonts: Counter[str] = Counter()
+        fs_vals: list[float] = []
+        for w in rws:
+            fn = _strip_subset_prefix(w.font_name)
+            if not fn:
+                continue
+            if w.font_size > 0:
+                fs_vals.append(w.font_size)
+            if (not w.is_bold) and (not w.is_italic) and w.font_weight < 550:
+                plain_fonts[fn] += 1
+        if not plain_fonts or not fs_vals:
+            continue
+        modal_font, modal_cnt = plain_fonts.most_common(1)[0]
+        if modal_cnt < 10 or _OPAQUE_OR_VAR_FONT_RE.search(modal_font):
+            continue
+        fs_vals.sort()
+        reg_med_fs = fs_vals[len(fs_vals) // 2]
+
+        rws_ord = sorted(rws, key=lambda w: (round(w.bbox[1] / 6.0), w.bbox[0]))
+        seq_toks: list[tuple[str, PdfWord]] = []
+        tok_to_ws: dict[str, list[PdfWord]] = {}
+        for w in rws_ord:
+            for tk in _norm_tokens(w.text):
+                if len(tk) >= 2:
+                    seq_toks.append((tk, w))
+                    tok_to_ws.setdefault(tk, []).append(w)
+
+        def _is_plain_w(w: PdfWord, _mf: str = modal_font, _mfs: float = reg_med_fs) -> bool:
+            fn = _strip_subset_prefix(w.font_name)
+            return not (
+                w.is_bold
+                or w.font_weight >= 550
+                or fn != _mf
+                or (w.font_size > 0 and w.font_size > _mfs * 1.05)
+            )
+
+        def _check_span(
+            m: re.Match[str],
+            _seq: list[tuple[str, PdfWord]] = seq_toks,
+            _t2w: dict[str, list[PdfWord]] = tok_to_ws,
+            _plain_fn=_is_plain_w,
+        ) -> str:
+            nonlocal stripped_cnt
+            inner = m.group(1)
+            if inner.strip().isupper() and len(inner.strip()) >= 3:
+                return m.group(0)
+            toks = [t for t in _norm_tokens(inner) if len(t) >= 2]
+            if not toks:
+                return m.group(0)
+            if len(toks) >= 2:
+                k_len = len(toks)
+                seq_hits: list[list[PdfWord]] = []
+                for si in range(len(_seq) - k_len + 1):
+                    if all(_seq[si + j][0] == toks[j] for j in range(k_len)):
+                        seq_hits.append([_seq[si + j][1] for j in range(k_len)])
+                if seq_hits:
+                    if all(_plain_fn(w) for hit in seq_hits for w in hit):
+                        stripped_cnt += 1
+                        return inner
+                    return m.group(0)
+            matched_toks = 0
+            matched_ws: list[PdfWord] = []
+            for tk in toks:
+                ws = _t2w.get(tk)
+                if ws:
+                    matched_toks += 1
+                    matched_ws.extend(ws)
+            if matched_toks == 0 or (matched_toks / len(toks)) < 0.80:
+                return m.group(0)
+            if any(not _plain_fn(w) for w in matched_ws):
+                return m.group(0)
+            stripped_cnt += 1
+            return inner
+
+        new_lines: list[str] = []
+        changed_reg = False
+        for ln in content.splitlines():
+            if ln.lstrip().startswith("#"):
+                new_lines.append(ln)
+            else:
+                nl = bold_span_re.sub(_check_span, ln)
+                if nl != ln:
+                    changed_reg = True
+                new_lines.append(nl)
+        if changed_reg:
+            reg["content"] = "\n".join(new_lines)
+    return stripped_cnt
+
+
+
+
+def _strip_hallucinated_plain_font_italic(regions: list[dict[str, Any]], ir: PdfPageIR) -> int:
+    """Strip VLM `*italic*` on clean digital PDFs when PDFium proves the span uses the exact plain non-italic body font."""
+    if not ir.is_digital_pdf or not ir.tounicode_clean or ir.is_garbled_text or not ir.words:
+        return 0
+    if not any(w.is_italic for w in ir.words):
+        return 0
+    ital_span_re = re.compile(r"(?<!\*)\*([^*\n]{2,120})\*(?!\*)")
+    elig_cats = ("text", "footnote", "aside_text", "reference_content", "abstract", "caption", "figure_title")
+    stripped_cnt = 0
+
+    for reg in regions:
+        cat = str(reg.get("category") or "").lower()
+        if cat not in elig_cats:
+            continue
+        content = str(reg.get("content") or "")
+        if "*" not in content or "<table" in content.lower() or "```" in content or "$" in content:
+            continue
+        bb = reg.get("bbox")
+        if not isinstance(bb, (list, tuple)) or len(bb) != 4:
+            continue
+        rb = (float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3]))
+        rws = [w for w in ir.words if _box_contains_center(rb, w.bbox, pad=22.0)]
+        if len(rws) < 10:
+            continue
+        plain_fonts: Counter[str] = Counter()
+        for w in rws:
+            fn = _strip_subset_prefix(w.font_name)
+            if fn and (not w.is_italic) and (not w.is_bold):
+                plain_fonts[fn] += 1
+        if not plain_fonts:
+            continue
+        modal_font, modal_cnt = plain_fonts.most_common(1)[0]
+        if modal_cnt < 10 or _OPAQUE_OR_VAR_FONT_RE.search(modal_font):
+            continue
+
+        rws_ord = sorted(rws, key=lambda w: (round(w.bbox[1] / 6.0), w.bbox[0]))
+        seq_toks: list[tuple[str, PdfWord]] = []
+        tok_to_ws: dict[str, list[PdfWord]] = {}
+        for w in rws_ord:
+            for tk in _norm_tokens(w.text):
+                if len(tk) >= 2:
+                    seq_toks.append((tk, w))
+                    tok_to_ws.setdefault(tk, []).append(w)
+
+        def _is_plain_i(w: PdfWord, _mf: str = modal_font) -> bool:
+            return not (w.is_italic or _strip_subset_prefix(w.font_name) != _mf)
+
+        def _check_ispan(
+            m: re.Match[str],
+            _seq: list[tuple[str, PdfWord]] = seq_toks,
+            _t2w: dict[str, list[PdfWord]] = tok_to_ws,
+            _plain_fn=_is_plain_i,
+        ) -> str:
+            nonlocal stripped_cnt
+            inner = m.group(1)
+            toks = [t for t in _norm_tokens(inner) if len(t) >= 2]
+            if not toks:
+                return m.group(0)
+            if len(toks) >= 2:
+                k_len = len(toks)
+                seq_hits: list[list[PdfWord]] = []
+                for si in range(len(_seq) - k_len + 1):
+                    if all(_seq[si + j][0] == toks[j] for j in range(k_len)):
+                        seq_hits.append([_seq[si + j][1] for j in range(k_len)])
+                if seq_hits:
+                    if all(_plain_fn(w) for hit in seq_hits for w in hit):
+                        stripped_cnt += 1
+                        return inner
+                    return m.group(0)
+            matched_toks = 0
+            matched_ws: list[PdfWord] = []
+            for tk in toks:
+                ws = _t2w.get(tk)
+                if ws:
+                    matched_toks += 1
+                    matched_ws.extend(ws)
+            if matched_toks == 0 or (matched_toks / len(toks)) < 0.80:
+                return m.group(0)
+            if any(not _plain_fn(w) for w in matched_ws):
+                return m.group(0)
+            stripped_cnt += 1
+            return inner
+
+        new_lines: list[str] = []
+        changed_reg = False
+        for ln in content.splitlines():
+            if ln.lstrip().startswith(("#", "* ")):
+                new_lines.append(ln)
+            else:
+                nl = ital_span_re.sub(_check_ispan, ln)
+                if nl != ln:
+                    changed_reg = True
+                new_lines.append(nl)
+        if changed_reg:
+            reg["content"] = "\n".join(new_lines)
+    return stripped_cnt
+
+
 def align_vector_text_decorations(regions: list[dict[str, Any]], ir: PdfPageIR) -> tuple[int, int, int, int]:
     """Apply character-level geometric strikeout, underline, inline bold/italic, and heading alignment."""
     if not ir.is_digital_pdf:
         return 0, 0, 0, 0
+    _normalize_monospace_code_regions(regions, ir)
+    _strip_hallucinated_plain_font_bold(regions, ir)
+    _strip_hallucinated_plain_font_italic(regions, ir)
     strike_items, under_items = _detect_vector_decorated_phrases(ir)
     bold_items, italic_items = _detect_inline_font_style_phrases(ir)
+
+    # Idempotency guard on clean digital PDFs: when exact vector strikeout/underline segments exist,
+    # unwrap partial VLM `~~...~~` / `<u>...</u>` spans in body regions first so vector alignment never
+    # collides (`~~~~`), leaves false-positive VLM tags behind, or rolls back to hallucinated spans.
+    # Preserves `#` heading underlines (often rendered as thick heading rules) and scanned/image pages.
+    if ir.tounicode_clean and not ir.is_garbled_text and ir.lines and any(bool(ln.chars) for ln in ir.lines):
+        if strike_items:
+            _rx_st = re.compile(r"~~([^~\n]+)~~")
+            for reg in regions:
+                if str(reg.get("category") or "").lower() not in ("image", "chart", "header_image", "footer_image"):
+                    c = str(reg.get("content") or "")
+                    if "~~" in c:
+                        reg["content"] = _rx_st.sub(r"\1", c)
+        if under_items:
+            _rx_ul = re.compile(r"<u>(.*?)</u>", re.DOTALL | re.IGNORECASE)
+            for reg in regions:
+                cat_l = str(reg.get("category") or "").lower()
+                if cat_l not in ("image", "chart", "header_image", "footer_image", "title"):
+                    c = str(reg.get("content") or "")
+                    if "<u>" in c.lower() and not c.lstrip().startswith("#"):
+                        reg["content"] = _rx_ul.sub(r"\1", c)
     bold_italic_items, highlight_items, sup_items = detect_rich_inline_styles_ir(ir)
     n_strike = 0
     n_under = 0
@@ -1796,25 +2286,127 @@ def align_vector_text_decorations(regions: list[dict[str, Any]], ir: PdfPageIR) 
             if c_ov2 != c_ov:
                 reg["content"] = c_ov2
 
+    def _ordered_cand_regions(pbox: tuple[float, float, float, float], pad_default: float, *, table_pad: float | None = None) -> list[tuple[dict[str, Any], float]]:
+        pcx = 0.5 * (pbox[0] + pbox[2])
+        pcy = 0.5 * (pbox[1] + pbox[3])
+        scored_r: list[tuple[int, float, int, dict[str, Any], float]] = []
+        for idx_r, reg in enumerate(regions):
+            cat_r = str(reg.get("category") or "").lower()
+            if cat_r in ("image", "chart", "header_image", "footer_image"):
+                continue
+            rb = tuple(float(v) for v in reg["bbox"])
+            pad_r = table_pad if (table_pad is not None and cat_r == "table") else pad_default
+            if not _box_contains_center(rb, pbox, pad=pad_r):
+                continue
+            strict_in = 0 if _box_contains_center(rb, pbox, pad=2.0) else 1
+            dy = 0.0 if (rb[1] <= pcy <= rb[3]) else min(abs(pcy - rb[1]), abs(pcy - rb[3]))
+            dx = 0.0 if (rb[0] <= pcx <= rb[2]) else min(abs(pcx - rb[0]), abs(pcx - rb[2]))
+            rel_y = max(0.0, min(1.0, (pcy - rb[1]) / max(1.0, rb[3] - rb[1])))
+            scored_r.append((strict_in, dy + 0.5 * dx, idx_r, reg, rel_y))
+        scored_r.sort(key=lambda t: (t[0], t[1], t[2]))
+        return [(t[3], t[4]) for t in scored_r]
+
+    def _vertical_cell_ctx(pbox: tuple[float, float, float, float]) -> tuple[str, str]:
+        """Find vertically adjacent same-column PDF words directly above/below a short phrase inside a `<br>`-stacked table cell."""
+        if not ir.words:
+            return "", ""
+        above_ws = [
+            w
+            for w in ir.words
+            if abs(w.bbox[0] - pbox[0]) <= 14.0 and 0.5 <= (pbox[1] - w.bbox[3]) <= 18.0 and w.text.strip()
+        ]
+        below_ws = [
+            w
+            for w in ir.words
+            if abs(w.bbox[0] - pbox[0]) <= 14.0 and 0.5 <= (w.bbox[1] - pbox[3]) <= 18.0 and w.text.strip()
+        ]
+        a_ctx = ""
+        if above_ws:
+            ay = max(w.bbox[1] for w in above_ws)
+            a_row = sorted([w for w in above_ws if abs(w.bbox[1] - ay) <= 5.0 and w.bbox[0] <= pbox[0] + 150.0], key=lambda w: w.bbox[0])
+            a_ctx = " ".join(w.text.strip() for w in a_row[:3])
+        b_ctx = ""
+        if below_ws:
+            by = min(w.bbox[1] for w in below_ws)
+            b_row = sorted([w for w in below_ws if abs(w.bbox[1] - by) <= 5.0 and w.bbox[0] <= pbox[0] + 150.0], key=lambda w: w.bbox[0])
+            b_ctx = " ".join(w.text.strip() for w in b_row[:3])
+        return a_ctx, b_ctx
+
+    # Snapshot-verified clean digital VLM decoration re-grounding:
+    # When PDFium proves vector strikeout/underline segments exist inside a non-table prose region,
+    # strip noisy/shifted VLM `~~...~~` / `<u>...</u>` tags first so exact character-level ISO-32000
+    # vector spans project cleanly without boundary shifts or cross-contamination (with automatic
+    # rollback if re-projection fails to recover >= 35% of tagged characters).
+    _has_full_scan_ir = any(
+        max(0.0, im.bbox[2] - im.bbox[0]) * max(0.0, im.bbox[3] - im.bbox[1]) / 1_000_000.0 >= 0.85
+        for im in ir.images
+    )
+    _can_reground = (
+        ir.tounicode_clean
+        and not ir.is_garbled_text
+        and not _has_full_scan_ir
+        and bool(ir.lines)
+        and any(bool(ln.chars) for ln in ir.lines)
+    )
+    _st_snaps: dict[int, tuple[dict[str, Any], str, int, int]] = {}
+    _ul_snaps: dict[int, tuple[dict[str, Any], str, int, int]] = {}
+    if _can_reground and (strike_items or under_items):
+        for reg in regions:
+            cat_r = str(reg.get("category") or "").lower()
+            if cat_r in ("image", "chart", "header_image", "footer_image", "table"):
+                continue
+            c_r = str(reg.get("content") or "")
+            if not c_r or "<table" in c_r.lower() or "$" in c_r:
+                continue
+            bb_r = reg.get("bbox")
+            if not (isinstance(bb_r, (list, tuple)) and len(bb_r) == 4):
+                continue
+            rb_r = (float(bb_r[0]), float(bb_r[1]), float(bb_r[2]), float(bb_r[3]))
+            st_here = [it for it in strike_items if _box_contains_center(rb_r, it["bbox"], pad=24.0)]
+            ul_here = [it for it in under_items if _box_contains_center(rb_r, it["bbox"], pad=24.0)]
+            ir_st_ch = sum(len(str(it.get("text") or "").strip()) for it in st_here)
+            ir_ul_ch = sum(len(str(it.get("text") or "").strip()) for it in ul_here)
+            orig_ul_ch_before = sum(len(m.group(1)) for m in re.finditer(r"<u>(.*?)</u>", c_r, flags=re.S | re.I))
+            orig_st_ch_before = sum(len(m.group(1)) for m in re.finditer(r"~~([^~\n]+)~~", c_r))
+            if "~~" in c_r and st_here and orig_st_ch_before > 0:
+                _st_snaps[id(reg)] = (reg, c_r, orig_st_ch_before, ir_st_ch)
+                c_r = re.sub(r"~~([^~\n]+)~~", r"\1", c_r)
+                reg["content"] = c_r
+            if "<u>" in c_r.lower() and (ul_here or st_here) and orig_ul_ch_before > 0:
+                _ul_snaps[id(reg)] = (reg, c_r, orig_ul_ch_before, ir_ul_ch)
+                c_r = re.sub(r"</?u>", "", c_r, flags=re.I)
+                reg["content"] = c_r
+
     missed_decos: list[tuple[str, str, str, dict[str, Any], bool]] = []
     for item in strike_items:
         phrase, pbox = item["text"], item["bbox"]
         matched = False
-        for reg in regions:
-            if str(reg.get("category") or "").lower() in ("image", "chart", "header_image", "footer_image"):
-                continue
-            rb = tuple(float(v) for v in reg["bbox"])
-            if not _box_contains_center(rb, pbox, pad=28.0):
-                continue
+        for reg, rel_y in _ordered_cand_regions(pbox, 28.0):
+            content = str(reg.get("content") or "")
             new_c, changed = _wrap_phrase_in_markdown(
-                str(reg.get("content") or ""),
+                content,
                 phrase,
                 "~~",
                 "~~",
                 prev_ctx=item.get("prev", ""),
                 next_ctx=item.get("next", ""),
                 allow_glued_fallback=True,
+                rel_y=rel_y,
             )
+            if not changed and "<table" in content.lower() and _alnum_len(phrase) >= 2 and len(phrase.split()) <= 2:
+                # For `<br>`-stacked table cells (e.g. `10:00<br><del>Event</del>`), retry using same-column vertical neighbor words!
+                v_prev, v_next = _vertical_cell_ctx(pbox)
+                if v_prev or v_next:
+                    new_c, changed = _wrap_phrase_in_markdown(
+                        content,
+                        phrase,
+                        "~~",
+                        "~~",
+                        prev_ctx=v_prev,
+                        next_ctx=v_next,
+                        allow_glued_fallback=False,
+                        rel_y=rel_y,
+                    )
             if changed:
                 reg["content"] = new_c
                 n_strike += 1
@@ -1828,22 +2420,18 @@ def align_vector_text_decorations(regions: list[dict[str, Any]], ir: PdfPageIR) 
         phrase, pbox = item["text"], item["bbox"]
         in_phys_table = any(_box_contains_center(tb, pbox, pad=2.0) for tb in table_bboxes)
         matched = False
-        for reg in regions:
+        for reg, rel_y in _ordered_cand_regions(pbox, 28.0, table_pad=10.0):
             cat = str(reg.get("category") or "").lower()
-            if cat in ("image", "chart", "header_image", "footer_image"):
-                continue
-            # Never leak a table-interior underline (e.g. column header "2002") onto neighboring prose!
-            if in_phys_table and cat != "table":
-                continue
             content = str(reg.get("content") or "")
+            is_md_pipe_tbl = "|---" in content or "| ---" in content
+            # Never leak a table-interior underline (e.g. column header "2002") onto neighboring prose (allow Markdown pipe tables!)
+            if in_phys_table and cat != "table" and not is_md_pipe_tbl:
+                continue
             if cat == "table" or "<table" in content.lower():
                 if not _is_eligible_table_for_underline(
                     content, phrase, page_has_form_widgets=page_has_form_widgets, has_strike=has_strike
                 ):
                     continue
-            rb = tuple(float(v) for v in reg["bbox"])
-            if not _box_contains_center(rb, pbox, pad=(10.0 if cat == "table" else 28.0)):
-                continue
             new_c, changed = _wrap_phrase_in_markdown(
                 content,
                 phrase,
@@ -1852,6 +2440,7 @@ def align_vector_text_decorations(regions: list[dict[str, Any]], ir: PdfPageIR) 
                 prev_ctx=item.get("prev", ""),
                 next_ctx=item.get("next", ""),
                 allow_glued_fallback=has_strike,
+                rel_y=rel_y,
             )
             if changed:
                 reg["content"] = new_c
@@ -1997,7 +2586,7 @@ def align_vector_text_decorations(regions: list[dict[str, Any]], ir: PdfPageIR) 
                         not content
                         or "<table" in content.lower()
                         or "$" in content
-                        or content.lstrip().startswith("#")
+                        or ("\n" not in content and content.lstrip().startswith("#"))
                         or "☐" in content
                         or "☑" in content
                         or "[ ]" in content
@@ -2184,11 +2773,33 @@ def align_vector_text_decorations(regions: list[dict[str, Any]], ir: PdfPageIR) 
                 continue
             content = content[:s] + ot_f + span + ct_f + content[e:]
             n_strike += 1
-        # Law D: Flatten nested identical `<u>...<u>...</u>...</u>` tags
+        # Law D: Flatten nested `<u>...<u>...</u>...</u>`, heal hyphen-split URLs, and join contiguous wrapped redline spans
         if "<u>" in content:
             content = re.sub(r"<u>([^<]*)<u>([^<]*)</u>([^<]*)</u>", r"<u>\1\2\3</u>", content)
+            content = re.sub(r"(<u>https?://[^\s<]+)</u>-<u>([^\s<]+</u>)", r"\1-\2", content, flags=re.IGNORECASE)
+            if "<table" not in content.lower():
+                content = re.sub(r"</u>([ \t]+)<u>", r"\1", content)
+        if "~~" in content and "<table" not in content.lower():
+            content = re.sub(r"~~([ \t]*)~~", r"\1", content)
         if content != orig_c:
             reg["content"] = content
+
+    # Verify snapshot-regrounded regions against `min(orig_ch, ir_ch)` (the true PDFium target chars):
+    # - Keeps exact boundary fixes when VLM over-wrapped (e.g. `orig=60, ir=30, new=30`).
+    # - Automatically rolls back if PDFium vector matching failed to re-wrap its own detected spans (`new << ir`).
+    for rid, (reg, orig_c, orig_ul_ch, ir_ul_ch) in _ul_snaps.items():
+        cur_c = str(reg.get("content") or "")
+        new_ul_ch = sum(len(m.group(1)) for m in re.finditer(r"<u>(.*?)</u>", cur_c, flags=re.S | re.I))
+        tgt_ul = min(orig_ul_ch, ir_ul_ch)
+        if new_ul_ch < orig_ul_ch and tgt_ul > 0 and new_ul_ch < int(0.75 * tgt_ul):
+            if rid not in _st_snaps:
+                reg["content"] = orig_c
+    for _rid, (reg, orig_c, orig_st_ch, ir_st_ch) in _st_snaps.items():
+        cur_c = str(reg.get("content") or "")
+        new_st_ch = sum(len(m.group(1)) for m in re.finditer(r"~~([^~]+)~~", cur_c))
+        tgt_st = min(orig_st_ch, ir_st_ch)
+        if new_st_ch == 0 or (new_st_ch < orig_st_ch and tgt_st > 0 and new_st_ch < int(0.75 * tgt_st)):
+            reg["content"] = orig_c
 
     # Universal ISO-32000 heading hierarchy calibration (font-size tiers + bold/italic + section depth)
     h_stats = calibrate_heading_hierarchy_ir(regions, ir)
@@ -2207,6 +2818,110 @@ ground_vector_charts = calibrate_charts_universal
 # ---------------------------------------------------------------------------
 # Unified Entry Point
 # ---------------------------------------------------------------------------
+
+_ENC_TEXT_CATS = frozenset({
+    "text", "paragraph_title", "doc_title", "header", "footer",
+    "footnote", "aside_text", "abstract", "reference_content", "list",
+})
+_ENC_TOK_RE = re.compile(r"\w+", re.UNICODE)
+
+
+
+_TWOCOL_PAIR_RE = re.compile(r"^(\d{1,2})\.\s+(.+?)\s+(\d{1,2})\.\s+(.+)$")
+_TWOCOL_SINGLE_RE = re.compile(r"^(\d{1,2})\.\s+(.+)$")
+
+
+def _unwrap_two_col_numbered_lists(regions: list[dict[str, Any]]) -> int:
+    """Reorder row-merged 2-column sequential numbered lists (`1..m | m+1..`) into true numerical order."""
+    fixed = 0
+    for r in regions:
+        cat = str(r.get("category") or "").lower()
+        if cat not in _ENC_TEXT_CATS:
+            continue
+        c = str(r.get("content") or "")
+        if "\n" not in c or "<table" in c.lower():
+            continue
+        ls = [x.strip() for x in c.splitlines() if x.strip()]
+        if len(ls) < 3:
+            continue
+        left_items: list[tuple[int, str]] = []
+        right_items: list[tuple[int, str]] = []
+        ok = True
+        for x in ls:
+            mp = _TWOCOL_PAIR_RE.match(x)
+            if mp:
+                left_items.append((int(mp.group(1)), f"{mp.group(1)}. {mp.group(2).strip()}"))
+                right_items.append((int(mp.group(3)), f"{mp.group(3)}. {mp.group(4).strip()}"))
+            else:
+                ms = _TWOCOL_SINGLE_RE.match(x)
+                if ms:
+                    left_items.append((int(ms.group(1)), f"{ms.group(1)}. {ms.group(2).strip()}"))
+                else:
+                    ok = False
+                    break
+        if not (ok and len(left_items) >= 3 and len(right_items) >= 2):
+            continue
+        l_nums = [x[0] for x in left_items]
+        r_nums = [x[0] for x in right_items]
+        m = len(l_nums)
+        if l_nums == list(range(l_nums[0], l_nums[0] + m)) and r_nums == list(
+            range(l_nums[0] + m, l_nums[0] + m + len(r_nums))
+        ):
+            r["content"] = "\n".join([x[1] for x in left_items] + [x[1] for x in right_items])
+            fixed += 1
+    return fixed
+
+
+def _drop_enclosing_duplicate_regions(regions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop giant duplicate wrap-around prose boxes that enclose >=4 existing text regions with >=55% token overlap."""
+    if len(regions) < 5:
+        return regions
+
+    def _area(b: list[float]) -> float:
+        return max(0.0, float(b[2]) - float(b[0])) * max(0.0, float(b[3]) - float(b[1]))
+
+    def _inter(a: list[float], b: list[float]) -> float:
+        return max(0.0, min(float(a[2]), float(b[2])) - max(float(a[0]), float(b[0]))) * max(
+            0.0, min(float(a[3]), float(b[3])) - max(float(a[1]), float(b[1]))
+        )
+
+    drop_idx: set[int] = set()
+    for i, r in enumerate(regions):
+        if str(r.get("category") or "").lower() not in _ENC_TEXT_CATS:
+            continue
+        bb = r.get("bbox")
+        if not (isinstance(bb, (list, tuple)) and len(bb) == 4):
+            continue
+        ba = _area(bb)
+        if ba < 150000.0:
+            continue
+        rtoks = Counter(_ENC_TOK_RE.findall(str(r.get("content") or "").lower()))
+        n_rt = sum(rtoks.values())
+        if n_rt < 40:
+            continue
+        inside_cnt = 0
+        inside_toks: Counter[str] = Counter()
+        for j, o in enumerate(regions):
+            if i == j or str(o.get("category") or "").lower() not in _ENC_TEXT_CATS:
+                continue
+            ob = o.get("bbox")
+            if not (isinstance(ob, (list, tuple)) and len(ob) == 4):
+                continue
+            oa = _area(ob)
+            if oa <= 0.0 or oa >= ba * 0.85:
+                continue
+            if _inter(bb, ob) / oa >= 0.75:
+                inside_cnt += 1
+                inside_toks.update(_ENC_TOK_RE.findall(str(o.get("content") or "").lower()))
+        if inside_cnt >= 4:
+            inter_tok = sum((rtoks & inside_toks).values())
+            if inter_tok / max(1, n_rt) >= 0.55:
+                drop_idx.add(i)
+    if not drop_idx:
+        return regions
+    return [r for idx, r in enumerate(regions) if idx not in drop_idx]
+
+
 def apply_apache2_grounding(
     regions: list[dict[str, Any]],
     pdf_path: Path,
@@ -2219,20 +2934,40 @@ def apply_apache2_grounding(
     regs = copy.deepcopy(regions)
     stats = GroundingStats(mode=mode)
 
-    # Pure-structural HTML split-currency column merger & `<br>`-packed numeric row unpacker + inline chem normalization
-    # (Zero PDF read — runs cleanly in ALL modes incl. pure_vision!)
+    # Pure-structural HTML truncated-table closer, split-currency column merger, `~~ -> <del>` inside `<table>`,
+    # `<br>`-packed numeric row unpacker, and inline chem normalization (Zero PDF read — runs in ALL modes!)
     for reg in regs:
         cat_r = str(reg.get("category") or "").lower()
         c = str(reg.get("content") or "")
         if not c or cat_r == "chart" or reg.get("chart_json"):
             continue
         if "<table" in c.lower():
+            c_closed = close_truncated_html_table(c)
+            if c_closed != c:
+                c = c_closed
+                reg["content"] = c
+                stats.table_cells_verified += 1
             c3, n_curr = merge_split_currency_columns_html(c)
             if n_curr:
-                reg["content"] = c3
+                c = c3
+                reg["content"] = c
                 stats.table_cells_verified += n_curr
+            c4, n_del = normalize_table_strikethrough_html(c)
+            if n_del:
+                reg["content"] = c4
+                stats.table_cells_verified += n_del
     stats.table_cells_verified += unpack_br_packed_numeric_rows(regs)
     stats.prose_tokens_repaired += normalize_inline_chem_prose(regs)
+
+    # Pure-vision multi-view chart consensus (ZERO PDF read — strictly filters out ruler350/vecprompt!)
+    if mode in ("pure_vision", "open_weight_layout_only", "open_weight_grounding"):
+        for reg in regs:
+            views = reg.get("chart_views")
+            if isinstance(views, list) and len(views) >= 2:
+                chosen_pv = select_best_chart_view_pure_vision(views, reg.get("chart_view_tags"))
+                if chosen_pv is not None:
+                    reg["chart_json"] = chosen_pv
+                    reg["chart_markdown"] = chart_json_to_html_markdown(chosen_pv)
 
     if mode == "pure_vision":
         return regs, regions_to_markdown(regs), stats
@@ -2242,9 +2977,14 @@ def apply_apache2_grounding(
         stats.is_digital_pdf = ir.is_digital_pdf
         eff_derot_lo = ir.auto_derotate_cw if auto_derotate_cw is None else int(auto_derotate_cw)
         if eff_derot_lo == 0:
-            stats.bboxes_snapped = snap_layout_bboxes_to_pdf_ink(regs, ir)
+            stats.bboxes_snapped = snap_layout_bboxes_to_pdf_ink(
+                regs, ir, tighten_only=True, min_recall_long=0.60, min_iou=0.05
+            )
         return regs, regions_to_markdown(regs), stats
 
+    # Drop giant enclosing duplicate wrap-around prose boxes (100% geometric + token overlap)
+    regs = _drop_enclosing_duplicate_regions(regs)
+    _unwrap_two_col_numbered_lists(regs)
     need_paths = mode in ("open_weight_grounding", "document_parser_full")
     need_widgets = mode == "document_parser_full"
     ir = extract_pdf_page_ir(pdf_path, page_index=page_index, extract_paths=need_paths, extract_widgets=need_widgets)
@@ -2254,6 +2994,10 @@ def apply_apache2_grounding(
     # coordinates remain in native unrotated user space — skip raw-coord grounding to avoid corrupting upright text!
     eff_derot = ir.auto_derotate_cw if auto_derotate_cw is None else int(auto_derotate_cw)
     if eff_derot != 0:
+        # Pure-HTML + 180-deg mirrored-IR table colspan/rowspan conservation & duplicate table NMS are rotation-safe
+        stats.table_cells_verified += dedup_overlapping_tables_a2(regs) * 5
+        stats.table_cells_verified += repair_table_colspans_pdf_geom(regs, ir, derot_cw=eff_derot)
+        stats.table_cells_verified += collapse_stacked_top_banner_rows_a2(regs)
         stats.notes.append(f"auto_derotated_{eff_derot}cw_skip_raw_ir")
         return regs, regions_to_markdown(regs), stats
 
@@ -2298,7 +3042,10 @@ def apply_apache2_grounding(
     stats.prose_tokens_repaired += verify_digital_prose_tokens(regs, ir)
     stats.prose_tokens_repaired += ground_digital_prose_neuro_symbolic_a2(regs, ir)
     stats.prose_tokens_repaired += recover_omitted_digital_blocks(regs, ir)
+    stats.table_cells_verified += split_collapsed_table_numcols_a2(regs, ir)
     stats.table_cells_verified += repair_table_colspans_pdf_geom(regs, ir)
+    stats.table_cells_verified += repair_expired_left_rowspans_a2(regs, ir)
+    stats.table_cells_verified += collapse_stacked_top_banner_rows_a2(regs)
 
     if mode == "document_parser_full":
         stats.checkboxes_reconciled += replace_inline_img_checkboxes_a2(
@@ -2317,6 +3064,11 @@ def apply_apache2_grounding(
         if rescue_collapsed_vector_grid_tables_a2(regs, ir) > 0:
             stats.table_cells_verified += 50
             stats.notes.append("collapsed_vector_grid_table_rescued")
+        n_rg = rescue_defective_region_grids_a2(regs, ir)
+        if n_rg > 0:
+            stats.table_cells_verified += n_rg * 30
+            stats.notes.append("defective_region_grid_rescued")
+        stats.table_cells_verified += dedup_overlapping_tables_a2(regs) * 5
         stats.table_cells_verified += merge_contiguous_bordered_tables(regs, ir) * 10
         stats.table_cells_verified += verify_tables_universal(regs, ir)
         for reg in regs:

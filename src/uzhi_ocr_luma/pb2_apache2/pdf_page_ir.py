@@ -181,6 +181,7 @@ class PdfPageIR:
     white_masks: list[tuple[int, float, float, float, float]] = field(default_factory=list)
     tounicode_clean: bool = True
     auto_derotate_cw: int = 0
+    has_stroke_bold: bool = False
 
 
 def render_pdf_page_rgb(
@@ -299,20 +300,24 @@ def _box_pt_to_norm_page(
     return (round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2))
 
 
-def _page_has_invisible_ocr_layer(page_raw: Any) -> bool:
-    """Return True if >= 50% of PDF text objects use ISO-32000 Tr=3 (invisible OCR layer over scan)."""
+def _inspect_page_text_render_modes(page_raw: Any) -> tuple[bool, bool]:
+    """Inspect ISO-32000 text rendering modes: (has_invisible_ocr_tr3, has_stroke_bold_tr2)."""
     n_obj = int(pdfium_c.FPDFPage_CountObjects(page_raw))
     n_txt = 0
     n_invis = 0
+    n_stroke_bold = 0
     for i in range(min(n_obj, 8000)):
         o = pdfium_c.FPDFPage_GetObject(page_raw, i)
         if not o:
             continue
         if int(pdfium_c.FPDFPageObj_GetType(o)) == 1:  # FPDF_PAGEOBJ_TEXT
             n_txt += 1
-            if int(pdfium_c.FPDFTextObj_GetTextRenderMode(o)) == 3:
+            tr = int(pdfium_c.FPDFTextObj_GetTextRenderMode(o))
+            if tr == 3:
                 n_invis += 1
-    return n_txt > 0 and (n_invis / n_txt) >= 0.50
+            elif tr == 2:
+                n_stroke_bold += 1
+    return (n_txt > 0 and (n_invis / n_txt) >= 0.50), (n_stroke_bold > 0)
 
 
 def _is_garbled_text(text: str) -> bool:
@@ -337,7 +342,10 @@ def _is_garbled_text(text: str) -> bool:
 
 
 _ITAL_FONT_NAME_RE = _re.compile(
-    r"(?:italic|oblique|slant|ital\b|[-_]it\b|[-_]it(?=[0-9]|mt$|ps$|std$|pro$)|boldit|cmti)"
+    r"(?:italic|oblique|slant|ital\b|[-_]it\b|[-_]it(?=[0-9]|mt$|ps$|std$|pro$)|[-_]obl(?:ique)?\b|\.(?:i|bi)$|boldit|cmti)"
+)
+_BOLD_FONT_NAME_RE = _re.compile(
+    r"(?:bold|black|heavy|semibold|demibold|[-_]bd\b|\.(?:b|bi)$)"
 )
 _MOJI_INTRA_RE = _re.compile(r'[A-Za-z\u00c0-\u024f][!%"#$][A-Za-z\u00c0-\u024f]')
 _OVERSTRIKE_DIAC_RE = _re.compile(r"[A-Za-z][\u00af\u00b4\u00a8\u02c6\u02dc\u02c7\u02d8\u02d9\u02da\u02db\u02dd][A-Za-z]")
@@ -371,11 +379,7 @@ def _get_font_info(textpage_raw: Any, char_idx: int) -> tuple[str, int, float, b
     lname = name.lower()
     is_bold = (
         (weight >= 600)
-        or ("bold" in lname)
-        or ("black" in lname)
-        or ("heavy" in lname)
-        or ("semibold" in lname)
-        or ("demibold" in lname)
+        or bool(_BOLD_FONT_NAME_RE.search(lname))
         or bool(flags.value & (1 << 18))
     )
     is_italic = bool(_ITAL_FONT_NAME_RE.search(lname)) or bool(flags.value & (1 << 6))
@@ -420,10 +424,12 @@ def _extract_words_and_lines(
         disp_h_pt = max(1.0, float(h_pt))
 
         words: list[PdfWord] = []
+        word_chars: list[list[PdfChar]] = []
         markers: list[PdfMarker] = []
         all_chars: list[PdfChar] = []
 
         cur_chars: list[str] = []
+        cur_pdf_chars: list[PdfChar] = []
         cur_boxes: list[tuple[float, float, float, float]] = []
         cur_ink_boxes: list[tuple[float, float, float, float]] = []
         cur_sizes: list[float] = []
@@ -437,10 +443,10 @@ def _extract_words_and_lines(
         cur_font = ""
 
         def flush_word() -> None:
-            nonlocal cur_chars, cur_boxes, cur_ink_boxes, cur_sizes, cur_fs_norms, cur_baselines
+            nonlocal cur_chars, cur_pdf_chars, cur_boxes, cur_ink_boxes, cur_sizes, cur_fs_norms, cur_baselines
             nonlocal cur_weights, cur_bold, cur_italic, cur_horiz, cur_light, cur_font
             if not cur_chars or not cur_boxes:
-                cur_chars, cur_boxes, cur_ink_boxes, cur_sizes, cur_fs_norms, cur_baselines, cur_weights = [], [], [], [], [], [], []
+                cur_chars, cur_pdf_chars, cur_boxes, cur_ink_boxes, cur_sizes, cur_fs_norms, cur_baselines, cur_weights = [], [], [], [], [], [], [], []
                 cur_bold = cur_italic = cur_horiz = cur_light = 0
                 cur_font = ""
                 return
@@ -476,11 +482,12 @@ def _extract_words_and_lines(
                         ink_bbox=ink_b,
                     )
                 )
+                word_chars.append(list(cur_pdf_chars))
                 if not any(ch.isalnum() for ch in wtext) and (
                     any(ch in _BULLET_MARKER_CHARS for ch in wtext) or len(wtext) <= 3
                 ):
                     markers.append(PdfMarker(text=wtext, bbox=ink_b))
-            cur_chars, cur_boxes, cur_ink_boxes, cur_sizes, cur_fs_norms, cur_baselines, cur_weights = [], [], [], [], [], [], []
+            cur_chars, cur_pdf_chars, cur_boxes, cur_ink_boxes, cur_sizes, cur_fs_norms, cur_baselines, cur_weights = [], [], [], [], [], [], [], []
             cur_bold = cur_italic = cur_horiz = cur_light = 0
             cur_font = ""
 
@@ -543,6 +550,15 @@ def _extract_words_and_lines(
                     cand_scaled = fsz_raw * mat_scale
                     if em_h_pt > 1.5 and abs(cand_scaled - em_h_pt) < abs(fsz_raw - em_h_pt):
                         fsz = cand_scaled
+                # ISO-32000 synthetic oblique/italic text matrix shear (c / d >= 0.14 on upright horizontal text)
+                if (
+                    (not is_i)
+                    and char_mat.d > 0.1
+                    and abs(char_mat.a) > 0.1
+                    and abs(char_mat.b) < 0.05 * abs(char_mat.a)
+                    and (char_mat.c / char_mat.d) >= 0.14
+                ):
+                    is_i = True
 
             is_h = True
             if has_angle:
@@ -562,10 +578,15 @@ def _extract_words_and_lines(
             else:
                 base_y = round(em_box[3] - 0.2 * fs_norm, 2)
 
-            # Final sanity guard: rendered typographic font size cannot be < 45% of its own tight glyph height
+            # Final sanity guard: rendered typographic font size cannot be smaller than its own tight glyph height;
+            # never let a bloated /FontBBox (em_h_norm > 2.6 * tight_h_norm) inflate a valid Tf*Tm font size!
             tight_h_norm = max(0.5, tight_box[3] - tight_box[1])
-            if fs_norm < max(tight_h_norm * 0.90, em_h_norm * 0.42):
+            em_bloated = (em_h_norm > 2.6 * tight_h_norm) and (fs_norm >= tight_h_norm * 0.90)
+            if (not em_bloated) and fs_norm < max(tight_h_norm * 0.90, em_h_norm * 0.42):
                 fs_norm = round(em_h_norm * 0.85, 2)
+                fsz = round(fs_norm * disp_h_pt / 1000.0, 2)
+            elif fs_norm < tight_h_norm * 0.90:
+                fs_norm = round(tight_h_norm * 1.25, 2)
                 fsz = round(fs_norm * disp_h_pt / 1000.0, 2)
 
             # Clamp bloated `/FontBBox` em-box vertically to baseline-anchored typographic ink bounds
@@ -584,20 +605,19 @@ def _extract_words_and_lines(
                 if lum >= 165.0:
                     is_light = True
 
-            all_chars.append(
-                PdfChar(
-                    ch=ch,
-                    bbox=ink_box,
-                    baseline_y=round(base_y, 2),
-                    font_size_norm=fs_norm,
-                    font_size=round(fsz, 2),
-                    font_name=fname,
-                    is_bold=is_b,
-                    is_italic=is_i,
-                    is_horiz=is_h,
-                    is_light=is_light,
-                )
+            pchar = PdfChar(
+                ch=ch,
+                bbox=ink_box,
+                baseline_y=round(base_y, 2),
+                font_size_norm=fs_norm,
+                font_size=round(fsz, 2),
+                font_name=fname,
+                is_bold=is_b,
+                is_italic=is_i,
+                is_horiz=is_h,
+                is_light=is_light,
             )
+            all_chars.append(pchar)
 
             # Split word if horizontal gap or line break is significant
             if prev_box is not None:
@@ -609,6 +629,7 @@ def _extract_words_and_lines(
             if not cur_font:
                 cur_font = fname
             cur_chars.append(ch)
+            cur_pdf_chars.append(pchar)
             cur_boxes.append(em_box)
             cur_ink_boxes.append(ink_box)
             cur_sizes.append(fsz)
@@ -626,33 +647,57 @@ def _extract_words_and_lines(
             prev_box = em_box
         flush_word()
 
-        # Group words into visual lines by vertical overlap and attach character streams
+        # Group words into visual lines using non-avalanche median height & exact per-word char ownership
         lines: list[PdfLine] = []
         if words:
-            sorted_w = sorted(words, key=lambda w: (round((w.bbox[1] + w.bbox[3]) * 0.5, 1), w.bbox[0]))
-            buckets: list[list[PdfWord]] = []
-            for w in sorted_w:
-                wy = (w.bbox[1] + w.bbox[3]) * 0.5
-                wh = max(2.0, w.bbox[3] - w.bbox[1])
-                placed = False
-                for b in reversed(buckets[-8:]):
-                    by = sum((x.bbox[1] + x.bbox[3]) * 0.5 for x in b) / len(b)
-                    bh = max(2.0, max(x.bbox[3] - x.bbox[1] for x in b))
-                    if abs(wy - by) <= max(wh, bh) * 0.55:
-                        b.append(w)
-                        placed = True
-                        break
-                if not placed:
-                    buckets.append([w])
+            def _wb(w_obj: PdfWord) -> tuple[float, float, float, float]:
+                return w_obj.ink_bbox if w_obj.ink_bbox is not None else w_obj.bbox
 
-            # Index chars by vertical midpoint for fast line assignment
-            chars_by_y = sorted(all_chars, key=lambda c: (0.5 * (c.bbox[1] + c.bbox[3]), c.bbox[0]))
-            for b in buckets:
-                b.sort(key=lambda w: w.bbox[0])
-                lx0 = min(w.bbox[0] for w in b)
-                ly0 = min(w.bbox[1] for w in b)
-                lx1 = max(w.bbox[2] for w in b)
-                ly1 = max(w.bbox[3] for w in b)
+            indexed_w = sorted(
+                enumerate(words),
+                key=lambda iw: (round((_wb(iw[1])[1] + _wb(iw[1])[3]) * 0.5, 1), _wb(iw[1])[0]),
+            )
+            # Each bucket stores list of word indices grouped by clamped visual ink vertical band
+            buckets: list[list[int]] = []
+            for wi, w in indexed_w:
+                wbb = _wb(w)
+                wy = (wbb[1] + wbb[3]) * 0.5
+                wh = max(2.0, wbb[3] - wbb[1])
+                placed = False
+                best_b: list[int] | None = None
+                best_dy = 1e9
+                for b in reversed(buckets[-12:]):
+                    b_ys = sorted((_wb(words[k])[1] + _wb(words[k])[3]) * 0.5 for k in b)
+                    b_hs = sorted(max(2.0, _wb(words[k])[3] - _wb(words[k])[1]) for k in b)
+                    by_med = b_ys[len(b_ys) // 2]
+                    bh_med = b_hs[len(b_hs) // 2]
+                    h_min = min(wh, bh_med)
+                    h_max = max(wh, bh_med)
+                    # Prevent giant decorative glyphs from swallowing nearby body lines
+                    if h_max > 2.2 * h_min:
+                        continue
+                    dy = abs(wy - by_med)
+                    if dy <= h_max * 0.52 and dy < best_dy:
+                        # Require vertical overlap with bucket median band (blocks stacked-line chaining)
+                        by0_m = by_med - 0.5 * bh_med
+                        by1_m = by_med + 0.5 * bh_med
+                        ov = min(wbb[3], by1_m) - max(wbb[1], by0_m)
+                        if ov >= 0.20 * h_min:
+                            best_dy = dy
+                            best_b = b
+                if best_b is not None:
+                    best_b.append(wi)
+                    placed = True
+                if not placed:
+                    buckets.append([wi])
+
+            for b_idxs in buckets:
+                b_idxs.sort(key=lambda k: words[k].bbox[0])
+                b = [words[k] for k in b_idxs]
+                lx0 = min(_wb(w)[0] for w in b)
+                ly0 = min(_wb(w)[1] for w in b)
+                lx1 = max(_wb(w)[2] for w in b)
+                ly1 = max(_wb(w)[3] for w in b)
                 ltext = " ".join(w.text for w in b)
                 lsz = (
                     float(np.median([w.font_size for w in b if w.font_size > 0]))
@@ -661,37 +706,26 @@ def _extract_words_and_lines(
                 )
                 lb = sum(len(w.text) for w in b if w.is_bold) * 2 >= max(1, sum(len(w.text) for w in b))
                 li = sum(len(w.text) for w in b if w.is_italic) * 2 >= max(1, sum(len(w.text) for w in b))
-                # Collect characters falling inside this line's y-band and x-span
-                lmid = 0.5 * (ly0 + ly1)
-                lh = max(3.0, ly1 - ly0)
-                raw_lc = [
-                    c
-                    for c in chars_by_y
-                    if abs(0.5 * (c.bbox[1] + c.bbox[3]) - lmid) <= lh * 0.60
-                    and (lx0 - 3.0) <= 0.5 * (c.bbox[0] + c.bbox[2]) <= (lx1 + 3.0)
-                ]
-                raw_lc.sort(key=lambda c: c.bbox[0])
-                # Insert synthetic spaces using word boundaries AND horizontal gap so large-font lines keep spaces!
-                word_starts = [w.bbox[0] for w in b]
+                # Build exact non-overlapping character stream directly from word-owned PdfChars
                 lchars: list[PdfChar] = []
-                for idx_c, c in enumerate(raw_lc):
-                    if idx_c > 0:
-                        prev_c = raw_lc[idx_c - 1]
-                        gap = c.bbox[0] - prev_c.bbox[2]
-                        ref_fs = max(2.5, prev_c.font_size_norm or lh)
-                        crossed_word = any((prev_c.bbox[2] - 0.5) <= ws <= (c.bbox[0] + 0.5) for ws in word_starts[1:])
-                        if crossed_word or gap > max(1.2, ref_fs * 0.14):
-                            lchars.append(
-                                PdfChar(
-                                    ch=" ",
-                                    bbox=(prev_c.bbox[2], prev_c.bbox[1], c.bbox[0], prev_c.bbox[3]),
-                                    baseline_y=prev_c.baseline_y,
-                                    font_size_norm=prev_c.font_size_norm,
-                                    font_size=prev_c.font_size,
-                                    is_horiz=prev_c.is_horiz,
-                                )
+                for idx_b, wi in enumerate(b_idxs):
+                    wcs = word_chars[wi]
+                    if not wcs:
+                        continue
+                    if idx_b > 0 and lchars:
+                        prev_c = lchars[-1]
+                        first_c = wcs[0]
+                        lchars.append(
+                            PdfChar(
+                                ch=" ",
+                                bbox=(prev_c.bbox[2], prev_c.bbox[1], max(prev_c.bbox[2], first_c.bbox[0]), prev_c.bbox[3]),
+                                baseline_y=prev_c.baseline_y,
+                                font_size_norm=prev_c.font_size_norm,
+                                font_size=prev_c.font_size,
+                                is_horiz=prev_c.is_horiz,
                             )
-                    lchars.append(c)
+                        )
+                    lchars.extend(wcs)
                 lines.append(
                     PdfLine(
                         text=ltext,
@@ -707,6 +741,95 @@ def _extract_words_and_lines(
         return words, lines, markers, garbled, tu_clean
     finally:
         tp.close()
+
+
+def split_pdf_line_by_column_gaps(
+    line: PdfLine,
+    *,
+    min_gap_norm: float = 16.0,
+    gap_fs_mult: float = 2.2,
+) -> list[PdfLine]:
+    """Split a multi-column `PdfLine` into single-column segments at wide horizontal column gutters."""
+    words = line.words
+    if len(words) < 2:
+        return [line]
+    splits: list[int] = [0]
+    for i in range(1, len(words)):
+        prev_w = words[i - 1]
+        cur_w = words[i]
+        gap = cur_w.bbox[0] - prev_w.bbox[2]
+        pfs = prev_w.font_size_norm or 0.0
+        cfs = cur_w.font_size_norm or 0.0
+        min_fs = max(6.0, min(pfs, cfs) if (pfs > 0 and cfs > 0) else max(pfs, cfs))
+        sz_jump = (
+            prev_w.font_size > 1.0
+            and cur_w.font_size > 1.0
+            and max(prev_w.font_size, cur_w.font_size) / min(prev_w.font_size, cur_w.font_size) >= 1.45
+        )
+        # Keep right-aligned same-size trailing TOC page number attached to its entry when followed by end-of-line or column break
+        is_right_aligned_toc_num = (
+            (not sz_jump)
+            and cur_w.text.isdigit()
+            and 1 <= len(cur_w.text) <= 4
+            and cur_w.is_bold
+            and (not prev_w.is_bold)
+            and gap <= 68.0
+            and (
+                i + 1 == len(words)
+                or (words[i + 1].bbox[0] - cur_w.bbox[2]) > max(min_gap_norm, gap_fs_mult * min_fs)
+                or (
+                    words[i + 1].font_size > 1.0
+                    and cur_w.font_size > 1.0
+                    and max(words[i + 1].font_size, cur_w.font_size) / min(words[i + 1].font_size, cur_w.font_size) >= 1.45
+                )
+            )
+        )
+        if (not is_right_aligned_toc_num) and (gap > max(min_gap_norm, gap_fs_mult * min_fs) or (sz_jump and gap > 10.0)):
+            splits.append(i)
+    if len(splits) == 1:
+        return [line]
+    splits.append(len(words))
+
+    lchars = line.chars
+    out: list[PdfLine] = []
+    for seg_i in range(len(splits) - 1):
+        sub_w = words[splits[seg_i] : splits[seg_i + 1]]
+        if not sub_w:
+            continue
+        sx0 = min(w.bbox[0] for w in sub_w)
+        sy0 = min(w.bbox[1] for w in sub_w)
+        sx1 = max(w.bbox[2] for w in sub_w)
+        sy1 = max(w.bbox[3] for w in sub_w)
+        stext = " ".join(w.text for w in sub_w)
+        ssz_vals = [w.font_size for w in sub_w if w.font_size > 0]
+        ssz = float(np.median(ssz_vals)) if ssz_vals else line.font_size
+        tot_len = max(1, sum(len(w.text) for w in sub_w))
+        sb = sum(len(w.text) for w in sub_w if w.is_bold) * 2 >= tot_len
+        si = sum(len(w.text) for w in sub_w if w.is_italic) * 2 >= tot_len
+        sub_c: list[PdfChar] = []
+        if lchars:
+            for c in lchars:
+                if c.ch.isspace():
+                    if sub_c and not sub_c[-1].ch.isspace() and (sx0 - 1.0) <= c.bbox[0] and c.bbox[2] <= (sx1 + 1.0):
+                        sub_c.append(c)
+                else:
+                    cx = 0.5 * (c.bbox[0] + c.bbox[2])
+                    if (sx0 - 2.0) <= cx <= (sx1 + 2.0):
+                        sub_c.append(c)
+            while sub_c and sub_c[-1].ch.isspace():
+                sub_c.pop()
+        out.append(
+            PdfLine(
+                text=stext,
+                bbox=(round(sx0, 2), round(sy0, 2), round(sx1, 2), round(sy1, 2)),
+                words=tuple(sub_w),
+                font_size=round(ssz, 2),
+                is_bold=sb,
+                is_italic=si,
+                chars=tuple(sub_c),
+            )
+        )
+    return out if out else [line]
 
 
 def _compose_matrix(
@@ -755,6 +878,7 @@ def _extract_vector_paths(
     has_stroke_w = hasattr(pdfium_c, "FPDFPageObj_GetStrokeWidth")
     has_dash_c = hasattr(pdfium_c, "FPDFPageObj_GetDashCount")
     has_bounds = hasattr(pdfium_c, "FPDFPageObj_GetBounds")
+    has_trans = hasattr(pdfium_c, "FPDFPageObj_HasTransparency")
 
     def process_image_obj(obj: Any) -> None:
         if not has_bounds:
@@ -881,6 +1005,13 @@ def _extract_vector_paths(
             and fill_rgb[2] >= 240
             and fill_alpha >= 235
         )
+        is_opaque_panel_fill = (
+            filled
+            and fill_rgb is not None
+            and fill_alpha >= 250
+            and min(fill_rgb) >= 150
+            and (not has_trans or not bool(pdfium_c.FPDFPageObj_HasTransparency(obj)))
+        )
         # Skip thick stroke banners (> 3.5 pt) from thin text-rule extraction
         thick_stroke_banner = stroked and (not filled) and stroke_w_pt > 3.5
 
@@ -902,8 +1033,11 @@ def _extract_vector_paths(
             if bw < 0.2 and bh < 0.2:
                 continue
 
-            # Record opaque near-white filled masks for Painter's Algorithm Z-order occlusion
-            if is_white_fill and bh >= 6.0 and bw >= 6.0 and (bw < 960.0 or bh < 960.0):
+            # Record opaque filled masks (near-white or opaque light banner panels) for Painter's Algorithm Z-order occlusion
+            if (bw < 960.0 or bh < 960.0) and (
+                (is_white_fill and bh >= 6.0 and bw >= 6.0)
+                or (is_opaque_panel_fill and bh >= 18.0 and bw >= 80.0)
+            ):
                 white_masks.append((seqno, x0, y0, x1, y1))
 
             # Thin horizontal bar or horizontal stroke
@@ -1281,9 +1415,52 @@ def _detect_pdf_auto_derotate_cw(page: pdfium.PdfPage) -> int:
         if tot < 80:
             return 0
         dom_cw, cnt = dirs.most_common(1)[0]
-        if dom_cw != 0 and (cnt / float(tot)) >= 0.70:
-            return int(dom_cw)
-        return 0
+        if dom_cw == 0 or (cnt / float(tot)) < 0.70:
+            return 0
+        # Physical reading-vector verification using consecutive ASCII letter charboxes:
+        # Prevents double-flipped Y-matrix upright PDFs (where GetCharAngle reports 180 deg
+        # even though characters advance left-to-right!) from being falsely rotated upside down.
+        dx_pos = dx_neg = dy_pos = dy_neg = 0
+        prev_ok = False
+        prev_cx = prev_cy = 0.0
+        for i in range(min(n_chars, 2000)):
+            uc = int(pdfium_c.FPDFText_GetUnicode(tp_raw, i))
+            is_ltr_alpha = (65 <= uc <= 90) or (97 <= uc <= 122)
+            if not is_ltr_alpha:
+                prev_ok = False
+                continue
+            try:
+                l_pt, b_pt, r_pt, t_pt = textpage.get_charbox(i)
+            except Exception:
+                prev_ok = False
+                continue
+            cx, cy = 0.5 * (l_pt + r_pt), 0.5 * (b_pt + t_pt)
+            if prev_ok:
+                ddx, ddy = cx - prev_cx, cy - prev_cy
+                dist = (ddx * ddx + ddy * ddy) ** 0.5
+                if 0.8 <= dist <= 24.0:
+                    if abs(ddx) >= 2.0 * abs(ddy):
+                        if ddx > 0:
+                            dx_pos += 1
+                        else:
+                            dx_neg += 1
+                    elif abs(ddy) >= 2.0 * abs(ddx):
+                        if ddy > 0:
+                            dy_pos += 1
+                        else:
+                            dy_neg += 1
+            prev_cx, prev_cy, prev_ok = cx, cy, True
+        tot_h = dx_pos + dx_neg
+        tot_v = dy_pos + dy_neg
+        if dom_cw == 180:
+            # Upright LTR text moves +x; genuine 180-deg upside-down text moves -x
+            if tot_h >= 20 and (dx_pos / float(tot_h)) >= 0.60:
+                return 0
+        elif dom_cw in (90, 270):
+            # Genuine sideways text advances predominantly vertically (not horizontally)
+            if tot_h >= 30 and tot_h > 2 * tot_v:
+                return 0
+        return int(dom_cw)
     finally:
         textpage.close()
 
@@ -1319,7 +1496,7 @@ def extract_pdf_page_ir(
             page = doc[page_index]
             try:
                 w_pt, h_pt = page.get_size()
-                invisible_ocr = _page_has_invisible_ocr_layer(page.raw)
+                invisible_ocr, has_stroke_bold = _inspect_page_text_render_modes(page.raw)
                 words, lines, markers, garbled, tu_clean = _extract_words_and_lines(page)
                 non_ws_chars = sum(len(w.text) for w in words)
                 is_digital = (non_ws_chars >= 16) and (not garbled) and (not invisible_ocr)
@@ -1357,6 +1534,7 @@ def extract_pdf_page_ir(
                     images=images,
                     white_masks=white_masks,
                     tounicode_clean=tu_clean,
+                    has_stroke_bold=has_stroke_bold,
                     auto_derotate_cw=auto_derot_cw,
                 )
             finally:

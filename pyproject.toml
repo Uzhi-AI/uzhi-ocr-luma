@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "uzhi-ocr-luma"
-version = "3.2.5"
+version = "3.4.0"
 description = "Uzhi-OCR-Luma (KingdomAI / 优智科技): Ultra-Compact 0.85B Apache-2.0 Single-Model Document Parsing VLM & Serving SDK"
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -25,7 +25,7 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/Uzhi-AI/uzhi-ocr-luma"
 Repository = "https://github.com/Uzhi-AI/uzhi-ocr-luma"
-HuggingFace = "https://huggingface.co/Uzhi-AI/Uzhi-OCR-Luma-3.1"
+HuggingFace = "https://huggingface.co/Uzhi-AI/Uzhi-OCR-Luma-3.4"
 ModelScope = "https://modelscope.cn/models/Uzhi-AI/Uzhi-OCR-Luma-3.1"
 
 [project.optional-dependencies]

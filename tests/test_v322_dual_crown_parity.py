@@ -43,7 +43,7 @@ def _load_script(name: str):
 
 
 def test_physrect_zero_neural_static_audit_and_luma_rigid_profile() -> None:
-    assert __version__ == "3.2.5"
+    assert __version__ == "3.4.0"
     src_path = Path(__file__).resolve().parents[1] / "src" / "uzhi_ocr_luma" / "physrect.py"
     tree = ast.parse(src_path.read_text(encoding="utf-8"))
     banned = {"torch", "torchvision", "onnx", "onnxruntime", "paddle", "paddleocr", "tensorflow", "uvdoc", "cupy"}

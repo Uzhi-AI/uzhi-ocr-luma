@@ -15,7 +15,7 @@ from uzhi_ocr_luma.serve import create_app
 
 
 def test_version_and_defaults() -> None:
-    assert __version__ == "3.2.5"
+    assert __version__ == "3.4.0"
     cfg = UzhiOCRLumaConfig()
     assert cfg.pipeline_mode == "adaptive_1p5"
     assert cfg.model_name == "uzhi-ocr-luma-3.1"

@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from .pdf_page_ir import PdfPageIR
@@ -486,3 +487,453 @@ def needs_legend_expanded_crop(chart_obj: dict[str, Any] | None, raw_text: str =
     if tot_cnt >= 3 and sq_cnt >= 3 and sq_cnt / float(tot_cnt) >= 0.6:
         return True
     return False
+
+
+def _raster_ink_row_bands(gray: np.ndarray, x0: int, y0: int, x1: int, y1: int) -> list[tuple[int, int, float]]:
+    """Find contiguous horizontal ink bands inside pixel box `[x0:x1, y0:y1]` returning `(top, bot, y_center)`."""
+    h, w = gray.shape
+    px0 = max(0, min(w - 1, x0))
+    py0 = max(0, min(h - 1, y0))
+    px1 = max(px0 + 1, min(w, x1))
+    py1 = max(py0 + 1, min(h, y1))
+    sub = gray[py0:py1, px0:px1] < 215.0
+    row_has = sub.sum(axis=1) >= 2
+    bands: list[tuple[int, int, float]] = []
+    i, n_r = 0, len(row_has)
+    while i < n_r:
+        if row_has[i]:
+            j = i
+            while j < n_r and (row_has[j] or (j + 1 < n_r and row_has[j + 1])):
+                j += 1
+            if j - i >= 3:
+                bands.append((py0 + i, py0 + j - 1, py0 + 0.5 * (i + j - 1)))
+            i = j
+        else:
+            i += 1
+    return bands
+
+
+def overlay_self_calibrated_ruler_on_crop(
+    crop_img: Image.Image,
+    strip_regions: list[dict[str, Any]],
+    *,
+    strip_frac: float = 0.26,
+    min_ticks: int = 4,
+) -> tuple[Image.Image | None, LinearAxisCalibration | None]:
+    """100% pure-vision Self-Ruler TTC: calibrate a linear Y-axis strictly from the VLM's own
+    OCR boxes on the left strip + sub-pixel raster ink centroids (ZERO PDF text/vector read!).
+    """
+    cw, ch = crop_img.size
+    if cw < 180 or ch < 140 or not strip_regions:
+        return None, None
+    gray = np.asarray(crop_img.convert("L"), dtype=np.float32)
+
+    # Collect (x0_norm, x1_norm, cx_norm, cy_norm, val, is_pct) in full-crop [0..1000] coordinates
+    nums: list[tuple[float, float, float, float, float, bool]] = []
+    for reg in strip_regions:
+        bb = reg.get("bbox")
+        if not isinstance(bb, (list, tuple)) or len(bb) != 4:
+            continue
+        sx0, sy0, sx1, sy1 = (float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3]))
+        # Map strip [0..1000] X coordinates into full-crop [0..1000]
+        cx0 = max(0.0, min(1000.0, sx0 * strip_frac))
+        cx1 = max(cx0 + 1.0, min(1000.0, sx1 * strip_frac))
+        cy0 = max(0.0, min(1000.0, sy0))
+        cy1 = max(cy0 + 1.0, min(1000.0, sy1))
+        raw_txt = str(reg.get("content") or "").strip()
+        if not raw_txt:
+            continue
+        lines = [ln.strip() for ln in raw_txt.splitlines() if ln.strip()]
+        parsed_lines: list[tuple[float, bool]] = []
+        for ln in lines:
+            tok = ln.replace(" ", "") if re.match(r"^\d{1,3}(?:\s+\d{3})+$", ln) else ln
+            if _TICK_NUM_RE.match(tok):
+                v, is_p = _parse_tick_number(tok)
+                if v is not None:
+                    parsed_lines.append((v, is_p))
+        if not parsed_lines:
+            continue
+
+        px0, py0 = int(round(cx0 / 1000.0 * cw)), int(round(cy0 / 1000.0 * ch))
+        px1, py1 = int(round(cx1 / 1000.0 * cw)), int(round(cy1 / 1000.0 * ch))
+        bands = _raster_ink_row_bands(gray, max(0, px0 - 4), max(0, py0 - 4), min(cw, px1 + 4), min(ch, py1 + 4))
+
+        if len(parsed_lines) == 1:
+            v, is_p = parsed_lines[0]
+            if len(bands) == 1:
+                cy_norm = bands[0][2] / float(ch) * 1000.0
+            else:
+                cy_norm = 0.5 * (cy0 + cy1)
+            nums.append((cx0, cx1, 0.5 * (cx0 + cx1), cy_norm, v, is_p))
+        else:
+            k = len(parsed_lines)
+            if len(bands) == k:
+                for (v, is_p), b in zip(parsed_lines, bands, strict=True):
+                    cy_norm = b[2] / float(ch) * 1000.0
+                    nums.append((cx0, cx1, 0.5 * (cx0 + cx1), cy_norm, v, is_p))
+            elif len(bands) >= 2:
+                y_top = bands[0][2] / float(ch) * 1000.0
+                y_bot = bands[-1][2] / float(ch) * 1000.0
+                for idx_l, (v, is_p) in enumerate(parsed_lines):
+                    frac = idx_l / float(max(1, k - 1))
+                    nums.append((cx0, cx1, 0.5 * (cx0 + cx1), y_top + frac * (y_bot - y_top), v, is_p))
+
+    if len(nums) < min_ticks:
+        return None, None
+
+    best_cal: LinearAxisCalibration | None = None
+    best_len = 0
+    for ci_x in (1, 0, 2):
+        for item in nums:
+            col = [n for n in nums if abs(n[ci_x] - item[ci_x]) <= 45.0]
+            if len(col) < min_ticks:
+                continue
+            col.sort(key=lambda t: t[3])
+            uniq: list[tuple[float, float, float, float, float, bool]] = []
+            for c in col:
+                if not uniq or abs(c[3] - uniq[-1][3]) > 15.0:
+                    uniq.append(c)
+            run = _longest_linear_tick_run(
+                uniq, coord_idx=3, descending_vals=True, min_ticks=min_ticks, min_step_norm=35.0
+            )
+            if len(run) > best_len:
+                vals = [c[4] for c in run]
+                ys = [c[3] for c in run]
+                dy = [ys[i + 1] - ys[i] for i in range(len(ys) - 1)]
+                med_dy = sorted(dy)[len(dy) // 2]
+                is_pct = sum(1 for c in run if c[5]) >= len(run) // 2
+                anchor = max(c[1] for c in run)
+                best_len = len(run)
+                best_cal = LinearAxisCalibration(
+                    orientation="y",
+                    tick_coords_norm=tuple(ys),
+                    tick_values=tuple(vals),
+                    axis_anchor_norm=anchor,
+                    is_percent=is_pct,
+                    step_value=vals[0] - vals[1],
+                    step_norm=med_dy,
+                )
+
+    if best_cal is None:
+        return None, None
+
+    font_sz = max(11, min(15, int(round(ch / 65.0))))
+    font = _load_small_font(font_sz)
+    crop_rgba = crop_img.convert("RGBA")
+    label_strip_w = 56
+    canvas = Image.new("RGBA", (cw + label_strip_w, ch), (255, 255, 255, 255))
+    canvas.paste(crop_rgba, (0, 0))
+    overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    plot_x0 = max(4, min(cw - 24, int(round((best_cal.axis_anchor_norm / 1000.0) * cw)) + 6))
+    plot_x1 = cw - 2
+
+    def _ny(v: float) -> int:
+        return int(round((v / 1000.0) * ch))
+
+    for i in range(len(best_cal.tick_coords_norm)):
+        yc = _ny(best_cal.tick_coords_norm[i])
+        if 0 <= yc < ch:
+            draw.line([(plot_x0, yc), (plot_x1, yc)], fill=(30, 90, 175, 95), width=1)
+            lbl = _format_tick_value(best_cal.tick_values[i], best_cal.is_percent)
+            draw.text((cw + 4, max(0, yc - font_sz // 2 - 1)), lbl, fill=(20, 60, 130, 235), font=font)
+        if i + 1 < len(best_cal.tick_coords_norm):
+            ya, yb = best_cal.tick_coords_norm[i], best_cal.tick_coords_norm[i + 1]
+            va, vb = best_cal.tick_values[i], best_cal.tick_values[i + 1]
+            for frac, alpha, show_lbl in ((0.50, 75, True), (0.25, 42, False), (0.75, 42, False)):
+                ysub = _ny(ya + frac * (yb - ya))
+                if not (0 <= ysub < ch):
+                    continue
+                for xx in range(plot_x0, plot_x1, 8):
+                    draw.line([(xx, ysub), (min(plot_x1, xx + 3), ysub)], fill=(45, 110, 185, alpha), width=1)
+                if show_lbl and abs(_ny(yb) - _ny(ya)) >= font_sz * 1.9:
+                    lbl = _format_tick_value(va + frac * (vb - va), best_cal.is_percent)
+                    draw.text((cw + 4, max(0, ysub - font_sz // 2 - 1)), lbl, fill=(85, 110, 145, 220), font=font)
+
+    return Image.alpha_composite(canvas, overlay).convert("RGB"), best_cal
+
+
+_TICK_TOKEN_EXTRACT_RE = re.compile(r"[−–\-+]?[$£€¥]?\s*\d+(?:,\d{3})*(?:\.\d+)?%?")
+
+
+def parse_arithmetic_tick_sequence(
+    raw_text: str,
+    *,
+    descending: bool = True,
+    min_ticks: int = 4,
+    reject_year_axis: bool = False,
+) -> list[tuple[float, bool]]:
+    """Extract the longest strictly monotonic equal-step tick progression from raw VLM tick OCR text."""
+    vals: list[tuple[float, bool]] = []
+    for tok in _TICK_TOKEN_EXTRACT_RE.findall(raw_text or ""):
+        t2 = tok.replace(" ", "")
+        if _TICK_NUM_RE.match(t2):
+            v, is_p = _parse_tick_number(t2)
+            if v is not None:
+                vals.append((v, is_p))
+    if len(vals) < min_ticks:
+        return []
+    best: list[tuple[float, bool]] = []
+    n = len(vals)
+    for i in range(n):
+        for j in range(i + 1, n):
+            step = (vals[i][0] - vals[j][0]) if descending else (vals[j][0] - vals[i][0])
+            if step <= 1e-9:
+                continue
+            seq = [vals[i], vals[j]]
+            cur = vals[j][0]
+            tol = max(1e-4, 0.015 * step)
+            for k in range(j + 1, n):
+                diff = (cur - vals[k][0]) if descending else (vals[k][0] - cur)
+                if abs(diff - step) <= tol:
+                    seq.append(vals[k])
+                    cur = vals[k][0]
+            if len(seq) > len(best):
+                best = seq
+    if len(best) < min_ticks:
+        return []
+    if reject_year_axis:
+        min_v = min(v for v, _ in best)
+        if min_v >= 1900.0 and not any(is_p for _, is_p in best):
+            return []
+    return best
+
+
+def _locate_equally_spaced_tick_bands(
+    strip_rgb: np.ndarray,
+    k_ticks: int,
+    *,
+    is_x_axis: bool = False,
+) -> tuple[list[float], float] | None:
+    """Pure-vision neutral-ink comb-filter locating K equally-spaced tick centroids to sub-pixel precision.
+
+    When `is_x_axis=True`, transposes the bottom strip so X-coordinates become the primary scan axis.
+    Returns `(coords_px, plot_anchor_px)` in the strip's coordinate system, or `None`.
+    """
+    if k_ticks < 4:
+        return None
+    work = np.transpose(strip_rgb, (1, 0, 2)) if is_x_axis else strip_rgb
+    h_scan, w_perp = work.shape[:2]
+    if h_scan < 120 or w_perp < 24:
+        return None
+
+    border_px = np.concatenate([work[0, :], work[-1, :], work[:, 0]], axis=0).astype(np.int16)
+    bg = np.median(border_px, axis=0)
+    work_i16 = work.astype(np.int16)
+    diff = np.max(np.abs(work_i16 - bg[None, None, :]), axis=2)
+    sat = work_i16.max(axis=2) - work_i16.min(axis=2)
+    ink = (diff > 28) & (sat < 60)
+
+    h_lim = max(35, int(0.32 * w_perp))
+    v_lim = max(35, int(0.10 * h_scan))
+    ink_clean = ink.copy()
+    for y in range(h_scan):
+        row = ink[y]
+        if int(row.sum()) > h_lim:
+            d = np.diff(np.concatenate(([0], row.astype(np.int8), [0])))
+            for s, e in zip(np.where(d == 1)[0], np.where(d == -1)[0], strict=True):
+                if (e - s) > h_lim:
+                    ink_clean[y, s:e] = False
+    for x in range(w_perp):
+        col = ink[:, x]
+        if int(col.sum()) > v_lim:
+            d = np.diff(np.concatenate(([0], col.astype(np.int8), [0])))
+            for s, e in zip(np.where(d == 1)[0], np.where(d == -1)[0], strict=True):
+                if (e - s) > v_lim:
+                    ink_clean[s:e, x] = False
+
+    max_band_thick = max(90, int(0.085 * h_scan)) if is_x_axis else max(48, int(0.055 * h_scan))
+    max_h_spread = 2.8 if is_x_axis else 0.65
+    max_res = 4.0 if is_x_axis else 3.0
+    min_span = 0.25 * h_scan
+    best_fit: tuple[float, list[float], float] | None = None
+
+    win_ws = sorted({max(24, int(w_perp * f)) for f in (0.28, 0.42, 0.60, 0.85, 1.0)})
+    for ww in win_ws:
+        step_x = max(12, ww // 3)
+        for xa in range(0, max(1, w_perp - ww + 1), step_x):
+            xb = min(w_perp, xa + ww)
+            sub = ink_clean[:, xa:xb]
+            row_cnt = sub.sum(axis=1)
+            bands: list[tuple[float, int, int, int]] = []
+            in_b, b0 = False, 0
+            for y in range(h_scan):
+                on = int(row_cnt[y]) >= 2
+                if on and not in_b:
+                    in_b = True
+                    b0 = y
+                elif (not on) and in_b:
+                    in_b = False
+                    bh = y - b0
+                    if 5 <= bh <= max_band_thick:
+                        patch = sub[b0:y, :]
+                        w_y = patch.sum(axis=1).astype(np.float64)
+                        cy = b0 + float((np.arange(patch.shape[0]) * w_y).sum() / max(1.0, float(w_y.sum())))
+                        xs = np.where(patch.any(axis=0))[0]
+                        if xs.size:
+                            bands.append((cy, bh, xa + int(xs[0]), xa + int(xs[-1])))
+            if len(bands) < k_ticks:
+                continue
+            cys = np.array([b[0] for b in bands], dtype=np.float64)
+            n_b = len(bands)
+            for i0 in range(n_b - k_ticks + 1):
+                for i_last in range(i0 + k_ticks - 1, n_b):
+                    span = float(cys[i_last] - cys[i0])
+                    if span < min_span:
+                        continue
+                    step = span / float(k_ticks - 1)
+                    if step < 18.0:
+                        continue
+                    picked: list[int] = []
+                    for m in range(k_ticks):
+                        exp_c = float(cys[i0]) + m * step
+                        idx = int(np.argmin(np.abs(cys - exp_c)))
+                        if abs(float(cys[idx]) - exp_c) > max(4.5, 0.065 * step):
+                            picked = []
+                            break
+                        if picked and idx <= picked[-1]:
+                            picked = []
+                            break
+                        picked.append(idx)
+                    if len(picked) != k_ticks:
+                        continue
+                    xrs = [bands[p][3] for p in picked]
+                    xls = [bands[p][2] for p in picked]
+                    align_std = min(float(np.std(xrs)), float(np.std(xls)))
+                    hs = [bands[p][1] for p in picked]
+                    h_med = max(1.0, float(np.median(hs)))
+                    h_spread = (max(hs) - min(hs)) / h_med
+                    if h_med < 7.0 or align_std > 12.0 or h_spread > max_h_spread:
+                        continue
+                    ys_p = np.array([bands[p][0] for p in picked], dtype=np.float64)
+                    ms = np.arange(k_ticks, dtype=np.float64)
+                    slope, intercept = np.polyfit(ms, ys_p, 1)
+                    res = float(np.max(np.abs(ys_p - (intercept + slope * ms))))
+                    if res > max_res:
+                        continue
+                    sc = res + 0.15 * align_std - 0.002 * span
+                    anchor_px = float(min(xls) if is_x_axis else max(xrs))
+                    if best_fit is None or sc < best_fit[0]:
+                        best_fit = (sc, [float(intercept + slope * m) for m in range(k_ticks)], anchor_px)
+
+    if best_fit is None:
+        return None
+    return best_fit[1], best_fit[2]
+
+
+def overlay_self_calibrated_ruler_from_ticks(
+    crop_img: Image.Image,
+    tick_text: str,
+    *,
+    orientation: str = "y",
+    min_ticks: int = 4,
+) -> tuple[Image.Image | None, LinearAxisCalibration | None]:
+    """V3.2.10 Self-Ruler 2.0 (100% pure vision, ZERO PDF reads): calibrates linear Y or X axis from
+    direct VLM tick-value OCR + sub-pixel neutral-ink comb-filter localization, then renders translucent
+    major/half/quarter gridlines and outer-margin numeric callouts."""
+    cw, ch = crop_img.size
+    if cw < 180 or ch < 140 or not tick_text:
+        return None, None
+    is_x = orientation == "x"
+    seq = parse_arithmetic_tick_sequence(
+        tick_text, descending=(not is_x), min_ticks=min_ticks, reject_year_axis=is_x
+    )
+    if not seq:
+        return None, None
+
+    vals = [v for v, _ in seq]
+    is_pct = sum(1 for _, p in seq if p) >= len(seq) // 2
+    crop_rgb = np.asarray(crop_img.convert("RGB"), dtype=np.uint8)
+
+    if not is_x:
+        sw = max(80, int(round(cw * 0.18)))
+        loc = _locate_equally_spaced_tick_bands(crop_rgb[:, :sw, :], len(seq), is_x_axis=False)
+        if loc is None:
+            return None, None
+        ys_px, x_anchor_px = loc
+        ys_norm = tuple(y / float(ch) * 1000.0 for y in ys_px)
+        cal = LinearAxisCalibration(
+            orientation="y",
+            tick_coords_norm=ys_norm,
+            tick_values=tuple(vals),
+            axis_anchor_norm=x_anchor_px / float(cw) * 1000.0,
+            is_percent=is_pct,
+            step_value=vals[0] - vals[1],
+            step_norm=(ys_norm[-1] - ys_norm[0]) / float(len(seq) - 1),
+        )
+        font_sz = max(11, min(15, int(round(ch / 65.0))))
+        font = _load_small_font(font_sz)
+        label_strip_w = 56
+        canvas = Image.new("RGBA", (cw + label_strip_w, ch), (255, 255, 255, 255))
+        canvas.paste(crop_img.convert("RGBA"), (0, 0))
+        overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        plot_x0 = max(4, min(cw - 24, int(round(x_anchor_px)) + 6))
+        plot_x1 = cw - 2
+        for i, yc_f in enumerate(ys_px):
+            yc = int(round(yc_f))
+            if 0 <= yc < ch:
+                draw.line([(plot_x0, yc), (plot_x1, yc)], fill=(30, 90, 175, 95), width=1)
+                lbl = _format_tick_value(vals[i], is_pct)
+                draw.text((cw + 4, max(0, yc - font_sz // 2 - 1)), lbl, fill=(20, 60, 130, 235), font=font)
+            if i + 1 < len(ys_px):
+                ya, yb = ys_px[i], ys_px[i + 1]
+                va, vb = vals[i], vals[i + 1]
+                for frac, alpha, show_lbl in ((0.50, 75, True), (0.25, 42, False), (0.75, 42, False)):
+                    ysub = int(round(ya + frac * (yb - ya)))
+                    if not (0 <= ysub < ch):
+                        continue
+                    for xx in range(plot_x0, plot_x1, 8):
+                        draw.line([(xx, ysub), (min(plot_x1, xx + 3), ysub)], fill=(45, 110, 185, alpha), width=1)
+                    if show_lbl and abs(yb - ya) >= font_sz * 1.9:
+                        lbl = _format_tick_value(va + frac * (vb - va), is_pct)
+                        draw.text((cw + 4, max(0, ysub - font_sz // 2 - 1)), lbl, fill=(85, 110, 145, 220), font=font)
+        return Image.alpha_composite(canvas, overlay).convert("RGB"), cal
+
+    # Horizontal X-axis Self-Ruler 2.0 (bottom 24% strip -> vertical translucent gridlines + top callouts)
+    sh = max(72, int(round(ch * 0.24)))
+    y_strip_top = max(0, ch - sh)
+    loc = _locate_equally_spaced_tick_bands(crop_rgb[y_strip_top:ch, :, :], len(seq), is_x_axis=True)
+    if loc is None:
+        return None, None
+    xs_px, y_anchor_rel = loc
+    y_anchor_px = y_strip_top + y_anchor_rel
+    xs_norm = tuple(x / float(cw) * 1000.0 for x in xs_px)
+    cal = LinearAxisCalibration(
+        orientation="x",
+        tick_coords_norm=xs_norm,
+        tick_values=tuple(vals),
+        axis_anchor_norm=y_anchor_px / float(ch) * 1000.0,
+        is_percent=is_pct,
+        step_value=vals[1] - vals[0],
+        step_norm=(xs_norm[-1] - xs_norm[0]) / float(len(seq) - 1),
+    )
+    font_sz = max(11, min(14, int(round(cw / 120.0))))
+    font = _load_small_font(font_sz)
+    label_strip_h = font_sz + 12
+    canvas = Image.new("RGBA", (cw, ch + label_strip_h), (255, 255, 255, 255))
+    canvas.paste(crop_img.convert("RGBA"), (0, label_strip_h))
+    overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    plot_y0 = label_strip_h + 2
+    plot_y1 = max(plot_y0 + 20, min(ch + label_strip_h - 4, label_strip_h + int(round(y_anchor_px)) - 4))
+    for i, xc_f in enumerate(xs_px):
+        xc = int(round(xc_f))
+        if 0 <= xc < cw:
+            draw.line([(xc, plot_y0), (xc, plot_y1)], fill=(30, 90, 175, 95), width=1)
+            lbl = _format_tick_value(vals[i], is_pct)
+            draw.text((max(0, min(cw - 36, xc - 10)), 4), lbl, fill=(20, 60, 130, 235), font=font)
+        if i + 1 < len(xs_px):
+            xa, xb = xs_px[i], xs_px[i + 1]
+            va, vb = vals[i], vals[i + 1]
+            for frac, alpha, show_lbl in ((0.50, 75, True), (0.25, 42, False), (0.75, 42, False)):
+                xsub = int(round(xa + frac * (xb - xa)))
+                if not (0 <= xsub < cw):
+                    continue
+                for yy in range(plot_y0, plot_y1, 8):
+                    draw.line([(xsub, yy), (xsub, min(plot_y1, yy + 3))], fill=(45, 110, 185, alpha), width=1)
+                if show_lbl and abs(xb - xa) >= font_sz * 3.8:
+                    lbl = _format_tick_value(va + frac * (vb - va), is_pct)
+                    draw.text((max(0, min(cw - 36, xsub - 10)), 4), lbl, fill=(85, 110, 145, 220), font=font)
+    return Image.alpha_composite(canvas, overlay).convert("RGB"), cal

@@ -1184,8 +1184,11 @@ def test_provider_parity_and_pure_vision_isolation(tmp_path: Path) -> None:
     p_dp = pp_mod.UzhiCleanApache2Provider(grounding_mode="document_parser_full")
     for prov in (p_pv, p_ow, p_dp):
         assert prov.client.full_page_dpi == swc_mod.DEFAULT_FULL_PAGE_DPI == 260.0
-        assert prov.client.full_page_max_side == swc_mod.DEFAULT_FULL_PAGE_MAX_SIDE == 2600
-        assert prov.client.crop_dpi == swc_mod.DEFAULT_CROP_DPI == 350.0
+        assert prov.client.full_page_max_side == swc_mod.DEFAULT_FULL_PAGE_MAX_SIDE == 3200
+        assert prov.client.crop_dpi == swc_mod.DEFAULT_CROP_DPI == 450.0
+        assert prov.client.chart_crop_dpi == swc_mod.DEFAULT_CHART_CROP_DPI == 450.0
+        assert prov.client.enable_stage3_physics_cascades is False
+        assert prov.client.enable_pure_vision_deco_zoom is True
 
     # Strict mode isolation flags
     assert p_pv.client.enable_pdf_ir_inspection is False
@@ -1238,6 +1241,7 @@ def test_provider_parity_and_pure_vision_isolation(tmp_path: Path) -> None:
         patch.object(swc_mod, "render_pdf_page_rgb", return_value=Image.new("RGB", (800, 1000), (255, 255, 255))),
         patch.object(swc_mod, "extract_pdf_page_ir", side_effect=_forbid_pdf_ir),
         patch.object(swc_mod.urllib.request, "urlopen", side_effect=_fake_urlopen),
+        patch.object(p_pv.client._http_opener, "open", side_effect=_fake_urlopen),
     ):
         rec = p_pv.parse_file(fake_pdf, example_id="pv_test_01")
 
@@ -2022,16 +2026,52 @@ def test_v290_apex_multilens_expanded_bbox_and_multipage_count(monkeypatch: obje
     assert n_ref == 1
     assert regs[1]["chart_json"]["values"]["S"]["2023"] == "51"  # pure-vision view 0 intact!
     assert regs[1]["chart_view_tags"] == [
-        "base450",
-        "ruler350",
-        "expanded400",
-        "div350_t030",
-        "retry450_t045",
-        "vecprompt450",
-        "vecprompt_ruler350",
+        "lens0_base450",
+        "lens1_ruler350",
+        "lens2_expanded400",
+        "lens3_div350_t030",
+        "lens4_retry_t045",
+        "lens5_nyquist450_p16",
+        "lens5_vecprompt450",
+        "lens6_vecprompt_ruler350",
     ]
-    assert len(regs[1]["chart_views"]) == 7
+    assert len(regs[1]["chart_views"]) == 8
     assert any("[ISO-32000 PDF CHART GROUNDING]" in p for p in call_prompts[-2:])
+
+
+def test_v340_digital_pdf_idempotency_guard_preserves_heading_underline() -> None:
+    """Body VLM `<u>`/`~~` unwrap before exact vector alignment while `#` heading underlines remain intact."""
+    from uzhi_ocr_luma.pb2_apache2.apache2_grounding import align_vector_text_decorations
+    from uzhi_ocr_luma.pb2_apache2.pdf_page_ir import PdfChar
+
+    w_hdr = PdfWord("Report", (100.0, 50.0, 180.0, 70.0), font_size=16.0)
+    w_u = PdfWord("clause", (100.0, 150.0, 160.0, 166.0), font_size=12.0)
+    w_other = PdfWord("plain", (200.0, 150.0, 260.0, 166.0), font_size=12.0)
+    u_chars = tuple(
+        PdfChar(ch, (100.0 + i * 10.0, 150.0, 110.0 + i * 10.0, 166.0), font_size=12.0)
+        for i, ch in enumerate("clause")
+    )
+    ir = PdfPageIR(
+        width_pt=612.0,
+        height_pt=792.0,
+        is_digital_pdf=True,
+        tounicode_clean=True,
+        median_font_size=12.0,
+        words=[w_hdr, w_u, w_other],
+        lines=[
+            PdfLine("Report", (100.0, 50.0, 180.0, 70.0), words=(w_hdr,), font_size=16.0),
+            PdfLine("clause plain", (100.0, 150.0, 260.0, 166.0), words=(w_u, w_other), chars=u_chars, font_size=12.0),
+        ],
+        h_lines=[PdfSegment(99.0, 166.0, 161.0, 166.0, 0.8)],
+    )
+    regs = [
+        {"bbox": [100.0, 50.0, 180.0, 70.0], "category": "title", "content": "# <u>Report</u>"},
+        {"bbox": [100.0, 150.0, 260.0, 166.0], "category": "text", "content": "<u>clause</u> <u>plain</u>"},
+    ]
+    align_vector_text_decorations(regs, ir)
+    assert regs[0]["content"] == "# <u>Report</u>"
+    assert "<u>clause</u>" in regs[1]["content"]
+    assert "<u>plain</u>" not in regs[1]["content"]
 
 
 def test_v290_apex_deco_laws_acd_and_table_dup_loop_defect() -> None:

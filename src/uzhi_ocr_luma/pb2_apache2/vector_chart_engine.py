@@ -98,20 +98,54 @@ def _infer_series_axis_hint(series_name: str) -> str | None:
     return None
 
 
+_ISO_CUR_PREFIX_RE = re.compile(r"^(?:USD|EUR|GBP|AUD|CAD|CHF|JPY|CNY|RMB|HKD|SGD|NZD)\s+", re.IGNORECASE)
+_MAG_SUFFIX_RE = re.compile(
+    r"\s*(trillion|trn|billion|bln|bn|million|mln|mn|thousand|k|m|b|t)\.?$",
+    re.IGNORECASE,
+)
+_MAG_MULT_MAP = {
+    "k": 1e3,
+    "thousand": 1e3,
+    "m": 1e6,
+    "mn": 1e6,
+    "mln": 1e6,
+    "million": 1e6,
+    "b": 1e9,
+    "bn": 1e9,
+    "bln": 1e9,
+    "billion": 1e9,
+    "t": 1e12,
+    "trn": 1e12,
+    "trillion": 1e12,
+}
+
+
 def _parse_num(s: str, *, allow_magnitude: bool = False) -> float | None:
     raw = s.strip()
-    if not raw or len(raw) > 24:
+    if not raw or len(raw) > 32:
         return None
     neg = False
     if raw.startswith("(") and raw.endswith(")"):
         neg = True
         raw = raw[1:-1].strip()
+    raw = _ISO_CUR_PREFIX_RE.sub("", raw).strip()
     mult = 1.0
-    clean = raw.replace(",", "").replace("$", "").replace("€", "").replace("£", "").replace("¥", "").replace("%", "").strip()
-    if allow_magnitude and clean and clean[-1] in "kKmMbB":
-        suf = clean[-1].lower()
-        mult = {"k": 1e3, "m": 1e6, "b": 1e9}[suf]
-        clean = clean[:-1].strip()
+    clean = (
+        raw.replace("−", "-")
+        .replace("–", "-")
+        .replace(",", "")
+        .replace("$", "")
+        .replace("€", "")
+        .replace("£", "")
+        .replace("¥", "")
+        .replace("%", "")
+        .strip()
+    )
+    if allow_magnitude and clean:
+        m_suf = _MAG_SUFFIX_RE.search(clean)
+        if m_suf:
+            mult = _MAG_MULT_MAP.get(m_suf.group(1).lower(), 1.0)
+            clean = clean[: m_suf.start()].strip()
     if not clean:
         return None
     try:
@@ -479,25 +513,32 @@ def _snap_axis_to_gridlines(ax: _AxisFit, ir: PdfPageIR, rb: tuple[float, float,
     if len(grids) < 3:
         return ax
 
+    step_est = (ax.max_coord - ax.min_coord) / max(1, len(ax.tick_coords) - 1)
+    # Allow up to 0.42 * step_est to support publication charts where tick labels sit directly
+    # above horizontal gridlines, guarded strictly by uniform signed-offset consistency below!
+    tol = max(3.5, min(7.5, 0.33 * step_est))
     snapped_cs: list[float] = []
     snapped_vs: list[float] = []
-    tol = max(3.5, min(9.0, 0.30 * (ax.max_coord - ax.min_coord) / max(2, len(ax.tick_coords) - 1)))
+    signed_offsets: list[float] = []
     for tc, tv in zip(ax.tick_coords, ax.tick_vals, strict=True):
         best_g = min(grids, key=lambda g: abs(g - tc))
         if abs(best_g - tc) <= tol:
             snapped_cs.append(best_g)
             snapped_vs.append(tv)
+            signed_offsets.append(best_g - tc)
     if len(snapped_cs) < 3 or len(snapped_cs) < int(len(ax.tick_coords) * 0.65):
+        return ax
+    # Require tightly consistent signed shift across matched ticks (pure font baseline/above-line offset, never wrong gridline!)
+    med_off = sorted(signed_offsets)[len(signed_offsets) // 2]
+    if abs(med_off) > min(7.5, 0.34 * step_est):
+        return ax
+    if any(abs(o - med_off) > 1.5 for o in signed_offsets):
         return ax
     fit = _ols_fit(snapped_cs, snapped_vs)
     if fit is None:
         return ax
     slope, intercept, r2, max_res = fit
     if r2 < 0.998 or max_res > 0.01:
-        return ax
-    # Verify shift is physically small (pure font ascender/baseline offset, never wrong gridline!)
-    shifts = [abs(sc - tc) for sc, tc in zip(snapped_cs, ax.tick_coords[: len(snapped_cs)], strict=False)]
-    if max(shifts) > tol:
         return ax
     return _AxisFit(
         orientation=ax.orientation,
@@ -556,8 +597,58 @@ def _detect_dual_axes_norm(
                     if not uniq or abs(c[5] - uniq[-1][1]) > 4.5:
                         uniq.append((c[4], c[5], c[6], c[7], c[8]))
                 run = _longest_uniform_tick_run(uniq, descending_vals=True, min_step_coord=min_step_y)
+                if not run:
+                    # Vector-dash minus sign fallback: PDFs drawing '-' as vector stroke emit unsigned positive numbers below 0!
+                    z_ticks = [u for u in uniq if abs(u[2]) <= 1e-9]
+                    if len(z_ticks) == 1:
+                        zy = z_ticks[0][1]
+                        signed_u = [
+                            (u[0], u[1], -abs(u[2]) if (u[1] > zy + 4.0 and u[2] > 0.0) else u[2], u[3], u[4])
+                            for u in uniq
+                        ]
+                        s_run = _longest_uniform_tick_run(
+                            signed_u, descending_vals=True, min_step_coord=min_step_y, min_r2=0.9985
+                        )
+                        if len(s_run) >= 3 and any(c[2] < 0.0 for c in s_run) and any(abs(c[2]) <= 1e-9 for c in s_run):
+                            run = s_run
                 if not run or _is_year_sequence([c[2] for c in run]):
                     continue
+                # Missing-ToUnicode trailing-'0' Y-axis ladder extension:
+                # Some subset fonts omit ToUnicode for leading digits ('4','5','6'), leaving exact '0'/'00' suffixes
+                # at uniform vertical intervals above the highest intact tick (e.g. 0,10,20,30 + '0','0','0' -> 40,50,60)!
+                if len(run) >= 3:
+                    _ys_r = [c[1] for c in run]
+                    _vs_r = [c[2] for c in run]
+                    _dys = [_ys_r[k + 1] - _ys_r[k] for k in range(len(_ys_r) - 1)]
+                    _dvs = [_vs_r[k] - _vs_r[k + 1] for k in range(len(_vs_r) - 1)]
+                    _dy_med = float(np.median(_dys))
+                    _dv_med = float(np.median(_dvs))
+                    if (
+                        _dy_med >= 6.0
+                        and _dv_med >= 5.0
+                        and abs(_dv_med - round(_dv_med)) < 1e-6
+                        and int(round(_dv_med)) % 10 == 0
+                        and all(abs(d - _dy_med) <= max(2.2, 0.08 * _dy_med) for d in _dys)
+                        and all(abs(d - _dv_med) <= 1e-3 for d in _dvs)
+                    ):
+                        _ext_top: list[tuple[float, float, float, bool, str]] = []
+                        _cur_y = _ys_r[0]
+                        _cur_v = _vs_r[0]
+                        _step_tol = max(2.2, 0.10 * _dy_med)
+                        for _k in range(1, 7):
+                            _exp_y = _cur_y - _k * _dy_med
+                            _exp_v = _cur_v + _k * _dv_med
+                            if int(round(_exp_v)) % 10 != 0:
+                                break
+                            _cand_z = [
+                                u for u in uniq if abs(u[1] - _exp_y) <= _step_tol and abs(u[2]) <= 1e-9
+                            ]
+                            if not _cand_z:
+                                break
+                            _u0 = min(_cand_z, key=lambda u: abs(u[1] - _exp_y))
+                            _ext_top.append((_u0[0], _u0[1], _exp_v, run[0][3], run[0][4]))
+                        if _ext_top:
+                            run = list(reversed(_ext_top)) + list(run)
                 cs = [c[1] for c in run]
                 vs = [c[2] for c in run]
                 fit = _ols_fit(cs, vs)
@@ -623,6 +714,19 @@ def _detect_dual_axes_norm(
                 if not uniq_x or abs(c[4] - uniq_x[-1][1]) > 7.0:
                     uniq_x.append((c[5], c[4], c[6], c[7], c[8]))
             run_x = _longest_uniform_tick_run(uniq_x, descending_vals=False, min_step_coord=min_step_x)
+            if not run_x:
+                zx_ticks = [u for u in uniq_x if abs(u[2]) <= 1e-9]
+                if len(zx_ticks) == 1:
+                    zx = zx_ticks[0][1]
+                    signed_ux = [
+                        (u[0], u[1], -abs(u[2]) if (u[1] < zx - 4.0 and u[2] > 0.0) else u[2], u[3], u[4])
+                        for u in uniq_x
+                    ]
+                    sx_run = _longest_uniform_tick_run(
+                        signed_ux, descending_vals=False, min_step_coord=min_step_x, min_r2=0.9985
+                    )
+                    if len(sx_run) >= 3 and any(c[2] < 0.0 for c in sx_run) and any(abs(c[2]) <= 1e-9 for c in sx_run):
+                        run_x = sx_run
             if not run_x or _is_year_sequence([c[2] for c in run_x]):
                 continue
             cs = [c[1] for c in run_x]
@@ -662,6 +766,15 @@ def _detect_dual_axes_norm(
     yl, yr, xa = _run_with_pad(6.0)
     if yl is None and yr is None and xa is None:
         yl, yr, xa = _run_with_pad(20.0)
+    # Mirrored single-scale Y-axis deduplication: identical left/right scale is NOT a dual-Y chart
+    if yl is not None and yr is not None:
+        span_ref = max(1.0, yl.val_span, yr.val_span)
+        if (
+            abs(yl.min_val - yr.min_val) <= 0.01 * span_ref
+            and abs(yl.max_val - yr.max_val) <= 0.01 * span_ref
+            and abs(yl.slope - yr.slope) <= 0.03 * max(1e-6, abs(yl.slope))
+        ):
+            yr = None
     return yl, yr, xa
 
 
@@ -684,7 +797,7 @@ def _apply_axis_pct_hygiene(
     y_right: _AxisFit | None,
     x_axis: _AxisFit | None = None,
 ) -> int:
-    vals = chart_obj.get("values")
+    vals = chart_obj.get("values") if isinstance(chart_obj.get("values"), dict) and chart_obj.get("values") else chart_obj.get("panels")
     if not isinstance(vals, dict) or not vals:
         return 0
     fixed = 0
@@ -773,6 +886,138 @@ def _apply_axis_pct_hygiene(
 # 4. Universal Vector Candidate Extraction (Bars, Stacked Bars, HBars,
 #    Stitched Polylines, Markers, Filled Area Polygons)
 # ---------------------------------------------------------------------------
+_CELL_UNIT_RE = re.compile(
+    r"^\s*(?P<iso>(?:USD|EUR|GBP|AUD|CAD|CHF|JPY|CNY|RMB)\s+)?"
+    r"(?P<lp>\()?"
+    r"(?P<sign1>[-+−])?\s*"
+    r"(?P<cur>[$€£¥])?\s*"
+    r"(?P<sign2>[-+−])?\s*"
+    r"(?P<num>\d+(?:,\d{3})*(?:\.\d+)?)"
+    r"\s*(?P<suf>trillion|trn|billion|bln|bn|million|mln|mn|thousand|[BMTbmt])\.?"
+    r"(?P<rp>\))?\s*$",
+    re.IGNORECASE,
+)
+_SCALE_BUCKET_MAP = {
+    "thousand": "k",
+    "m": "m",
+    "mn": "m",
+    "mln": "m",
+    "million": "m",
+    "b": "b",
+    "bn": "b",
+    "bln": "b",
+    "billion": "b",
+    "t": "t",
+    "trn": "t",
+    "trillion": "t",
+}
+_SCALE_WORD_RES = {
+    "b": re.compile(r"\b(?:billion|bln|bn)\b|\$\s*\d+\s*B\b|in\s+\$?\s*bn\b", re.IGNORECASE),
+    "m": re.compile(r"\b(?:million|mln|mn)\b|[£$€]\s*m\b|\$\s*\d+\s*M\b", re.IGNORECASE),
+    "t": re.compile(r"\b(?:trillion|trn)\b|\$\s*\d+\s*T\b", re.IGNORECASE),
+}
+
+
+def _strip_cell_unit_match(m: re.Match[str]) -> str:
+    is_neg = bool(m.group("lp") and m.group("rp")) or bool(m.group("sign1") in ("-", "−")) or bool(m.group("sign2") in ("-", "−"))
+    num_s = m.group("num")
+    return f"-{num_s}" if is_neg else num_s
+
+
+def _apply_chart_unit_scale_hygiene(
+    chart_obj: dict[str, Any],
+    c_words: list[PdfWord],
+) -> int:
+    """Pure-physics chart unit-suffix normalizer (prevents redundant 1e9/1e6 rescaling while preserving mixed-scale series).
+
+    Strips redundant cell magnitude wrappers (`USD 87 bn` -> `87`, `($50B)` -> `-50`, `$45B` -> `45`, `3.0M` -> `3.0`)
+    ONLY when:
+      1. Verbose ISO-currency + word-unit cell (`USD 87 bn`, `AUD 2.3 bn`), OR
+      2. A series mixes bare numeric cells with single-scale suffixed cells (e.g. `0` and `3.0M`), OR
+      3. All suffixed cells in a series share ONE single scale bucket (`b`/`m`/`t`) AND either:
+         - Chart title/axis titles/PDF words already state that scale unit (e.g. `USD billion`, `£m`, `$100B` axis ticks), OR
+         - Series uses accounting-negative parens with currency+suffix like `($50B)` alongside `$150B`.
+    Never touches series that mix distinct scale orders (e.g. `500M` and `1.2B` in the same series) or non-numeric ranges!
+    """
+    vals = chart_obj.get("values")
+    if not isinstance(vals, dict) or not vals:
+        return 0
+    ctx_txt = " ".join(
+        [
+            str(chart_obj.get("title") or ""),
+            str(chart_obj.get("x_title") or ""),
+            str(chart_obj.get("y_title") or ""),
+            " ".join(w.text for w in c_words[:200]),
+        ]
+    )
+    fixed = 0
+
+    def _clean_leaf_dict(d: dict[str, Any]) -> int:
+        nonlocal fixed
+        matched_items: list[tuple[Any, re.Match[str], str]] = []
+        bare_num_cnt = 0
+        has_acct_neg = False
+        has_iso_word = False
+        for k, v in d.items():
+            if not isinstance(v, str):
+                continue
+            s = v.strip()
+            if not s:
+                continue
+            m = _CELL_UNIT_RE.match(s)
+            if m:
+                suf_low = m.group("suf").lower()
+                bkt = _SCALE_BUCKET_MAP.get(suf_low)
+                if bkt is None:
+                    continue
+                # Avoid colliding with calendar durations like "3M", "6M" (bare single-letter M without currency/decimal and small integer)
+                if suf_low == "m" and not m.group("cur") and not m.group("iso") and "." not in m.group("num") and len(m.group("num")) <= 2:
+                    if int(m.group("num")) in (1, 2, 3, 6, 9, 12, 18, 24, 36):
+                        continue
+                matched_items.append((k, m, bkt))
+                if m.group("lp") and m.group("rp"):
+                    has_acct_neg = True
+                if m.group("iso") and len(suf_low) >= 2:
+                    has_iso_word = True
+            elif _PLAIN_NUM_RE.match(s.lstrip("$€£¥").rstrip("%")):
+                bare_num_cnt += 1
+
+        if not matched_items:
+            return 0
+        buckets = {bkt for _, _, bkt in matched_items}
+        # Never touch a series that genuinely mixes different magnitude orders (e.g. both M and B)
+        if len(buckets) != 1:
+            return 0
+        only_bkt = next(iter(buckets))
+        scale_in_ctx = bool(_SCALE_WORD_RES[only_bkt].search(ctx_txt))
+        is_mixed_bare = bare_num_cnt >= 1 and len(matched_items) >= 1
+        # Also allow when >=3 cells use currency+single-letter suffix (`$35B`, `$3.8M`) AND scale is in ctx or accounting negs exist
+        should_strip = has_iso_word or is_mixed_bare or has_acct_neg or scale_in_ctx
+        if not should_strip:
+            return 0
+        chg = 0
+        for k, m, _ in matched_items:
+            new_s = _strip_cell_unit_match(m)
+            if new_s != d[k]:
+                d[k] = new_s
+                chg += 1
+        fixed += chg
+        return chg
+
+    def _walk(node: Any) -> None:
+        if not isinstance(node, dict) or not node:
+            return
+        if all(not isinstance(v, dict) for v in node.values()):
+            _clean_leaf_dict(node)
+        else:
+            for v in node.values():
+                if isinstance(v, dict):
+                    _walk(v)
+
+    _walk(vals)
+    return fixed
+
+
 def _is_nonwhite_color(rgb: tuple[int, int, int] | None) -> bool:
     if rgb is None:
         return False
@@ -937,10 +1182,11 @@ def _extract_vector_candidates(
     def _emit_vbar_group(
         yax: _AxisFit, y_zero: float, ck: tuple[int, int, int], rlist: list[PdfRect], tag: str = "vbar"
     ) -> None:
+        y_bot_lim = max(yax.max_coord, y_zero) + 25.0
         pl_rects = [
             r
             for r in rlist
-            if (yax.min_coord - 25.0) <= min(r.y0, r.y1) and max(r.y0, r.y1) <= (yax.max_coord + 25.0)
+            if (yax.min_coord - 25.0) <= min(r.y0, r.y1) and max(r.y0, r.y1) <= y_bot_lim
         ]
         pl_rects.sort(key=lambda r: (round(r.x0, 1), round(r.y0, 1)))
         dedup: list[PdfRect] = []
@@ -953,7 +1199,7 @@ def _extract_vector_candidates(
             if med_w >= 5.0:
                 dedup = [r for r in dedup if r.width >= 0.50 * med_w]
             in_span = [
-                r for r in dedup if (yax.min_coord - 8.0) <= min(r.y0, r.y1) and max(r.y0, r.y1) <= (yax.max_coord + 8.0)
+                r for r in dedup if (yax.min_coord - 8.0) <= min(r.y0, r.y1) and max(r.y0, r.y1) <= (max(yax.max_coord, y_zero) + 8.0)
             ]
             if len(in_span) >= max(3, int(len(dedup) * 0.65)):
                 dedup = in_span
@@ -977,32 +1223,53 @@ def _extract_vector_candidates(
             )
             cands.append(_VectorCandidate("vbar", ck, cxs, vals, yax, geom_key=gk_vb))
         elif tag == "vbar":
-            touching = sum(
-                1
-                for r in srects
-                if any(
+            touching = 0
+            grounded_or_touching = 0
+            for r in srects:
+                is_t = any(
                     o is not r
                     and abs(o.x0 - r.x0) <= 4.0
                     and abs(o.x1 - r.x1) <= 4.0
-                    and (abs(o.y1 - r.y0) <= 3.0 or abs(r.y1 - o.y0) <= 3.0)
+                    and (abs(o.y1 - r.y0) <= 3.5 or abs(r.y1 - o.y0) <= 3.5)
                     for o in chart_rects
                 )
-            )
-            if touching >= max(2, int(len(srects) * 0.65)):
+                is_g = min(abs(r.y1 - y_zero), abs(r.y0 - y_zero)) <= 5.5
+                if is_t:
+                    touching += 1
+                if is_t or is_g:
+                    grounded_or_touching += 1
+            if touching >= 2 and grounded_or_touching >= max(3, int(len(srects) * 0.80)):
+                svals = tuple(
+                    (-abs(yax.slope) * (r.y1 - r.y0))
+                    if (yax.min_val < 0.0 and min(r.y0, r.y1) >= y_zero - 3.0)
+                    else (abs(yax.slope) * (r.y1 - r.y0))
+                    for r in srects
+                )
                 cands.append(
                     _VectorCandidate(
                         "vbar_stacked",
                         ck,
                         cxs,
-                        tuple(abs(yax.slope) * (r.y1 - r.y0) for r in srects),
+                        svals,
                         yax,
                         geom_key=gk_vb,
                     )
                 )
 
-    # 1. Vertical bars against every detected Y-axis (supports dual-Y + additive near-zero thin-bar rescue!)
+    # 1. Vertical bars against every detected Y-axis (supports dual-Y + sub-1.5pt verified omitted-0 baseline!)
     for yax in y_axes:
-        y_zero = yax.coord_at(0.0) if (yax.min_val <= 0.0 <= yax.max_val) else yax.max_coord
+        if yax.min_val <= 0.0 <= yax.max_val:
+            y_zero = yax.coord_at(0.0)
+        elif yax.min_val > 0.0 and len(yax.tick_vals) >= 2:
+            _tstep = abs(yax.tick_vals[0] - yax.tick_vals[1])
+            _y0_ext = yax.coord_at(0.0)
+            _anchored_zero = sum(1 for r in chart_rects if abs(r.y1 - _y0_ext) <= 1.5)
+            if _tstep > 0.0 and yax.min_val <= 1.05 * _tstep and _y0_ext <= rb[3] + 15.0 and _anchored_zero >= 3:
+                y_zero = _y0_ext
+            else:
+                y_zero = yax.max_coord
+        else:
+            y_zero = yax.max_coord
         for ck, rlist in by_color.items():
             _emit_vbar_group(yax, y_zero, ck, rlist, tag="vbar")
             tlist = thin_by_color.get(ck)
@@ -1142,24 +1409,34 @@ def _extract_vector_candidates(
                 )
                 cands.append(_VectorCandidate("hbar", ck, cys, vals, x_axis, geom_key=gk_hb))
             elif tag == "hbar":
-                touching = sum(
-                    1
-                    for r in srects
-                    if any(
+                touching = 0
+                grounded_or_touching = 0
+                for r in srects:
+                    is_t = any(
                         o is not r
                         and abs(o.y0 - r.y0) <= 4.0
                         and abs(o.y1 - r.y1) <= 4.0
-                        and (abs(o.x1 - r.x0) <= 3.0 or abs(r.x1 - o.x0) <= 3.0)
+                        and (abs(o.x1 - r.x0) <= 3.5 or abs(r.x1 - o.x0) <= 3.5)
                         for o in chart_rects
                     )
-                )
-                if touching >= max(2, int(len(srects) * 0.65)):
+                    is_g = min(abs(r.x0 - x_zero), abs(r.x1 - x_zero)) <= 5.5
+                    if is_t:
+                        touching += 1
+                    if is_t or is_g:
+                        grounded_or_touching += 1
+                if touching >= 2 and grounded_or_touching >= max(3, int(len(srects) * 0.80)):
+                    hvals = tuple(
+                        (-abs(x_axis.slope) * (r.x1 - r.x0))
+                        if (x_axis.min_val < 0.0 and max(r.x0, r.x1) <= x_zero + 3.0)
+                        else (abs(x_axis.slope) * (r.x1 - r.x0))
+                        for r in srects
+                    )
                     cands.append(
                         _VectorCandidate(
                             "hbar_stacked",
                             ck,
                             cys,
-                            tuple(abs(x_axis.slope) * (r.x1 - r.x0) for r in srects),
+                            hvals,
                             x_axis,
                             geom_key=gk_hb,
                         )
@@ -1328,7 +1605,7 @@ def _extract_vector_candidates(
             col_dedups: list[tuple[tuple[int, int, int], list[tuple[float, float]]]] = []
             for ck, mpts in markers_by_col.items():
                 in_plot = [
-                    p for p in mpts if (yax.min_coord - 15.0) <= p[1] <= (yax.max_coord + 15.0)
+                    p for p in mpts if (yax.min_coord - 6.0) <= p[1] <= (yax.max_coord + 10.0)
                 ]
                 in_plot.sort(key=lambda p: p[0])
                 dedup_m: list[tuple[float, float]] = []
@@ -1342,6 +1619,27 @@ def _extract_vector_candidates(
                     vals = tuple(yax.val_at(p[1]) for p in dedup_m)
                     gk_mk = ("marker", ck, len(cxs), round(cxs[0], 1), round(cxs[-1], 1), round(dedup_m[0][1], 1))
                     cands.append(_VectorCandidate("marker", ck, cxs, vals, yax, geom_key=gk_mk))
+            # 4a-dash. Horizontal dash/tick markers (3..18pt wide x 0.5..2.5pt tall, e.g. 'Total' range ticks)
+            _dash_by_col: dict[tuple[int, int, int], list[tuple[float, float]]] = defaultdict(list)
+            for _dr in ir.rects:
+                if not _box_contains_center(rb, (_dr.x0, _dr.y0, _dr.x1, _dr.y1), pad=6.0):
+                    continue
+                _dcol = _dr.fill_color if (_dr.filled and _is_nonwhite_color(_dr.fill_color)) else (_dr.stroke_color if _dr.stroked else None)
+                if _dcol is not None and _is_nonwhite_color(_dcol) and 3.0 <= _dr.width <= 18.0 and 0.5 <= _dr.height <= 2.5:
+                    _dyc = 0.5 * (_dr.y0 + _dr.y1)
+                    if (yax.min_coord - 15.0) <= _dyc <= (yax.max_coord + 15.0):
+                        _dash_by_col[_quantize_rgb(_dcol)].append((0.5 * (_dr.x0 + _dr.x1), _dyc))
+            for _dck, _dpts in _dash_by_col.items():
+                _dpts.sort(key=lambda t: t[0])
+                _dux: list[tuple[float, float]] = []
+                for _dp in _dpts:
+                    if not _dux or abs(_dp[0] - _dux[-1][0]) > 2.5:
+                        _dux.append(_dp)
+                if 5 <= len(_dux) <= 85:
+                    _dcxs = tuple(p[0] for p in _dux)
+                    _dvals = tuple(yax.val_at(p[1]) for p in _dux)
+                    _dgk = ("dash_marker", _dck, len(_dcxs), round(_dcxs[0], 1), round(_dcxs[-1], 1), round(_dux[0][1], 1))
+                    cands.append(_VectorCandidate("marker", _dck, _dcxs, _dvals, yax, geom_key=_dgk))
             # 4b. Unify a main marker series (N >= 6) with 1-3 single-color accent markers in unoccupied X slots!
             for ck_m, dm in col_dedups:
                 if not (6 <= len(dm) <= 80):
@@ -1646,6 +1944,140 @@ def _score_alignment(
     return False, 1e9
 
 
+def _extract_legend_color_map_ir(
+    ir: PdfPageIR,
+    rb: tuple[float, float, float, float],
+    c_words: list[PdfWord],
+) -> list[tuple[str, tuple[int, int, int]]]:
+    """Extract pure Apache-2.0 `(legend_label_text, quantized_rgb)` pairs from PDFium swatches & adjacent words."""
+    swatches: list[tuple[float, float, float, float, tuple[int, int, int]]] = []
+    # Small colored rectangles (bar/legend swatches)
+    for r in ir.rects:
+        if not r.filled or r.fill_color is None or not _is_nonwhite_color(r.fill_color):
+            continue
+        if min(r.fill_color) >= 232:
+            continue
+        if not _box_contains_center(rb, (r.x0, r.y0, r.x1, r.y1), pad=38.0):
+            continue
+        if 2.0 <= r.width <= 38.0 and 1.5 <= r.height <= 22.0:
+            swatches.append((r.x0, r.y0, r.x1, r.y1, _quantize_rgb(r.fill_color)))
+    # Short colored horizontal line/polyline segments (line-chart legend keys)
+    for pl in ir.polylines:
+        col = pl.stroke_color if (pl.stroked and pl.stroke_color is not None) else pl.fill_color
+        if col is None or not _is_nonwhite_color(col) or not pl.points:
+            continue
+        xs = [p[0] for p in pl.points]
+        ys = [p[1] for p in pl.points]
+        x0, y0, x1, y1 = min(xs), min(ys), max(xs), max(ys)
+        if not _box_contains_center(rb, (x0, y0, x1, y1), pad=38.0):
+            continue
+        if 4.0 <= (x1 - x0) <= 45.0 and (y1 - y0) <= 10.0:
+            swatches.append((x0, y0, x1, y1, _quantize_rgb(col)))
+    leg_words = [w for w in ir.words if _box_contains_center(rb, w.bbox, pad=40.0)] if ir.words else c_words
+    if not swatches or not leg_words:
+        return []
+
+    out: list[tuple[str, tuple[int, int, int]]] = []
+    seen: set[tuple[str, tuple[int, int, int]]] = set()
+    for _sx0, sy0, sx1, sy1, rgb in swatches:
+        scy = 0.5 * (sy0 + sy1)
+        # Collect words on the same horizontal line immediately to the right of this swatch
+        row_ws = [
+            w
+            for w in leg_words
+            if abs(0.5 * (w.bbox[1] + w.bbox[3]) - scy) <= max(9.0, 0.9 * (sy1 - sy0) + 4.0)
+            and w.bbox[0] >= sx1 - 2.0
+            and w.bbox[0] <= sx1 + 140.0
+            and w.text.strip()
+        ]
+        if not row_ws:
+            continue
+        row_ws.sort(key=lambda w: w.bbox[0])
+        if (row_ws[0].bbox[0] - sx1) > 26.0:
+            continue
+        # Stop before next swatch on the same row
+        next_sw_x = min(
+            (ox0 for ox0, oy0, _, oy1, _ in swatches if ox0 > sx1 + 8.0 and abs(0.5 * (oy0 + oy1) - scy) <= 10.0),
+            default=sx1 + 160.0,
+        )
+        lbl_words: list[str] = []
+        prev_x1 = row_ws[0].bbox[0]
+        for w in row_ws:
+            if w.bbox[0] >= next_sw_x - 3.0:
+                break
+            if lbl_words and (w.bbox[0] - prev_x1) > 24.0:
+                break
+            lbl_words.append(w.text.strip())
+            prev_x1 = w.bbox[2]
+        lbl = " ".join(lbl_words).strip()
+        if len(lbl) >= 2 and any(ch.isalpha() for ch in lbl):
+            key = (lbl.lower(), rgb)
+            if key not in seen:
+                seen.add(key)
+                out.append((lbl, rgb))
+    return out
+
+
+def _legend_rgb_for_series(
+    sname: str,
+    legend_entries: list[tuple[str, tuple[int, int, int]]],
+) -> tuple[int, int, int] | None:
+    """Match a chart series name to its unique legend RGB entry via normalized lexical overlap."""
+    if not sname or not legend_entries:
+        return None
+    sn_l = re.sub(r"\s*\((?:left|right|lhs|rhs)[^)]*\)\s*", "", sname, flags=re.I).strip().lower()
+    if len(sn_l) < 2:
+        return None
+    sn_toks = set(re.findall(r"[a-z0-9]{2,}", sn_l))
+    # Deduplicate same-label black/near-white border entries whenever a chromatic swatch exists for that label!
+    _has_chrom_lbl = {
+        lbl.lower() for lbl, rgb in legend_entries if (max(rgb) - min(rgb)) >= 18 and min(rgb) < 232
+    }
+    clean_entries = [
+        (lbl, rgb)
+        for lbl, rgb in legend_entries
+        if not (lbl.lower() in _has_chrom_lbl and (rgb == (0, 0, 0) or min(rgb) >= 232 or (max(rgb) - min(rgb)) < 18))
+    ]
+    best_sc = 0.0
+    best_rgb: tuple[int, int, int] | None = None
+    second_sc = 0.0
+    for lbl, rgb in clean_entries:
+        ll = lbl.lower()
+        if ll == sn_l:
+            sc = 1.0
+        elif len(sn_l) >= 4 and (sn_l in ll or ll in sn_l):
+            sc = 0.85
+        elif sn_toks:
+            lt = set(re.findall(r"[a-z0-9]{2,}", ll))
+            ov = len(sn_toks & lt) if lt else 0
+            sc = ((2.0 * ov) / float(len(sn_toks) + len(lt))) if lt else 0.0
+            # Missing-ToUnicode ordered-subsequence fallback (e.g. 'e el and abo e' -> 'level 4 and above')
+            if sc < 0.65:
+                _ll_ns = re.sub(r"[^a-z0-9]", "", ll)
+                _sn_ns = re.sub(r"[^a-z0-9]", "", sn_l)
+                if len(_ll_ns) >= 6 and len(_sn_ns) > len(_ll_ns):
+                    _it_sn = iter(_sn_ns)
+                    if all(ch in _it_sn for ch in _ll_ns):
+                        _ratio = len(_ll_ns) / float(len(_sn_ns))
+                        if _ratio >= 0.55 and (ov >= 1 or _ratio >= 0.72):
+                            sc = max(sc, 0.70 + 0.25 * _ratio)
+        else:
+            continue
+        if sc > best_sc:
+            second_sc = best_sc
+            best_sc = sc
+            best_rgb = rgb
+        elif sc > second_sc:
+            second_sc = sc
+    if best_sc >= 0.65 and (best_sc - second_sc) >= 0.15:
+        return best_rgb
+    return None
+
+
+def _rgb_dist_l1(a: tuple[int, int, int], b: tuple[int, int, int]) -> int:
+    return abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2])
+
+
 def _match_candidate_to_series(
     smap: dict[str, Any],
     cand: _VectorCandidate,
@@ -1663,14 +2095,27 @@ def _match_candidate_to_series(
     for k in keys:
         vn = _parse_num(str(smap[k]))
         if vn is None:
-            return False, 1e9, {}
+            vlm_nums = []
+            break
         vlm_nums.append(vn)
+    if not vlm_nums:
+        # Retry with magnitude-suffix parsing (`$300B`, `($50B)`, `$3.8M`, `USD 87 bn`)
+        for k in keys:
+            vn = _parse_num(str(smap[k]), allow_magnitude=True)
+            if vn is None:
+                return False, 1e9, {}
+            vlm_nums.append(vn)
 
-    # Power-of-10 magnitude unit alignment (e.g. axis ticks "$100B..$600B" parsed as 1e11..6e11 while VLM emits 100..600 in billions)
-    if _allow_unit_scale and cand.axis.val_span >= 5e4:
+    # Power-of-10 magnitude unit alignment (both directions: axis `$100B` vs VLM `100`, OR VLM `$100B` vs plain axis `100`!)
+    if _allow_unit_scale:
         max_abs_v = max((abs(v) for v in vlm_nums), default=0.0)
-        if 0.0 < max_abs_v <= cand.axis.val_span / 500.0:
-            for scale in (1e-3, 1e-6, 1e-9, 1e-12):
+        scales_try: tuple[float, ...] = ()
+        if cand.axis.val_span >= 5e4 and 0.0 < max_abs_v <= cand.axis.val_span / 500.0:
+            scales_try = (1e-3, 1e-6, 1e-9, 1e-12)
+        elif max_abs_v >= 5e4 and 0.0 < cand.axis.val_span <= max_abs_v / 500.0:
+            scales_try = (1e3, 1e6, 1e9, 1e12)
+        if scales_try:
+            for scale in scales_try:
                 sc_span = cand.axis.val_span * scale
                 if 0.05 * sc_span <= max_abs_v <= 1.50 * sc_span:
                     ax = cand.axis
@@ -1706,7 +2151,7 @@ def _match_candidate_to_series(
                         return True, loss_s + 0.005, map_s
 
     n_geo = len(cand.values)
-    min_corr = 0.880 if cand.kind == "area" else (0.945 if cand.kind == "polyline" else 0.970)
+    min_corr = 0.880 if cand.kind == "area" else (0.920 if cand.kind == "polyline" else 0.945)
     ax_lo = cand.axis.min_val - 0.05 * cand.axis.val_span
     ax_hi = cand.axis.max_val + 0.05 * cand.axis.val_span
 
@@ -1778,35 +2223,61 @@ def _match_candidate_to_series(
         if ok:
             return True, loss + 0.01, {k: float(v) for k, v in zip(keys, geo_interp, strict=True)}
 
-    # Mode C: Spatial X-tick OR OLS-year-axis OR Shared-X-Grid binding when VLM skipped bars or chart has zero/clipped bars
-    if cand.kind in ("vbar", "vbar_stacked", "marker") and 1 <= abs(n_geo - n_cat) <= 20 and cand.axis.orientation == "y":
-        cat_xs = (
+    # Mode C-Trim1: Endpoint legend-swatch/border trim (`n_geo == n_cat + 1`, strict ambiguity guard)
+    if (
+        cand.kind in ("vbar", "vbar_stacked", "hbar", "hbar_stacked", "marker", "hmarker")
+        and n_geo == n_cat + 1
+        and n_cat >= 5
+    ):
+        trim_hits: list[tuple[float, list[float]]] = []
+        for sl in (list(cand.values[1:]), list(cand.values[:-1])):
+            ok_t, loss_t = _score_alignment(
+                vlm_nums, sl, cand.axis.val_span, min_corr=0.970, max_med_span=0.075, max_pt_span=0.18
+            )
+            if ok_t:
+                trim_hits.append((loss_t, sl))
+        if len(trim_hits) == 1:
+            return True, trim_hits[0][0] + 0.012, {k: v for k, v in zip(keys, trim_hits[0][1], strict=True)}
+        if len(trim_hits) == 2:
+            trim_hits.sort(key=lambda t: t[0])
+            if trim_hits[1][0] >= max(trim_hits[0][0] * 2.2, trim_hits[0][0] + 0.025):
+                return True, trim_hits[0][0] + 0.012, {k: v for k, v in zip(keys, trim_hits[0][1], strict=True)}
+
+    # Mode C: Spatial category-label OR OLS-year-axis OR Shared-Grid binding (BOTH vertical AND horizontal bars/markers!)
+    is_v_bar = cand.kind in ("vbar", "vbar_stacked", "marker") and cand.axis.orientation == "y"
+    is_h_bar = cand.kind in ("hbar", "hbar_stacked", "hmarker") and cand.axis.orientation == "x"
+    if (is_v_bar or is_h_bar) and 1 <= abs(n_geo - n_cat) <= 60:
+        cat_cs = (
             [float(x) for x in shared_cat_xs]
-            if (shared_cat_xs is not None and len(shared_cat_xs) == n_cat)
-            else _locate_category_coords(keys, c_words, rb, "y")
+            if (is_v_bar and shared_cat_xs is not None and len(shared_cat_xs) == n_cat)
+            else _locate_category_coords(keys, c_words, rb, cand.axis.orientation)
         )
-        valid_pairs = [(i, cx) for i, cx in enumerate(cat_xs) if cx is not None]
+        valid_pairs = [(i, cc) for i, cc in enumerate(cat_cs) if cc is not None]
+        ols_used = False
         if len(valid_pairs) < max(4, int(min(n_cat, n_geo) * 0.75)) and len(valid_pairs) >= 3:
             num_keys = _parse_numeric_key_seq(keys)
             if num_keys is not None and all(valid_pairs[i][1] < valid_pairs[i + 1][1] for i in range(len(valid_pairs) - 1)):
-                ols = _ols_fit([num_keys[idx] for idx, _ in valid_pairs], [cx for _, cx in valid_pairs])
+                ols = _ols_fit([num_keys[idx] for idx, _ in valid_pairs], [cc for _, cc in valid_pairs])
                 if ols is not None and ols[2] >= 0.996 and ols[0] > 0.0:
                     valid_pairs = [(idx, ols[0] * nk + ols[1]) for idx, nk in enumerate(num_keys)]
-        if len(valid_pairs) >= max(4, int(min(n_cat, n_geo) * 0.75)):
+                    ols_used = True
+        allow_gap = (abs(n_geo - n_cat) <= 20) or ols_used
+        if allow_gap and len(valid_pairs) >= max(4, int(min(n_cat, n_geo) * 0.68)):
             spacings = [cand.coords[i + 1] - cand.coords[i] for i in range(n_geo - 1) if cand.coords[i + 1] > cand.coords[i]]
             med_sp = float(np.median(spacings)) if spacings else 20.0
             matched_idx: list[int] = []
             matched_vals: list[float] = []
             used_gi: set[int] = set()
-            for ki, cx in valid_pairs:
+            for ki, cc in valid_pairs:
                 if not (ax_lo <= vlm_nums[ki] <= ax_hi):
                     continue
-                bi = min(range(n_geo), key=lambda idx: abs(cand.coords[idx] - cx))
-                if abs(cand.coords[bi] - cx) <= max(6.0, 0.55 * med_sp) and bi not in used_gi:
+                bi = min(range(n_geo), key=lambda idx: abs(cand.coords[idx] - cc))
+                if abs(cand.coords[bi] - cc) <= max(6.0, 0.55 * med_sp) and bi not in used_gi:
                     used_gi.add(bi)
                     matched_idx.append(ki)
                     matched_vals.append(cand.values[bi])
-            if len(matched_idx) >= max(4, int(min(n_cat, n_geo) * 0.65)):
+            min_req = max(6, int(n_cat * 0.68)) if abs(n_geo - n_cat) > 20 else max(4, int(min(n_cat, n_geo) * 0.65))
+            if len(matched_idx) >= min_req:
                 ok, loss = _score_alignment(
                     [vlm_nums[i] for i in matched_idx],
                     matched_vals,
@@ -1817,6 +2288,40 @@ def _match_candidate_to_series(
                 )
                 if ok:
                     return True, loss + 0.015, {keys[i]: v for i, v in zip(matched_idx, matched_vals, strict=True)}
+
+    # Mode C-Grid: Uniform bar-slot grid alignment (calibrates OBSERVED bar slots ONLY; NEVER overwrites missing/accent-colored slots with 0.0!)
+    if (
+        cand.kind in ("vbar", "vbar_stacked", "hbar", "hbar_stacked")
+        and 1 <= (n_cat - n_geo) <= max(6, int(0.25 * n_cat))
+        and n_geo >= 4
+    ):
+        raw_diffs = [cand.coords[i + 1] - cand.coords[i] for i in range(n_geo - 1) if cand.coords[i + 1] > cand.coords[i] + 0.5]
+        if len(raw_diffs) >= 3:
+            rough_step = float(np.median(raw_diffs))
+            unit_diffs = [d for d in raw_diffs if 0.65 * rough_step <= d <= 1.45 * rough_step]
+            unit_step = float(np.median(unit_diffs)) if len(unit_diffs) >= 3 else rough_step
+            if unit_step >= 3.0:
+                c0 = float(cand.coords[0])
+                slots = [int(round((float(c) - c0) / unit_step)) for c in cand.coords]
+                max_frac_err = max(abs(((float(c) - c0) / unit_step) - s) for c, s in zip(cand.coords, slots, strict=True))
+                if max_frac_err <= 0.22 and len(set(slots)) == n_geo and slots == sorted(slots) and (slots[-1] + 1) <= n_cat:
+                    max_off = n_cat - (slots[-1] + 1)
+                    if max_off <= 6:
+                        grid_hits: list[tuple[float, dict[str, float]]] = []
+                        geo_obs = [float(v) for v in cand.values]
+                        for off in range(max_off + 1):
+                            vlm_obs = [vlm_nums[s_idx + off] for s_idx in slots]
+                            ok_g, loss_g = _score_alignment(
+                                vlm_obs, geo_obs, cand.axis.val_span, min_corr=0.968, max_med_span=0.075, max_pt_span=0.20
+                            )
+                            if ok_g:
+                                grid_hits.append((loss_g, {keys[s_idx + off]: float(gval) for s_idx, gval in zip(slots, cand.values, strict=True)}))
+                        if len(grid_hits) == 1:
+                            return True, grid_hits[0][0] + 0.016, grid_hits[0][1]
+                        if len(grid_hits) >= 2:
+                            grid_hits.sort(key=lambda t: t[0])
+                            if (grid_hits[1][0] - grid_hits[0][0]) >= 0.015:
+                                return True, grid_hits[0][0] + 0.016, grid_hits[0][1]
 
     return False, 1e9, {}
 
@@ -1888,6 +2393,10 @@ def calibrate_charts_universal(regions: list[dict[str, Any]], ir: PdfPageIR) -> 
                     if n_pct > 0:
                         total_calibrated += n_pct
                         changed = True
+                n_unit = _apply_chart_unit_scale_hygiene(chart_obj, c_words)
+                if n_unit > 0:
+                    total_calibrated += n_unit
+                    changed = True
 
                 # 2) Direct interior PDF data-label snapping (excludes exact axis tick strips!)
                 def _is_axis_tick_pt(
@@ -2021,7 +2530,7 @@ def calibrate_charts_universal(regions: list[dict[str, Any]], ir: PdfPageIR) -> 
 
                 # 2b) Pure Apache-2.0 Born-Digital Chart Key Spelling Repair (same-length 1-char Hamming-1 in chart words)
                 if ir.tounicode_clean and not ir.is_garbled_text:
-                    key_word_re = re.compile(r"[A-Za-z]{6,}")
+                    key_word_re = re.compile(r"[A-Z]{2,}-[A-Z0-9]{3,}|[A-Za-z]{6,}")
                     pdf_kw_low: dict[str, str] = {}
                     for w in c_words:
                         for m_kw in key_word_re.finditer(w.text):
@@ -2060,6 +2569,65 @@ def calibrate_charts_universal(regions: list[dict[str, Any]], ir: PdfPageIR) -> 
 
                         chart_obj["values"] = _repair_keys(chart_obj["values"])
                         values = chart_obj["values"]
+
+                # 2c) Ground raw color-word series keys ('red', 'green', 'blue', ...) using exact PDF legend swatches!
+                _RAW_COLOR_NAMES = frozenset(
+                    {"red", "blue", "green", "yellow", "orange", "grey", "gray", "teal", "purple", "pink", "brown", "navy", "cyan"}
+                )
+                if isinstance(values, dict) and any(str(k).strip().lower() in _RAW_COLOR_NAMES for k in values.keys()):
+                    def _rgb_to_basic_color(rgb: tuple[int, int, int]) -> str:
+                        r, g, b = rgb
+                        mx, mn = max(r, g, b), min(r, g, b)
+                        if mx - mn <= 24:
+                            return "grey" if 60 <= mx <= 220 else ("black" if mx < 60 else "white")
+                        if r >= 170 and g < 110 and b < 110:
+                            return "red"
+                        if r >= 190 and g >= 160 and b < 100:
+                            return "yellow"
+                        if r >= 190 and 95 <= g < 165 and b < 95:
+                            return "orange"
+                        if g >= 130 and b >= 130 and r < 110:
+                            return "teal"
+                        if g >= 120 and g >= r + 25 and g >= b + 20:
+                            return "green"
+                        if b >= 120 and b >= r + 25 and b >= g + 10:
+                            return "blue"
+                        if r >= 110 and b >= 110 and g < 100:
+                            return "purple"
+                        return "other"
+
+                    # Search chart bbox first, then expanded page figure band for shared legend strips!
+                    _leg_c = _extract_legend_color_map_ir(ir, rb, c_words)
+                    if not _leg_c:
+                        _band_rb = (max(0.0, rb[0] - 250.0), max(0.0, rb[1] - 120.0), min(1000.0, rb[2] + 250.0), min(1000.0, rb[3] + 90.0))
+                        _band_words = [w for w in ir.words if _box_contains_center(_band_rb, w.bbox, pad=10.0)]
+                        _leg_c = _extract_legend_color_map_ir(ir, _band_rb, _band_words)
+                    if _leg_c:
+                        _by_cname: dict[str, set[str]] = {}
+                        for _lt, _lrgb in _leg_c:
+                            _cn = _rgb_to_basic_color(_lrgb)
+                            if _cn in _RAW_COLOR_NAMES:
+                                _by_cname.setdefault(_cn, set()).add(_lt.strip())
+                                if _cn == "grey":
+                                    _by_cname.setdefault("gray", set()).add(_lt.strip())
+                        _existing_low = {str(k).strip().lower() for k in values.keys()}
+                        _new_vals_c: dict[str, Any] = {}
+                        _renamed_any = False
+                        for _k, _v in values.items():
+                            _kl = str(_k).strip().lower()
+                            if _kl in _RAW_COLOR_NAMES:
+                                _cands_lbl = [t for t in _by_cname.get(_kl, set()) if t and t.lower() not in _existing_low]
+                                if len(_cands_lbl) == 1 and 2 <= len(_cands_lbl[0]) <= 90:
+                                    _new_vals_c[_cands_lbl[0]] = _v
+                                    _existing_low.add(_cands_lbl[0].lower())
+                                    _renamed_any = True
+                                    total_calibrated += 1
+                                    changed = True
+                                    continue
+                            _new_vals_c[_k] = _v
+                        if _renamed_any:
+                            chart_obj["values"] = _new_vals_c
+                            values = _new_vals_c
 
                 named_series = _collect_named_series(chart_obj, include_panels=False)
                 series_maps: list[dict[str, Any]] = [sm for _, sm in named_series]
@@ -2130,6 +2698,67 @@ def calibrate_charts_universal(regions: list[dict[str, Any]], ir: PdfPageIR) -> 
                     matched_series_ids: set[int] = set()
                     matched_axes_used: set[str] = set()
                     shared_x_by_len: dict[int, list[float]] = {}
+                    matched_cand_by_si: dict[int, _VectorCandidate] = {}
+
+                    legend_entries_all = (
+                        _extract_legend_color_map_ir(ir, rb, c_words) if len(unlabeled) >= 2 else []
+                    )
+                    series_rgb_map: dict[int, tuple[int, int, int]] = {}
+                    if legend_entries_all:
+                        for _si_l, (_sn_l, _) in enumerate(unlabeled_named):
+                            _rgb_l = _legend_rgb_for_series(_sn_l, legend_entries_all)
+                            if _rgb_l is not None and _rgb_l != (0, 0, 0):
+                                series_rgb_map[_si_l] = _rgb_l
+                    _has_distinct_legend_rgbs = (
+                        len(series_rgb_map) >= 2
+                        and any(
+                            _rgb_dist_l1(r1, r2) > 36
+                            for i1, r1 in series_rgb_map.items()
+                            for i2, r2 in series_rgb_map.items()
+                            if i1 < i2
+                        )
+                    )
+
+                    def _is_legend_rgb_theft(
+                        si_chk: int,
+                        cand_chk: _VectorCandidate,
+                        *,
+                        _has_distinct: bool = _has_distinct_legend_rgbs,
+                        _rgb_map: dict[int, tuple[int, int, int]] = series_rgb_map,
+                        _unlab: list[Any] = unlabeled,
+                        _cands: list[_VectorCandidate] = cands,
+                    ) -> bool:
+                        if not _has_distinct:
+                            return False
+                        my_rgb = _rgb_map.get(si_chk)
+                        if cand_chk.color_key == (0, 0, 0):
+                            # A series with a verified chromatic legend RGB must not steal black (0,0,0) markers/bars
+                            # when an actual matching-RGB candidate exists for it AND an unmapped sibling (e.g. 'Total') exists!
+                            if (
+                                my_rgb is not None
+                                and len(_rgb_map) < len(_unlab)
+                                and any(
+                                    c2.color_key != (0, 0, 0) and _rgb_dist_l1(c2.color_key, my_rgb) <= 40
+                                    for c2 in _cands
+                                )
+                            ):
+                                return True
+                            return False
+                        if my_rgb is None:
+                            # An unmapped (e.g. black-tick 'Total') series must NEVER steal a chromatic candidate belonging to another series!
+                            for oth_si, oth_rgb in _rgb_map.items():
+                                if oth_si != si_chk and _rgb_dist_l1(cand_chk.color_key, oth_rgb) <= 32:
+                                    return True
+                            return False
+                        my_d = _rgb_dist_l1(cand_chk.color_key, my_rgb)
+                        if my_d <= 44:
+                            return False
+                        for oth_si, oth_rgb in _rgb_map.items():
+                            if oth_si == si_chk:
+                                continue
+                            if _rgb_dist_l1(my_rgb, oth_rgb) > 36 and _rgb_dist_l1(cand_chk.color_key, oth_rgb) <= 32:
+                                return True
+                        return False
 
                     def _val_sig(mp: dict[str, float]) -> tuple[float, ...]:
                         return tuple(round(v, 2) for v in mp.values())
@@ -2160,6 +2789,8 @@ def calibrate_charts_universal(regions: list[dict[str, Any]], ir: PdfPageIR) -> 
                         scored: list[tuple[float, int, dict[str, float], _VectorCandidate]] = []
                         for ci, cand in enumerate(cands):
                             if not _cand_allowed(ci, cand, hint):
+                                continue
+                            if _is_legend_rgb_theft(si, cand):
                                 continue
                             ok, loss, mapping = _match_candidate_to_series(smap, cand, c_words, rb)
                             if ok and _val_sig(mapping) not in used_val_sigs:
@@ -2200,6 +2831,7 @@ def calibrate_charts_universal(regions: list[dict[str, Any]], ir: PdfPageIR) -> 
                         if len(best_cand.coords) == len(smap) and best_cand.axis.orientation == "y":
                             shared_x_by_len[len(smap)] = list(best_cand.coords)
                         matched_series_ids.add(si)
+                        matched_cand_by_si[si] = best_cand
                         matched_axes_used.add(best_cand.axis.side)
                         used_cand_idxs.add(best_ci)
                         if best_cand.geom_key:
@@ -2230,6 +2862,8 @@ def calibrate_charts_universal(regions: list[dict[str, Any]], ir: PdfPageIR) -> 
                         for ci, cand in enumerate(cands):
                             if not _cand_allowed(ci, cand, hint):
                                 continue
+                            if _is_legend_rgb_theft(si, cand):
+                                continue
                             ok, loss, mapping = _match_candidate_to_series(smap, cand, c_words, rb, shared_cat_xs=sgrid)
                             if ok and _val_sig(mapping) not in used_val_sigs:
                                 scored.append((loss, ci, mapping, cand))
@@ -2238,6 +2872,7 @@ def calibrate_charts_universal(regions: list[dict[str, Any]], ir: PdfPageIR) -> 
                         scored.sort(key=lambda t: t[0])
                         _, best_ci, best_map, best_cand = scored[0]
                         matched_series_ids.add(si)
+                        matched_cand_by_si[si] = best_cand
                         matched_axes_used.add(best_cand.axis.side)
                         used_cand_idxs.add(best_ci)
                         if best_cand.geom_key:
@@ -2389,6 +3024,659 @@ def calibrate_charts_universal(regions: list[dict[str, Any]], ir: PdfPageIR) -> 
                                                 total_calibrated += 1
                                                 changed = True
 
+                    # Pass 3b-legend: Pure Apache-2.0 Claimed-RGB-Exclusive Legend-Color-Lock!
+                    if len(unlabeled) >= 2 and len(matched_series_ids) < len(unlabeled):
+                        legend_entries = _extract_legend_color_map_ir(ir, rb, c_words)
+                        if legend_entries:
+                            claimed_rgbs = {
+                                cands[ci].color_key
+                                for ci in used_cand_idxs
+                                if cands[ci].color_key != (0, 0, 0)
+                            }
+                            for si, smap in enumerate(unlabeled):
+                                if si in matched_series_ids:
+                                    continue
+                                sname_i = unlabeled_named[si][0]
+                                tgt_rgb = _legend_rgb_for_series(sname_i, legend_entries)
+                                if tgt_rgb is None or tgt_rgb == (0, 0, 0):
+                                    continue
+                                if any(_rgb_dist_l1(tgt_rgb, cr) <= 24 for cr in claimed_rgbs):
+                                    continue
+                                keys_i = list(smap.keys())
+                                vnums_i = [_parse_num(str(smap[k])) for k in keys_i]
+                                if len(keys_i) < 3 or any(v is None for v in vnums_i):
+                                    continue
+                                vf_i = [float(v) for v in vnums_i if v is not None]
+                                hint = unlabeled_hints[si]
+                                leg_scored: list[tuple[float, int, dict[str, float], _VectorCandidate]] = []
+                                for ci, cand in enumerate(cands):
+                                    if not _cand_allowed(ci, cand, hint):
+                                        continue
+                                    if cand.color_key == (0, 0, 0) or _rgb_dist_l1(cand.color_key, tgt_rgb) > 48:
+                                        continue
+                                    if len(cand.values) == len(keys_i):
+                                        ok_l, loss_l = _score_alignment(
+                                            vf_i,
+                                            list(cand.values),
+                                            cand.axis.val_span,
+                                            min_corr=0.62,
+                                            max_med_span=0.22,
+                                            max_pt_span=0.45,
+                                        )
+                                        if ok_l:
+                                            mp_l = {k: float(v) for k, v in zip(keys_i, cand.values, strict=True)}
+                                            if _val_sig(mp_l) not in used_val_sigs:
+                                                leg_scored.append((loss_l, ci, mp_l, cand))
+                                    elif cand.kind == "polyline" and len(cand.values) > len(keys_i) and cand.axis.orientation == "y":
+                                        sgrid = shared_x_by_len.get(len(keys_i))
+                                        txs = (
+                                            np.array(sgrid, dtype=np.float64)
+                                            if (sgrid is not None and len(sgrid) == len(keys_i))
+                                            else np.linspace(cand.coords[0], cand.coords[-1], len(keys_i))
+                                        )
+                                        g_int = list(np.interp(txs, np.array(cand.coords, dtype=np.float64), np.array(cand.values, dtype=np.float64)))
+                                        ok_l, loss_l = _score_alignment(
+                                            vf_i, g_int, cand.axis.val_span, min_corr=0.65, max_med_span=0.22, max_pt_span=0.45
+                                        )
+                                        if ok_l:
+                                            mp_l = {k: float(v) for k, v in zip(keys_i, g_int, strict=True)}
+                                            if _val_sig(mp_l) not in used_val_sigs:
+                                                leg_scored.append((loss_l, ci, mp_l, cand))
+                                if len(leg_scored) == 1 or (
+                                    len(leg_scored) >= 2 and sorted(leg_scored, key=lambda t: t[0])[1][0] >= sorted(leg_scored, key=lambda t: t[0])[0][0] + 0.025
+                                ):
+                                    leg_scored.sort(key=lambda t: t[0])
+                                    _, best_ci, best_map, best_cand = leg_scored[0]
+                                    matched_series_ids.add(si)
+                                    matched_axes_used.add(best_cand.axis.side)
+                                    used_cand_idxs.add(best_ci)
+                                    if best_cand.geom_key:
+                                        used_geom_keys.add(best_cand.geom_key)
+                                    used_val_sigs.add(_val_sig(best_map))
+                                    claimed_rgbs.add(best_cand.color_key)
+                                    for k, gval in best_map.items():
+                                        orig_s = str(smap[k]).strip()
+                                        if _is_point_printed_locked(orig_s):
+                                            continue
+                                        fmt = _format_calibrated_value(gval, orig_s, axis_span=best_cand.axis.val_span)
+                                        if fmt != orig_s:
+                                            smap[k] = fmt
+                                            total_calibrated += 1
+                                            changed = True
+
+                    # Pass 3b-poe: Process-of-Elimination when >=2 sibling series are locked and ONLY 1 series + 1 matching-length candidate remain!
+                    rem_sis = [si for si in range(len(unlabeled)) if si not in matched_series_ids]
+                    if len(rem_sis) == 1 and len(matched_series_ids) >= 2:
+                        si = rem_sis[0]
+                        smap = unlabeled[si]
+                        keys_p = list(smap.keys())
+                        vnums_p = [_parse_num(str(smap[k])) for k in keys_p]
+                        if len(keys_p) >= 4 and all(v is not None for v in vnums_p):
+                            vf_p = [float(v) for v in vnums_p if v is not None]
+                            matched_kinds = {cands[ci].kind for ci in used_cand_idxs}
+                            compat_kinds = set(matched_kinds)
+                            if "vbar" in compat_kinds or "vbar_stacked" in compat_kinds:
+                                compat_kinds |= {"vbar", "vbar_stacked"}
+                            if "hbar" in compat_kinds or "hbar_stacked" in compat_kinds:
+                                compat_kinds |= {"hbar", "hbar_stacked"}
+                            claimed_rgbs_p = {cands[ci].color_key for ci in used_cand_idxs if cands[ci].color_key != (0, 0, 0)}
+                            rem_cands = [
+                                (ci, c)
+                                for ci, c in enumerate(cands)
+                                if _cand_allowed(ci, c, unlabeled_hints[si])
+                                and c.kind in compat_kinds
+                                and c.axis.side in matched_axes_used
+                                and len(c.values) == len(keys_p)
+                                and (c.color_key == (0, 0, 0) or c.color_key not in claimed_rgbs_p)
+                            ]
+                            if len(rem_cands) == 1:
+                                best_ci, best_cand = rem_cands[0]
+                                ok_p, _ = _score_alignment(
+                                    vf_p,
+                                    list(best_cand.values),
+                                    best_cand.axis.val_span,
+                                    min_corr=0.65,
+                                    max_med_span=0.20,
+                                    max_pt_span=0.40,
+                                )
+                                if ok_p:
+                                    best_map = {k: float(v) for k, v in zip(keys_p, best_cand.values, strict=True)}
+                                    if _val_sig(best_map) not in used_val_sigs:
+                                        matched_series_ids.add(si)
+                                        used_cand_idxs.add(best_ci)
+                                        if best_cand.geom_key:
+                                            used_geom_keys.add(best_cand.geom_key)
+                                        used_val_sigs.add(_val_sig(best_map))
+                                        for k, gval in best_map.items():
+                                            orig_s = str(smap[k]).strip()
+                                            if _is_point_printed_locked(orig_s):
+                                                continue
+                                            fmt = _format_calibrated_value(gval, orig_s, axis_span=best_cand.axis.val_span)
+                                            if fmt != orig_s:
+                                                smap[k] = fmt
+                                                total_calibrated += 1
+                                                changed = True
+
+                    # Pass 3b-stack-unsum: Cumulative-Top-Readout Unstacking for 2+ series stacked bars!
+                    # When >=1 bottom bar series is ALREADY locked and ONLY 1 series remains with a unique remaining
+                    # same-length `vbar_stacked`/`hbar_stacked` candidate whose cumulative sum (`locked_sum + cand`)
+                    # matches VLM's readout (`corr >= 0.85, med_span <= 0.10`), snap to the true segment height `cand`!
+                    rem_sis_su = [si for si in range(len(unlabeled)) if si not in matched_series_ids]
+                    if len(rem_sis_su) == 1 and len(matched_series_ids) >= 1:
+                        si_u = rem_sis_su[0]
+                        smap_u = unlabeled[si_u]
+                        keys_u = list(smap_u.keys())
+                        vnums_u = [_parse_num(str(smap_u[k])) for k in keys_u]
+                        locked_bars = [
+                            (m_si, matched_cand_by_si[m_si])
+                            for m_si in matched_series_ids
+                            if m_si in matched_cand_by_si
+                            and matched_cand_by_si[m_si].kind in ("vbar", "vbar_stacked", "hbar", "hbar_stacked")
+                        ]
+                        if len(keys_u) >= 5 and all(v is not None for v in vnums_u) and len(locked_bars) == len(matched_series_ids):
+                            vf_u = [float(v) for v in vnums_u if v is not None]
+                            is_vert_su = locked_bars[0][1].kind.startswith("vbar")
+                            want_st_kind = "vbar_stacked" if is_vert_su else "hbar_stacked"
+                            ori_su = locked_bars[0][1].axis.orientation
+                            claimed_rgbs_u = {
+                                cands[ci].color_key for ci in used_cand_idxs if cands[ci].color_key != (0, 0, 0)
+                            }
+                            rem_st = [
+                                (ci, c)
+                                for ci, c in enumerate(cands)
+                                if _cand_allowed(ci, c, unlabeled_hints[si_u])
+                                and c.kind == want_st_kind
+                                and c.axis.side in matched_axes_used
+                                and 5 <= len(c.values) <= len(keys_u)
+                                and (c.color_key == (0, 0, 0) or c.color_key not in claimed_rgbs_u)
+                            ]
+                            if len(rem_st) == 1:
+                                best_ci_u, best_cand_u = rem_st[0]
+                                # Align stacked candidate values to keys_u (exact length OR sparse category-coord snap with 0.0 for omitted zero bars!)
+                                aligned_st: list[float] | None = None
+                                if len(best_cand_u.values) == len(keys_u):
+                                    if all(abs(a - b) <= 6.0 for a, b in zip(locked_bars[0][1].coords, best_cand_u.coords, strict=True)):
+                                        aligned_st = [float(v) for v in best_cand_u.values]
+                                else:
+                                    _cat_su = _locate_category_coords(keys_u, c_words, rb, ori_su)
+                                    _kn_su = [(idx_k, cc) for idx_k, cc in enumerate(_cat_su) if cc is not None]
+                                    if len(_kn_su) >= max(5, int(0.80 * len(keys_u))):
+                                        _ki_su = np.array([t[0] for t in _kn_su], dtype=np.float64)
+                                        _kc_su = np.array([t[1] for t in _kn_su], dtype=np.float64)
+                                        _tcs_su = np.interp(np.arange(len(keys_u), dtype=np.float64), _ki_su, _kc_su)
+                                        _st_map: list[float] = []
+                                        _hit_su = 0
+                                        for _tc in _tcs_su:
+                                            _m_idx = [
+                                                gi for gi, gc in enumerate(best_cand_u.coords) if abs(gc - float(_tc)) <= 8.0
+                                            ]
+                                            if len(_m_idx) == 1:
+                                                _st_map.append(float(best_cand_u.values[_m_idx[0]]))
+                                                _hit_su += 1
+                                            else:
+                                                _st_map.append(0.0)
+                                        if _hit_su >= int(0.85 * len(best_cand_u.values)):
+                                            aligned_st = _st_map
+                                if aligned_st is not None:
+                                    # Use the already-calibrated locked sibling series values for exact cumulative baseline!
+                                    base_sum = []
+                                    for ck in keys_u:
+                                        s_b = 0.0
+                                        for m_si, _ in locked_bars:
+                                            bv = _parse_num(str(unlabeled[m_si].get(ck, "")))
+                                            if bv is not None:
+                                                s_b += float(bv)
+                                        base_sum.append(s_b)
+                                    cum_vals = [base_sum[k_i] + aligned_st[k_i] for k_i in range(len(keys_u))]
+                                    ok_cum, _ = _score_alignment(
+                                        vf_u,
+                                        cum_vals,
+                                        best_cand_u.axis.val_span,
+                                        min_corr=0.85,
+                                        max_med_span=0.10,
+                                        max_pt_span=0.28,
+                                    )
+                                    ok_dir, _ = _score_alignment(
+                                        vf_u,
+                                        aligned_st,
+                                        best_cand_u.axis.val_span,
+                                        min_corr=0.85,
+                                        max_med_span=0.10,
+                                        max_pt_span=0.28,
+                                    )
+                                    med_sep = float(
+                                        np.median([abs(cum_vals[k_i] - aligned_st[k_i]) for k_i in range(len(keys_u))])
+                                    ) / max(1e-6, best_cand_u.axis.val_span)
+                                    if ok_cum and not ok_dir and med_sep >= 0.04:
+                                        best_map_u = {k: float(v) for k, v in zip(keys_u, aligned_st, strict=True)}
+                                        if _val_sig(best_map_u) not in used_val_sigs:
+                                            matched_series_ids.add(si_u)
+                                            matched_cand_by_si[si_u] = best_cand_u
+                                            used_cand_idxs.add(best_ci_u)
+                                            if best_cand_u.geom_key:
+                                                used_geom_keys.add(best_cand_u.geom_key)
+                                            used_val_sigs.add(_val_sig(best_map_u))
+                                            for k, gval in best_map_u.items():
+                                                orig_s = str(smap_u[k]).strip()
+                                                if _is_point_printed_locked(orig_s):
+                                                    continue
+                                                fmt = _format_calibrated_value(gval, orig_s, axis_span=best_cand_u.axis.val_span)
+                                                if fmt != orig_s:
+                                                    smap_u[k] = fmt
+                                                    total_calibrated += 1
+                                                    changed = True
+
+                    # Pass 3b-legend-bijection: Pure ISO-32000 Color-Verified Remaining Bijection!
+                    # Triggers ONLY when >=2 OTHER series in the SAME chart ALREADY locked onto their exact legend RGB,
+                    # proving axis, stacking mode, X-order, and legend RGB mapping are 100% verified on this chart!
+                    if (
+                        _has_distinct_legend_rgbs
+                        and len(matched_series_ids) < len(unlabeled)
+                    ):
+                        verified_leg_matches = [
+                            (m_si, matched_cand_by_si[m_si])
+                            for m_si in matched_series_ids
+                            if m_si in matched_cand_by_si
+                            and m_si in series_rgb_map
+                            and matched_cand_by_si[m_si].color_key != (0, 0, 0)
+                            and _rgb_dist_l1(matched_cand_by_si[m_si].color_key, series_rgb_map[m_si]) <= 40
+                        ]
+                        if len(verified_leg_matches) >= 2 or (len(verified_leg_matches) == 1 and len(series_rgb_map) >= 2):
+                            dom_kind_counts = Counter(mc.kind for _, mc in verified_leg_matches)
+                            dom_kind = dom_kind_counts.most_common(1)[0][0]
+                            claimed_rgbs_b = {
+                                cands[ci].color_key
+                                for ci in used_cand_idxs
+                                if cands[ci].color_key != (0, 0, 0)
+                            }
+                            for si, smap in enumerate(unlabeled):
+                                if si in matched_series_ids:
+                                    continue
+                                tgt_rgb = series_rgb_map.get(si)
+                                if tgt_rgb is None:
+                                    continue
+                                # Ensure tgt_rgb is unique among all series and not already claimed
+                                if any(
+                                    _rgb_dist_l1(tgt_rgb, oth_r) <= 32
+                                    for oth_si, oth_r in series_rgb_map.items()
+                                    if oth_si != si
+                                ):
+                                    continue
+                                if any(_rgb_dist_l1(tgt_rgb, cr) <= 28 for cr in claimed_rgbs_b):
+                                    continue
+                                keys_i = list(smap.keys())
+                                vnums_i = [_parse_num(str(smap[k])) for k in keys_i]
+                                if len(keys_i) < 4 or any(v is None for v in vnums_i):
+                                    continue
+                                vf_i = np.array([float(v) for v in vnums_i if v is not None], dtype=np.float64)
+                                hint = unlabeled_hints[si]
+                                rgb_cands = [
+                                    (ci, cand)
+                                    for ci, cand in enumerate(cands)
+                                    if _cand_allowed(ci, cand, hint)
+                                    and cand.color_key != (0, 0, 0)
+                                    and _rgb_dist_l1(cand.color_key, tgt_rgb) <= 40
+                                    and (
+                                        len(cand.values) == len(keys_i)
+                                        or len(keys_i) < len(cand.values) <= len(keys_i) + 3
+                                        or (
+                                            cand.kind == "polyline"
+                                            and len(cand.values) > len(keys_i)
+                                            and cand.axis.orientation == "y"
+                                            and shared_x_by_len.get(len(keys_i)) is not None
+                                        )
+                                    )
+                                ]
+                                # Disambiguate stacked vs unstacked by matching dominant locked peer kind
+                                if len(rgb_cands) >= 2:
+                                    same_k = [t for t in rgb_cands if t[1].kind == dom_kind]
+                                    if len(same_k) == 1:
+                                        rgb_cands = same_k
+                                if len(rgb_cands) != 1:
+                                    continue
+                                best_ci, best_cand = rgb_cands[0]
+                                if len(best_cand.values) == len(keys_i):
+                                    gv_arr = np.array(best_cand.values, dtype=np.float64)
+                                elif best_cand.kind == "polyline" and best_cand.axis.orientation == "y" and shared_x_by_len.get(len(keys_i)) is not None:
+                                    txs = np.array(shared_x_by_len[len(keys_i)], dtype=np.float64)
+                                    gv_arr = np.interp(
+                                        txs,
+                                        np.array(best_cand.coords, dtype=np.float64),
+                                        np.array(best_cand.values, dtype=np.float64),
+                                    )
+                                else:
+                                    # Align via exact category-axis coordinates (skips extra legend swatch / subtotal bar!)
+                                    _cat_cs = _locate_category_coords(keys_i, c_words, rb, best_cand.axis.orientation)
+                                    _known_c = [(idx_k, cc) for idx_k, cc in enumerate(_cat_cs) if cc is not None]
+                                    if len(_known_c) < max(4, int(0.75 * len(keys_i))):
+                                        # Try shared coords from verified peers of exact same length (incl. Mode-A exact matches!)
+                                        _sh_c = shared_x_by_len.get(len(keys_i))
+                                        if _sh_c is None:
+                                            for _, _vmc in verified_leg_matches:
+                                                if _vmc.axis.orientation == best_cand.axis.orientation and len(_vmc.coords) == len(keys_i):
+                                                    _sh_c = list(_vmc.coords)
+                                                    break
+                                        if _sh_c is not None and len(_sh_c) == len(keys_i):
+                                            _cat_cs = [float(x) for x in _sh_c]
+                                            _known_c = list(enumerate(_cat_cs))
+                                        else:
+                                            continue
+                                    _ki_arr = np.array([t[0] for t in _known_c], dtype=np.float64)
+                                    _kc_arr = np.array([t[1] for t in _known_c], dtype=np.float64)
+                                    _target_cs = np.interp(np.arange(len(keys_i), dtype=np.float64), _ki_arr, _kc_arr)
+                                    _used_gi: set[int] = set()
+                                    _aligned_v: list[float] = []
+                                    _max_ctol = 12.0 if best_cand.axis.orientation == "x" else 16.0
+                                    for _tc in _target_cs:
+                                        _best_gi = -1
+                                        _best_gd = 1e9
+                                        for _gi, _gc in enumerate(best_cand.coords):
+                                            if _gi in _used_gi:
+                                                continue
+                                            _gd = abs(_gc - float(_tc))
+                                            if _gd < _best_gd:
+                                                _best_gd = _gd
+                                                _best_gi = _gi
+                                        if _best_gi >= 0 and _best_gd <= _max_ctol:
+                                            _used_gi.add(_best_gi)
+                                            _aligned_v.append(float(best_cand.values[_best_gi]))
+                                        else:
+                                            break
+                                    if len(_aligned_v) != len(keys_i):
+                                        continue
+                                    gv_arr = np.array(_aligned_v, dtype=np.float64)
+                                span_b = max(1e-6, best_cand.axis.val_span)
+                                vlm_strs_i = [str(smap[k]).strip() for k in keys_i]
+                                is_coll = _is_collapsed_mode_series(vlm_strs_i) or (float(np.std(vf_i)) <= 0.03 * span_b)
+                                fwd_corr = (
+                                    float(np.corrcoef(vf_i, gv_arr)[0, 1])
+                                    if (float(np.std(vf_i)) > 1e-6 and float(np.std(gv_arr)) > 1e-6)
+                                    else 0.0
+                                )
+                                rev_corr = (
+                                    float(np.corrcoef(vf_i[::-1], gv_arr)[0, 1])
+                                    if (float(np.std(vf_i)) > 1e-6 and float(np.std(gv_arr)) > 1e-6)
+                                    else 0.0
+                                )
+                                rev_med = float(np.median(np.abs(vf_i[::-1] - gv_arr))) / span_b
+                                # Magnitude-locked sign-flip check: VLM dropped minus signs on negative bars while exact legend RGB matches!
+                                abs_vlm = np.abs(vf_i)
+                                abs_geo = np.abs(gv_arr)
+                                abs_corr = (
+                                    float(np.corrcoef(abs_vlm, abs_geo)[0, 1])
+                                    if (float(np.std(abs_vlm)) > 1e-6 and float(np.std(abs_geo)) > 1e-6)
+                                    else 0.0
+                                )
+                                abs_med = float(np.median(np.abs(abs_vlm - abs_geo))) / span_b
+                                is_sign_flip = (
+                                    bool(np.any(gv_arr < -1e-6))
+                                    and abs_corr >= 0.85
+                                    and abs_med <= 0.08
+                                )
+                                # Require stricter threshold when only 1 verified peer exists!
+                                _need_strong = len(verified_leg_matches) < 2
+                                _accept_bij = (
+                                    (fwd_corr >= (0.75 if _need_strong else 0.45))
+                                    or (rev_corr >= 0.90 and rev_med <= 0.10)
+                                    or (not _need_strong and is_coll)
+                                    or is_sign_flip
+                                )
+                                if _accept_bij:
+                                    best_map = {k: float(v) for k, v in zip(keys_i, gv_arr, strict=True)}
+                                    if _val_sig(best_map) not in used_val_sigs:
+                                        matched_series_ids.add(si)
+                                        matched_cand_by_si[si] = best_cand
+                                        matched_axes_used.add(best_cand.axis.side)
+                                        used_cand_idxs.add(best_ci)
+                                        if best_cand.geom_key:
+                                            used_geom_keys.add(best_cand.geom_key)
+                                        used_val_sigs.add(_val_sig(best_map))
+                                        claimed_rgbs_b.add(best_cand.color_key)
+                                        for k, gval in best_map.items():
+                                            orig_s = str(smap[k]).strip()
+                                            if _is_point_printed_locked(orig_s):
+                                                continue
+                                            fmt = _format_calibrated_value(gval, orig_s, axis_span=best_cand.axis.val_span)
+                                            if fmt != orig_s:
+                                                smap[k] = fmt
+                                                total_calibrated += 1
+                                                changed = True
+
+                    # Pass 3b-poe2: Post-bijection Process-of-Elimination when bijection locked series #2 and 1 series + 1 candidate remain!
+                    rem_sis_p2 = [si for si in range(len(unlabeled)) if si not in matched_series_ids]
+                    if len(rem_sis_p2) == 1 and len(matched_series_ids) >= 2:
+                        si_p2 = rem_sis_p2[0]
+                        smap_p2 = unlabeled[si_p2]
+                        keys_p2 = list(smap_p2.keys())
+                        vnums_p2 = [_parse_num(str(smap_p2[k])) for k in keys_p2]
+                        if len(keys_p2) >= 4 and all(v is not None for v in vnums_p2):
+                            vf_p2 = np.array([float(v) for v in vnums_p2 if v is not None], dtype=np.float64)
+                            matched_kinds_p2 = {cands[ci].kind for ci in used_cand_idxs}
+                            compat_k2 = set(matched_kinds_p2)
+                            if "vbar" in compat_k2 or "vbar_stacked" in compat_k2:
+                                compat_k2 |= {"vbar", "vbar_stacked"}
+                            if "hbar" in compat_k2 or "hbar_stacked" in compat_k2:
+                                compat_k2 |= {"hbar", "hbar_stacked"}
+                            claimed_rgbs_p2 = {cands[ci].color_key for ci in used_cand_idxs if cands[ci].color_key != (0, 0, 0)}
+                            rem_c2 = [
+                                (ci, c)
+                                for ci, c in enumerate(cands)
+                                if _cand_allowed(ci, c, unlabeled_hints[si_p2])
+                                and c.kind in compat_k2
+                                and c.axis.side in matched_axes_used
+                                and len(c.values) == len(keys_p2)
+                                and (c.color_key == (0, 0, 0) or c.color_key not in claimed_rgbs_p2)
+                                and tuple(round(float(v), 2) for v in c.values) not in used_val_sigs
+                            ]
+                            if len(rem_c2) == 1:
+                                best_ci2, best_c2 = rem_c2[0]
+                                gv_p2 = np.array(best_c2.values, dtype=np.float64)
+                                corr_p2 = (
+                                    float(np.corrcoef(vf_p2, gv_p2)[0, 1])
+                                    if (float(np.std(vf_p2)) > 1e-6 and float(np.std(gv_p2)) > 1e-6)
+                                    else 0.0
+                                )
+                                if corr_p2 >= 0.85:
+                                    best_map2 = {k: float(v) for k, v in zip(keys_p2, best_c2.values, strict=True)}
+                                    if _val_sig(best_map2) not in used_val_sigs:
+                                        matched_series_ids.add(si_p2)
+                                        matched_cand_by_si[si_p2] = best_c2
+                                        used_cand_idxs.add(best_ci2)
+                                        if best_c2.geom_key:
+                                            used_geom_keys.add(best_c2.geom_key)
+                                        used_val_sigs.add(_val_sig(best_map2))
+                                        for k, gval in best_map2.items():
+                                            orig_s = str(smap_p2[k]).strip()
+                                            if _is_point_printed_locked(orig_s):
+                                                continue
+                                            fmt = _format_calibrated_value(gval, orig_s, axis_span=best_c2.axis.val_span)
+                                            if fmt != orig_s:
+                                                smap_p2[k] = fmt
+                                                total_calibrated += 1
+                                                changed = True
+
+                    # Pass 3b-legend-direct-bar-lock: Pure ISO-32000 rescue when VLM completely collapsed bar magnitudes
+                    # (0 series matched in Pass 3a/3b) on a born-digital chart with >=3 distinct legend RGBs whose
+                    # category labels align >=85% directly onto PDF axis words and unique matching-RGB bar candidates!
+                    _has_cloned_vlm_pair = False
+                    if len(unlabeled) >= 3:
+                        _vsigs_chk = [
+                            tuple(round(float(v), 2) for v in [_parse_num(str(x)) for x in sm.values()] if v is not None)
+                            for sm in unlabeled
+                        ]
+                        _nonempty_sigs = [sg for sg in _vsigs_chk if len(sg) >= 5]
+                        if len(_nonempty_sigs) >= 3 and len(set(_nonempty_sigs)) <= len(_nonempty_sigs) - 1:
+                            _has_cloned_vlm_pair = True
+                    if (
+                        (len(matched_series_ids) == 0 or (len(matched_series_ids) <= 1 and _has_cloned_vlm_pair))
+                        and _has_distinct_legend_rgbs
+                        and len(series_rgb_map) >= 3
+                    ):
+                        # Require >=3 series with distinct pairwise legend RGBs (>32 L1)
+                        _db_plans: list[tuple[int, int, _VectorCandidate, dict[str, float], float, float]] = []
+                        _db_orient: str | None = None
+                        for _si_d, _smap_d in enumerate(unlabeled):
+                            _tgt_d = series_rgb_map.get(_si_d)
+                            if _tgt_d is None:
+                                continue
+                            if any(
+                                _rgb_dist_l1(_tgt_d, _or_d) <= 32
+                                for _osi_d, _or_d in series_rgb_map.items()
+                                if _osi_d != _si_d
+                            ):
+                                continue
+                            _keys_d = list(_smap_d.keys())
+                            _vnums_d = [_parse_num(str(_smap_d[k])) for k in _keys_d]
+                            if len(_keys_d) < 6 or any(v is None for v in _vnums_d):
+                                continue
+                            _vf_d = [float(v) for v in _vnums_d if v is not None]
+                            _rgb_bars = [
+                                (_ci_d, _c_d)
+                                for _ci_d, _c_d in enumerate(cands)
+                                if _cand_allowed(_ci_d, _c_d, unlabeled_hints[_si_d])
+                                and _c_d.kind in ("hbar", "hbar_stacked", "vbar", "vbar_stacked", "hmarker", "marker")
+                                and _c_d.color_key != (0, 0, 0)
+                                and _rgb_dist_l1(_c_d.color_key, _tgt_d) <= 36
+                            ]
+                            if len(_rgb_bars) >= 2:
+                                _mk_b = [t for t in _rgb_bars if t[1].kind in ("hmarker", "marker") and len(t[1].values) >= 8]
+                                _st_b = [t for t in _rgb_bars if "stacked" in t[1].kind and len(t[1].values) >= 8]
+                                if len(_st_b) == 1 and not _mk_b:
+                                    _rgb_bars = _st_b
+                                elif len(_mk_b) == 1 and not _st_b:
+                                    _rgb_bars = _mk_b
+                            if len(_rgb_bars) != 1:
+                                continue
+                            _ci_b, _c_b = _rgb_bars[0]
+                            _ori_b = _c_b.axis.orientation
+                            if _db_orient is not None and _ori_b != _db_orient:
+                                continue
+                            _cat_d = _locate_category_coords(_keys_d, c_words, rb, _ori_b)
+                            _kn_d = [(idx_k, cc) for idx_k, cc in enumerate(_cat_d) if cc is not None]
+                            if len(_kn_d) < max(6, int(0.85 * len(_keys_d))):
+                                continue
+                            _ki_d = np.array([t[0] for t in _kn_d], dtype=np.float64)
+                            _kc_d = np.array([t[1] for t in _kn_d], dtype=np.float64)
+                            _tcs_d = np.interp(np.arange(len(_keys_d), dtype=np.float64), _ki_d, _kc_d)
+                            # Snap each category coordinate to its bar (within 10pt); omit unmatched zero-height bars if <=25% missing
+                            _used_bi: set[int] = set()
+                            _map_d: dict[str, float] = {}
+                            _hits_d = 0
+                            for _k_name, _tc in zip(_keys_d, _tcs_d, strict=True):
+                                _best_bi, _best_bd = -1, 1e9
+                                for _bi, _bc in enumerate(_c_b.coords):
+                                    if _bi in _used_bi:
+                                        continue
+                                    _bd = abs(_bc - float(_tc))
+                                    if _bd < _best_bd:
+                                        _best_bd = _bd
+                                        _best_bi = _bi
+                                if _best_bi >= 0 and _best_bd <= 5.5:
+                                    _used_bi.add(_best_bi)
+                                    _map_d[_k_name] = float(_c_b.values[_best_bi])
+                                    _hits_d += 1
+                            if _hits_d >= max(5, int(0.65 * len(_keys_d))):
+                                _vlm_max = max(abs(x) for x in _vf_d)
+                                _vec_max = max(abs(x) for x in _map_d.values())
+                                if _vec_max > 1e-6:
+                                    _db_orient = _ori_b
+                                    _db_plans.append((_si_d, _ci_b, _c_b, _map_d, _vlm_max, _vec_max))
+                        # Require >=3 distinct legend-RGB bar series ALL scale-collapsed OR VLM cloned sibling series!
+                        if len(_db_plans) >= 3 and (all(p[4] <= 0.35 * p[5] for p in _db_plans) or _has_cloned_vlm_pair):
+                            for _si_d, _ci_b, _c_b, _map_d, _, _ in _db_plans:
+                                if _val_sig(_map_d) in used_val_sigs:
+                                    continue
+                                matched_series_ids.add(_si_d)
+                                matched_cand_by_si[_si_d] = _c_b
+                                matched_axes_used.add(_c_b.axis.side)
+                                used_cand_idxs.add(_ci_b)
+                                if _c_b.geom_key:
+                                    used_geom_keys.add(_c_b.geom_key)
+                                used_val_sigs.add(_val_sig(_map_d))
+                                _smap_d = unlabeled[_si_d]
+                                for _k_name, _gval in _map_d.items():
+                                    _orig_s = str(_smap_d[_k_name]).strip()
+                                    if _is_point_printed_locked(_orig_s):
+                                        continue
+                                    _fmt = _format_calibrated_value(_gval, _orig_s, axis_span=_c_b.axis.val_span)
+                                    if _fmt != _orig_s:
+                                        _smap_d[_k_name] = _fmt
+                                        total_calibrated += 1
+                                        changed = True
+
+                    # Pass 3b-legend-all-cloned: Pure ISO-32000 Rescue when VLM cloned ALL >=3 series identically,
+                    # yet every series maps 1-to-1 to a distinct legend RGB with unique vector candidates aligned to category coords!
+                    if (
+                        len(matched_series_ids) == 0
+                        and _has_distinct_legend_rgbs
+                        and len(unlabeled) >= 3
+                        and len(series_rgb_map) == len(unlabeled)
+                    ):
+                        _uniq_sigs = {tuple(str(v).strip() for v in sm.values()) for sm in unlabeled}
+                        _same_keys = len({tuple(sm.keys()) for sm in unlabeled}) == 1
+                        if len(_uniq_sigs) == 1 and _same_keys and len(unlabeled[0]) >= 5:
+                            # Verify all series have pairwise distinct RGBs
+                            _all_dist = all(
+                                _rgb_dist_l1(series_rgb_map[i1], series_rgb_map[i2]) > 24
+                                for i1 in range(len(unlabeled))
+                                for i2 in range(i1 + 1, len(unlabeled))
+                            )
+                            if _all_dist:
+                                _keys_c = list(unlabeled[0].keys())
+                                _orient_c = "x" if (x_axis is not None and not y_axes) else "y"
+                                _cat_cs = _locate_category_coords(_keys_c, c_words, rb, _orient_c)
+                                _valid_cat = [(ki, cc) for ki, cc in enumerate(_cat_cs) if cc is not None]
+                                if len(_valid_cat) >= max(4, int(0.70 * len(_keys_c))):
+                                    _assigned_c: list[tuple[int, _VectorCandidate, dict[str, float]]] = []
+                                    _used_ci_c: set[int] = set()
+                                    for si, _smap in enumerate(unlabeled):
+                                        tgt_rgb = series_rgb_map[si]
+                                        rgb_cs = [
+                                            (ci, c)
+                                            for ci, c in enumerate(cands)
+                                            if ci not in _used_ci_c
+                                            and c.color_key != (0, 0, 0)
+                                            and _rgb_dist_l1(c.color_key, tgt_rgb) <= 36
+                                            and c.axis.orientation == _orient_c
+                                            and len(c.values) >= 4
+                                        ]
+                                        if len(rgb_cs) >= 2:
+                                            st_only = [t for t in rgb_cs if "stacked" in t[1].kind]
+                                            if len(st_only) == 1:
+                                                rgb_cs = st_only
+                                        if len(rgb_cs) != 1:
+                                            continue
+                                        bci, bcand = rgb_cs[0]
+                                        # Align candidate coords to located category coords
+                                        sps = [
+                                            bcand.coords[k + 1] - bcand.coords[k]
+                                            for k in range(len(bcand.coords) - 1)
+                                            if bcand.coords[k + 1] > bcand.coords[k]
+                                        ]
+                                        med_sp = float(np.median(sps)) if sps else 16.0
+                                        mp_c: dict[str, float] = {}
+                                        used_gi_c: set[int] = set()
+                                        for ki, cc in _valid_cat:
+                                            bi = min(range(len(bcand.coords)), key=lambda idx: abs(bcand.coords[idx] - cc))
+                                            if abs(bcand.coords[bi] - cc) <= max(6.0, 0.55 * med_sp) and bi not in used_gi_c:
+                                                used_gi_c.add(bi)
+                                                mp_c[_keys_c[ki]] = float(bcand.values[bi])
+                                        if len(mp_c) >= max(4, int(0.40 * len(_keys_c))):
+                                            _used_ci_c.add(bci)
+                                            _assigned_c.append((si, bcand, mp_c))
+                                    if len(_assigned_c) >= max(3, len(unlabeled) - 1):
+                                        for si, bcand, mp_c in _assigned_c:
+                                            smap = unlabeled[si]
+                                            matched_series_ids.add(si)
+                                            matched_cand_by_si[si] = bcand
+                                            for k, gval in mp_c.items():
+                                                orig_s = str(smap[k]).strip()
+                                                fmt = _format_calibrated_value(gval, orig_s, axis_span=bcand.axis.val_span)
+                                                if fmt != orig_s:
+                                                    smap[k] = fmt
+                                                    total_calibrated += 1
+                                                    changed = True
+
                     # Pass 3d: Transposed Stacked-Bar Matrix Calibration!
                     if (
                         len(series_maps) >= 3
@@ -2402,19 +3690,20 @@ def calibrate_charts_universal(regions: list[dict[str, Any]], ir: PdfPageIR) -> 
                     ):
                         s_keys = list(values.keys())
                         first_subkeys = list(series_maps[0].keys())
-                        if len(first_subkeys) >= 3 and all(list(values[sk].keys()) == first_subkeys for sk in s_keys[1:]):
+                        if len(first_subkeys) >= 2 and all(list(values[sk].keys()) == first_subkeys for sk in s_keys[1:]):
                             bar_cands = [
                                 (ci, c)
                                 for ci, c in enumerate(cands)
                                 if ci not in used_cand_idxs
                                 and (not c.geom_key or c.geom_key not in used_geom_keys)
-                                and c.kind in ("hbar", "hbar_stacked", "vbar", "vbar_stacked")
-                                and len(c.values) == len(s_keys)
+                                and c.kind in ("hbar", "hbar_stacked", "vbar", "vbar_stacked", "polyline", "marker", "hmarker")
                             ]
                             if bar_cands:
                                 used_t_cands: set[int] = set()
                                 for sub_k in first_subkeys:
                                     t_slice = {sk: values[sk][sub_k] for sk in s_keys}
+                                    if _series_has_printed_labels(t_slice):
+                                        continue
                                     t_scored: list[tuple[float, int, dict[str, float], _VectorCandidate]] = []
                                     for ci, cand in bar_cands:
                                         if ci in used_t_cands:
@@ -2431,6 +3720,8 @@ def calibrate_charts_universal(regions: list[dict[str, Any]], ir: PdfPageIR) -> 
                                     used_t_cands.add(best_ci)
                                     for sk, gval in best_map.items():
                                         orig_s = str(values[sk][sub_k]).strip()
+                                        if _is_point_printed_locked(orig_s):
+                                            continue
                                         fmt = _format_calibrated_value(gval, orig_s, axis_span=best_cand.axis.val_span)
                                         if fmt != orig_s:
                                             values[sk][sub_k] = fmt
@@ -2454,18 +3745,20 @@ def ground_chart_titles_from_adjacent_figure_title(regions: list[dict[str, Any]]
         bb = r.get("bbox")
         raw_t = re.sub(r"<[^>]+>", "", str(r.get("content") or ""))
         txt = re.sub(r"^#{1,6}\s*", "", raw_t.strip()).strip("*_~ ")
-        if isinstance(bb, (list, tuple)) and len(bb) == 4 and 4 <= len(txt) <= 220:
+        if isinstance(bb, (list, tuple)) and len(bb) == 4 and 4 <= len(txt) <= 260:
             fig_titles.append(([float(v) for v in bb], txt))
     if not fig_titles:
         return 0
 
+    generic_title_re = re.compile(r"^(?:figure|fig\.?|chart|graph|panel|exhibit)\s*\d+(?:\.\d+)*[a-z]?\.?$", re.IGNORECASE)
     updated = 0
     for r in regions:
         chart_obj = r.get("chart_json")
         if not isinstance(chart_obj, dict):
             continue
         cur_t = str(chart_obj.get("title") or "").strip()
-        if cur_t and cur_t.lower() not in ("none", "null", "n/a", "untitled"):
+        is_generic = bool(cur_t) and len(cur_t) <= 24 and bool(generic_title_re.match(cur_t))
+        if cur_t and cur_t.lower() not in ("none", "null", "n/a", "untitled") and not is_generic:
             continue
         bb = r.get("bbox")
         if not isinstance(bb, (list, tuple)) or len(bb) != 4:
@@ -2503,7 +3796,41 @@ def score_chart_vector_lock_detailed(
     import copy
 
     obj_cp = copy.deepcopy(chart_obj)
-    if ir is None or not ir.is_digital_pdf or not ir.words or not isinstance(obj_cp.get("values"), dict):
+    if ir is None or not ir.is_digital_pdf or not ir.words:
+        return obj_cp, 0, 0, False, 0, False
+    if not isinstance(obj_cp.get("values"), dict):
+        # Per-subpanel ISO-32000 vector lock when explicit subplot bboxes are attached to a `panels` chart!
+        _panels = obj_cp.get("panels")
+        _pbbs = obj_cp.get("_panel_bboxes")
+        if isinstance(_panels, dict) and isinstance(_pbbs, dict) and _panels:
+            tot_mpts = 0
+            tot_mser = 0
+            any_ax = False
+            max_dax = 0
+            any_dual = False
+            for _pk, _pv in _panels.items():
+                _pbb = _pbbs.get(_pk)
+                if not (isinstance(_pv, dict) and isinstance(_pbb, (list, tuple)) and len(_pbb) == 4):
+                    continue
+                _pvals = _pv.get("values") if isinstance(_pv.get("values"), dict) else _pv
+                if not isinstance(_pvals, dict) or not _pvals:
+                    continue
+                _sub_cal, _smpts, _smser, _shax, _sdax, _sdual = score_chart_vector_lock_detailed(
+                    {"values": _pvals},
+                    (float(_pbb[0]), float(_pbb[1]), float(_pbb[2]), float(_pbb[3])),
+                    ir,
+                )
+                tot_mpts += _smpts
+                tot_mser += _smser
+                any_ax = any_ax or _shax
+                max_dax = max(max_dax, _sdax)
+                any_dual = any_dual or _sdual
+                if _smpts > 0 and isinstance(_sub_cal.get("values"), dict):
+                    if isinstance(_pv.get("values"), dict):
+                        _pv["values"] = _sub_cal["values"]
+                    else:
+                        _panels[_pk] = _sub_cal["values"]
+            return obj_cp, tot_mpts, tot_mser, any_ax, max_dax, any_dual
         return obj_cp, 0, 0, False, 0, False
     c_words = [w for w in ir.words if _box_contains_center(bbox, w.bbox, pad=18.0)]
     if not c_words:
@@ -2549,7 +3876,18 @@ def score_chart_vector_lock_detailed(
     matched_axes: set[str] = set()
     matched_pts = 0
     matched_ser = 0
+    matched_si_lock: set[int] = set()
 
+    lock_leg_entries = _extract_legend_color_map_ir(ir, bbox, c_words) if len(named_series) >= 2 else []
+    lock_srgb: dict[int, tuple[int, int, int]] = {}
+    if lock_leg_entries:
+        for _si_l, (_sn_l, _) in enumerate(named_series):
+            _rgb_l = _legend_rgb_for_series(_sn_l, lock_leg_entries)
+            if _rgb_l is not None and _rgb_l != (0, 0, 0):
+                lock_srgb[_si_l] = _rgb_l
+    _lock_dist_rgb = len(lock_srgb) >= 2 and any(
+        _rgb_dist_l1(r1, r2) > 36 for i1, r1 in lock_srgb.items() for i2, r2 in lock_srgb.items() if i1 < i2
+    )
     lock_order = [si for si, (sn, _) in enumerate(named_series) if is_dual_y and _infer_series_axis_hint(sn) is not None] + [
         si for si, (sn, _) in enumerate(named_series) if not (is_dual_y and _infer_series_axis_hint(sn) is not None)
     ]
@@ -2570,6 +3908,14 @@ def score_chart_vector_lock_detailed(
                 continue
             if hint is not None and cand.axis.orientation == "y" and cand.axis.side != hint:
                 continue
+            if _lock_dist_rgb and cand.color_key != (0, 0, 0) and si in lock_srgb:
+                _my_r = lock_srgb[si]
+                if _rgb_dist_l1(cand.color_key, _my_r) > 44 and any(
+                    _rgb_dist_l1(_my_r, _or) > 36 and _rgb_dist_l1(cand.color_key, _or) <= 32
+                    for _osi, _or in lock_srgb.items()
+                    if _osi != si
+                ):
+                    continue
             ok, loss, mapping = _match_candidate_to_series(smap, cand, c_words, bbox)
             if ok:
                 scored.append((loss, ci, mapping, cand))
@@ -2581,6 +3927,7 @@ def score_chart_vector_lock_detailed(
         if best_cand.geom_key:
             used_geoms.add(best_cand.geom_key)
         matched_axes.add(f"{best_cand.axis.orientation}:{best_cand.axis.side}")
+        matched_si_lock.add(si)
         matched_ser += 1
         matched_pts += len(best_map)
         if is_printed_ser:
@@ -2590,6 +3937,57 @@ def score_chart_vector_lock_detailed(
             if _norm_n_lock(orig_s) in distinct_printed_lbls_lock:
                 continue
             smap[k] = _format_calibrated_value(gval, orig_s, axis_span=best_cand.axis.val_span)
+    # Transposed 2D matrix fallback (e.g. `{category: {series_a: v1, series_b: v2}}`) when row-major had 0 locks!
+    vals_top = obj_cp.get("values")
+    if (
+        matched_pts == 0
+        and isinstance(vals_top, dict)
+        and len(vals_top) >= 3
+        and all(
+            isinstance(v, dict) and v and all(not isinstance(sv, dict) for sv in v.values())
+            for v in vals_top.values()
+        )
+    ):
+        s_keys = list(vals_top.keys())
+        first_sk = list(vals_top[s_keys[0]].keys())
+        if len(first_sk) >= 2 and all(list(vals_top[sk].keys()) == first_sk for sk in s_keys[1:]):
+            t_used_c: set[int] = set()
+            t_used_g: set[tuple[Any, ...]] = set()
+            for sub_k in first_sk:
+                t_slice = {sk: vals_top[sk][sub_k] for sk in s_keys}
+                vals_s = [str(v).strip() for v in t_slice.values() if str(v).strip()]
+                is_printed_ser = False
+                if vals_s and len(set(vals_s)) > 2:
+                    hits_l = sum(1 for s in vals_s if _norm_n_lock(s) in int_lbl_set_lock)
+                    if (hits_l / len(vals_s)) >= 0.42:
+                        is_printed_ser = True
+                hint = _infer_series_axis_hint(str(sub_k)) if is_dual_y else None
+                t_scored: list[tuple[float, int, dict[str, float], _VectorCandidate]] = []
+                for ci, cand in enumerate(cands):
+                    if ci in t_used_c or (cand.geom_key and cand.geom_key in t_used_g):
+                        continue
+                    if hint is not None and cand.axis.orientation == "y" and cand.axis.side != hint:
+                        continue
+                    ok, loss, mapping = _match_candidate_to_series(t_slice, cand, c_words, bbox)
+                    if ok:
+                        t_scored.append((loss, ci, mapping, cand))
+                if not t_scored:
+                    continue
+                t_scored.sort(key=lambda t: t[0])
+                _, best_ci, best_map, best_cand = t_scored[0]
+                t_used_c.add(best_ci)
+                if best_cand.geom_key:
+                    t_used_g.add(best_cand.geom_key)
+                matched_axes.add(f"{best_cand.axis.orientation}:{best_cand.axis.side}")
+                matched_ser += 1
+                matched_pts += len(best_map)
+                if is_printed_ser:
+                    continue
+                for sk, gval in best_map.items():
+                    orig_s = str(vals_top[sk][sub_k]).strip()
+                    if _norm_n_lock(orig_s) in distinct_printed_lbls_lock:
+                        continue
+                    vals_top[sk][sub_k] = _format_calibrated_value(gval, orig_s, axis_span=best_cand.axis.val_span)
     return obj_cp, matched_pts, matched_ser, True, len(matched_axes), is_dual_y
 
 
@@ -2612,7 +4010,13 @@ _VCE_GUARD_NUM_RE = re.compile(r"[-+]?\d+(?:,\d{3})*(?:\.\d+)?")
 def _vce_guard_pnum(v: Any) -> float | None:
     if v is None:
         return None
-    m = _VCE_GUARD_NUM_RE.search(str(v).strip())
+    s = str(v).strip()
+    m_u = _CELL_UNIT_RE.match(s)
+    if m_u:
+        s = _strip_cell_unit_match(m_u)
+    elif s.startswith("(") and s.endswith(")"):
+        s = "-" + s[1:-1].strip()
+    m = _VCE_GUARD_NUM_RE.search(s)
     if not m:
         return None
     try:
@@ -2674,6 +4078,14 @@ def _vce_guard_accept_series(old_s: dict[str, Any], new_s: dict[str, Any], pdf_n
     changed_pts = len(ch_old)
     # Never revert pure key-spelling repairs or None->value fills where zero existing numeric values changed
     if changed_pts == 0:
+        return True
+
+    # Un-collapse exemption: if VLM was mode-stuck (<=2 distinct round values across >=5 pts) and vector geometry restores >=4 distinct values, accept!
+    if (
+        len(old_nums) >= 5
+        and len({round(x, 3) for x in old_nums}) <= 2
+        and len({round(x, 3) for x in new_nums}) >= 4
+    ):
         return True
 
     # Invariant 1: Prevent constant collapse of a varying series
@@ -2779,5 +4191,169 @@ def calibrate_charts_guarded_a2(regions: list[dict[str, Any]], ir: PdfPageIR) ->
         if reverted_any:
             reg["chart_json"] = new_co
             reg["chart_markdown"] = chart_json_to_html_markdown(new_co)
+
+    # Per-subpanel guarded vector calibration for multi-panel charts carrying `_panel_bboxes`!
+    if ir.is_digital_pdf and ir.words:
+        for reg in regions:
+            co = reg.get("chart_json")
+            if not isinstance(co, dict) or isinstance(co.get("values"), dict):
+                continue
+            _panels = co.get("panels")
+            _pbbs = co.get("_panel_bboxes")
+            if not (isinstance(_panels, dict) and isinstance(_pbbs, dict) and _panels):
+                continue
+            panel_changed = False
+            for _pk, _pv in list(_panels.items()):
+                _pbb = _pbbs.get(_pk)
+                if not (isinstance(_pv, dict) and isinstance(_pbb, (list, tuple)) and len(_pbb) == 4):
+                    continue
+                _has_vkey = isinstance(_pv.get("values"), dict)
+                _pvals = _pv["values"] if _has_vkey else _pv
+                if not isinstance(_pvals, dict) or not _pvals:
+                    continue
+                _sub_reg = [{"category": "chart", "bbox": [float(x) for x in _pbb], "chart_json": {"values": copy.deepcopy(_pvals)}}]
+                _sub_acc = calibrate_charts_guarded_a2(_sub_reg, ir)
+                if _sub_reg[0]["chart_json"]["values"] != _pvals:
+                    if _has_vkey:
+                        _pv["values"] = _sub_reg[0]["chart_json"]["values"]
+                    else:
+                        _panels[_pk] = _sub_reg[0]["chart_json"]["values"]
+                    accepted_changes += max(1, _sub_acc)
+                    panel_changed = True
+            if panel_changed:
+                reg["chart_json"] = co
+                reg["chart_markdown"] = chart_json_to_html_markdown(co)
+
+    # Direct Enclosed-Label Stacked-Bar Grounding (e.g., axis-less 100%-stacked bars with printed labels inside rects!)
+    # Strictly requires >=2 sibling series to ALREADY agree at >=85% exact equality with their own enclosed PDF words
+    # inside their own legend-RGB colored rects before correcting any swapped/misread sibling series!
+    if ir.is_digital_pdf and ir.words and ir.rects:
+        for reg in regions:
+            co = reg.get("chart_json")
+            bb = reg.get("bbox")
+            if not (isinstance(co, dict) and isinstance(co.get("values"), dict) and isinstance(bb, (list, tuple)) and len(bb) == 4):
+                continue
+            vals_d = co["values"]
+            ser_items = [
+                (sk, sv)
+                for sk, sv in vals_d.items()
+                if isinstance(sv, dict) and len(sv) >= 4 and all(not isinstance(vv, dict) for vv in sv.values())
+            ]
+            if len(ser_items) < 3:
+                continue
+            rb = (float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3]))
+            cw, ch = max(1.0, rb[2] - rb[0]), max(1.0, rb[3] - rb[1])
+            c_words_el = [w for w in ir.words if _box_contains_center(rb, w.bbox, pad=18.0)]
+            leg_el = _extract_legend_color_map_ir(ir, rb, c_words_el)
+            if len(leg_el) < 3:
+                continue
+            s_rgb_el: dict[str, tuple[int, int, int]] = {}
+            for sk, _ in ser_items:
+                rgb_k = _legend_rgb_for_series(sk, leg_el)
+                if rgb_k is not None:
+                    s_rgb_el[sk] = rgb_k
+            if len(s_rgb_el) < 3:
+                continue
+            # Ensure distinct legend RGBs
+            rgb_list_el = list(s_rgb_el.values())
+            if any(
+                _rgb_dist_l1(rgb_list_el[i], rgb_list_el[j]) <= 24
+                for i in range(len(rgb_list_el))
+                for j in range(i + 1, len(rgb_list_el))
+            ):
+                continue
+            # Group non-background filled rects inside bbox by quantized RGB
+            rects_el: dict[tuple[int, int, int], list[PdfRect]] = defaultdict(list)
+            for r in ir.rects:
+                if not (r.filled and _is_nonwhite_color(r.fill_color)):
+                    continue
+                if not _box_contains_center(rb, (r.x0, r.y0, r.x1, r.y1), pad=6.0):
+                    continue
+                if r.width >= cw * 0.80 or r.height >= ch * 0.80 or r.width < 6.0 or r.height < 4.0:
+                    continue
+                rects_el[_quantize_rgb(r.fill_color)].append(r)
+            # Numeric words inside bbox
+            num_ws_el = [
+                w for w in c_words_el if _parse_num(w.text) is not None and len(w.text.strip()) <= 10
+            ]
+            if len(num_ws_el) < 8:
+                continue
+            # For each series, extract enclosed numeric words sorted by X
+            extracted_el: dict[str, list[tuple[float, str, float]]] = {}
+            for sk, sv in ser_items:
+                tgt_r = s_rgb_el.get(sk)
+                if tgt_r is None:
+                    continue
+                best_rlist: list[PdfRect] = []
+                best_rd = 999
+                for rcol, rlist in rects_el.items():
+                    d = _rgb_dist_l1(rcol, tgt_r)
+                    if d <= 36 and d < best_rd:
+                        best_rd = d
+                        best_rlist = rlist
+                if len(best_rlist) < len(sv):
+                    continue
+                # Filter to rects of consistent bar width (drop stray legend swatches)
+                ws_med = float(np.median([r.width for r in best_rlist]))
+                bars_k = [r for r in best_rlist if abs(r.width - ws_med) <= max(4.0, 0.25 * ws_med)]
+                bars_k.sort(key=lambda r: r.x0)
+                if len(bars_k) < len(sv) or len(bars_k) > len(sv) + 2:
+                    continue
+                # Match enclosed numeric word inside each bar rect
+                encl: list[tuple[float, str, float]] = []
+                for r in bars_k:
+                    cands_w = [
+                        w
+                        for w in num_ws_el
+                        if (r.x0 - 2.0) <= 0.5 * (w.bbox[0] + w.bbox[2]) <= (r.x1 + 2.0)
+                        and (r.y0 - 2.0) <= 0.5 * (w.bbox[1] + w.bbox[3]) <= (r.y1 + 2.0)
+                    ]
+                    if len(cands_w) == 1:
+                        pv = _parse_num(cands_w[0].text)
+                        if pv is not None:
+                            encl.append((0.5 * (r.x0 + r.x1), cands_w[0].text.strip(), float(pv)))
+                if len(encl) == len(bars_k):
+                    extracted_el[sk] = encl
+            if len(extracted_el) < 3:
+                continue
+            # Check exact column-aligned verification across series (must share same N_cols and >=2 series verify >=85% exact!)
+            verified_s = 0
+            el_changed = False
+            for sk, sv in ser_items:
+                if sk not in extracted_el:
+                    continue
+                encl = extracted_el[sk]
+                sv_keys = list(sv.keys())
+                if len(encl) < len(sv_keys):
+                    continue
+                # Compare prefix alignment (in case chart has 1 trailing forecast col omitted by VLM)
+                encl_sub = encl[: len(sv_keys)]
+                eq_cnt = 0
+                for k_i, ck in enumerate(sv_keys):
+                    vlm_n = _parse_num(str(sv[ck]))
+                    if vlm_n is not None and abs(vlm_n - encl_sub[k_i][2]) <= 1e-6:
+                        eq_cnt += 1
+                if eq_cnt >= max(4, int(0.85 * len(sv_keys))):
+                    verified_s += 1
+            if verified_s >= 2:
+                for sk, sv in ser_items:
+                    if sk not in extracted_el:
+                        continue
+                    encl = extracted_el[sk]
+                    sv_keys = list(sv.keys())
+                    if len(encl) < len(sv_keys):
+                        continue
+                    encl_sub = encl[: len(sv_keys)]
+                    for k_i, ck in enumerate(sv_keys):
+                        old_s = str(sv[ck]).strip()
+                        old_n = _parse_num(old_s)
+                        new_t, new_n = encl_sub[k_i][1], encl_sub[k_i][2]
+                        if old_n is None or abs(old_n - new_n) > 1e-6:
+                            sv[ck] = new_t
+                            accepted_changes += 1
+                            el_changed = True
+            if el_changed:
+                reg["chart_json"] = co
+                reg["chart_markdown"] = chart_json_to_html_markdown(co)
 
     return accepted_changes

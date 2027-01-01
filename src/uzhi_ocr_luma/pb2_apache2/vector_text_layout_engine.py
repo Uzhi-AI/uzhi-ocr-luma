@@ -105,11 +105,41 @@ def _is_clean_phys_token(t: str) -> bool:
     return True
 
 
+_OCR_ALPHA_DIGIT_HOMOGLYPHS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("o", "0"), ("0", "o"),
+        ("i", "1"), ("1", "i"),
+        ("l", "1"), ("1", "l"),
+        ("s", "5"), ("5", "s"),
+        ("z", "2"), ("2", "z"),
+        ("b", "8"), ("8", "b"),
+        ("g", "6"), ("6", "g"),
+        ("g", "9"), ("9", "g"),
+        ("q", "9"), ("9", "q"),
+    }
+)
+
+
+def _has_invalid_alpha_digit_swap(vt: str, pt: str) -> bool:
+    """Reject PDF CMap corruptions that turn a non-homoglyph letter into a digit."""
+    if len(vt) != len(pt):
+        return False
+    for cv, cp in zip(vt, pt, strict=False):
+        if cv.lower() == cp.lower():
+            continue
+        if (cv.isalpha() and cp.isdigit()) or (cv.isdigit() and cp.isalpha()):
+            if (cv.lower(), cp.lower()) not in _OCR_ALPHA_DIGIT_HOMOGLYPHS:
+                return True
+    return False
+
+
 def _has_weird_cmap_artifact(vt: str, pt: str) -> bool:
     if len(vt) >= 3 and len(pt) >= 3:
         if not any(c.isupper() for c in vt[1:]) and any(c.isupper() for c in pt[1:]):
             return True
     if vt[0].isupper() and pt[0].islower() and pt == vt[1:]:
+        return True
+    if "-" in vt and "-" not in pt and any(0x0180 <= ord(ch) <= 0x036F for ch in pt):
         return True
     return False
 
@@ -749,7 +779,7 @@ def verify_digital_prose_tokens(regions: list[dict[str, Any]], ir: PdfPageIR) ->
                         ):
                             n_ext_p = sum(1 for c in pt if ord(c) > 127)
                             n_ext_v = sum(1 for c in vt_nfc if ord(c) > 127)
-                            if n_ext_p >= n_ext_v:
+                            if n_ext_p > n_ext_v:
                                 replacements.append((s0, s1, pt))
             elif tag == "replace" and (i2 - i1) == 1 and (j2 - j1) == 1:
                 s0, s1, vt = vlm_matches[i1]
@@ -774,8 +804,18 @@ def verify_digital_prose_tokens(regions: list[dict[str, Any]], ir: PdfPageIR) ->
                 if has_d_v and has_d_p and len(vt) >= 2 and len(pt) >= 2:
                     if pt.startswith(vt) and len(pt) == len(vt) + 1 and pt[-1].isdigit():
                         continue
-                    if s0 > 0 and content[s0 - 1] in (bslash, "/"):
+                    if _has_invalid_alpha_digit_swap(vt, pt):
                         continue
+                    if s0 > 0 and content[s0 - 1] == "/":
+                        continue
+                    if s0 > 0 and content[s0 - 1] == bslash:
+                        if not (
+                            len(vt) == len(pt)
+                            and len(vt) >= 3
+                            and _edit_dist_max(vt, pt, 1) == 1
+                            and "$" not in content
+                        ):
+                            continue
                     ed = _edit_dist_max(vt, pt, max_d=2)
                     if ed == 1 and (left_eq and right_eq or len(vt) >= 3):
                         do_fix = True
@@ -801,6 +841,9 @@ def verify_digital_prose_tokens(regions: list[dict[str, Any]], ir: PdfPageIR) ->
                             if ("-" in vt) and ("-" not in pt):
                                 continue
                             if vt[0].isupper() != pt[0].isupper():
+                                continue
+                            # Never strip valid non-ASCII diacritics when PDF layer is ASCII-folded
+                            if any(ord(c) > 127 for c in vt) and pt.isascii() and vf == pf:
                                 continue
                             ed = _edit_dist_max(vf, pf, max_d=1)
                             if ed == 1 and abs(len(vt) - len(pt)) <= 1:
@@ -877,7 +920,7 @@ _SUP_LET_MAP = {
     "ⁱ": "i", "ʲ": "j", "ᵏ": "k", "ˡ": "l", "ᵐ": "m", "ⁿ": "n", "ᵒ": "o", "ᵖ": "p",
     "ʳ": "r", "ˢ": "s", "ᵗ": "t", "ᵘ": "u", "ᵛ": "v", "ʷ": "w", "ˣ": "x", "ʸ": "y", "ᶻ": "z",
 }
-_SUP_NUM_LET_RE = re.compile(r"\s*([⁰¹²³⁴⁵⁶⁷⁸⁹]+(?:,[⁰¹²³⁴⁵⁶⁷⁸⁹]+)*)([ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻ])")
+_SUP_NUM_LET_RE = re.compile(r"\s*([⁰¹²³⁴⁵⁶⁷⁸⁹]+(?:,[⁰¹²³⁴⁵⁶⁷⁸⁹]+)*)\s*([ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻ]{1,2})")
 _SUP_NUM_ONLY_RE = re.compile(r"\s*([⁰¹²³⁴⁵⁶⁷⁸⁹]+(?:,[⁰¹²³⁴⁵⁶⁷⁸⁹]+)*)(?=[,.;:\s]|$)")
 _LEAD_SUP_EMPH_RE = re.compile(r"(^|\n)([⁰¹²³⁴⁵⁶⁷⁸⁹]+)(\*[A-Za-z])")
 
@@ -955,6 +998,55 @@ def ground_superscript_icon_hallucinations_a2(regions: list[dict[str, Any]], ir:
     fixed = separate_leading_superscript_italics_a2(regions)
 
     all_txt = "\n".join(str(r.get("content") or "") for r in regions if str(r.get("category") or "").lower() != "chart")
+    # Separate leading elevated superscript affiliation digits fused onto capitalized words (`1Dept`, `2Lab`)
+    # strictly verified by `ir.lines` character font_size & baseline elevation!
+    if ir.tounicode_clean and not ir.is_garbled_text and ir.lines:
+        lead_sup_pairs: list[tuple[str, str, tuple[float, float, float, float]]] = []
+        for ln in ir.lines:
+            lch = [c for c in ln.chars if c.ch and not c.ch.isspace()]
+            if len(lch) < 4:
+                continue
+            # 1-2 leading digits with clearly smaller font size and elevated baseline vs next uppercase letter
+            d_end = 0
+            while d_end < min(2, len(lch) - 2) and lch[d_end].ch.isdigit():
+                d_end += 1
+            if d_end == 0:
+                continue
+            nxt = lch[d_end]
+            if not (nxt.ch.isalpha() and nxt.ch.isupper()):
+                continue
+            d_fs = max(c.font_size for c in lch[:d_end])
+            n_fs = nxt.font_size
+            n_h = max(3.0, nxt.bbox[3] - nxt.bbox[1])
+            d_y1 = max(c.bbox[3] for c in lch[:d_end])
+            if d_fs > 0 and n_fs > 0 and d_fs <= 0.80 * n_fs and d_y1 <= nxt.bbox[3] - 0.18 * n_h:
+                dig_s = "".join(c.ch for c in lch[:d_end])
+                # extract first word after dig_s from ln.text
+                lt = ln.text.strip()
+                if lt.startswith(dig_s):
+                    rest_w = lt[len(dig_s):].split()[0] if lt[len(dig_s):].split() else ""
+                    if len(rest_w) >= 2 and rest_w[0].isupper():
+                        lead_sup_pairs.append((dig_s, rest_w, ln.bbox))
+        if len(lead_sup_pairs) >= 2:
+            for dig_s, rest_w, lbb in lead_sup_pairs:
+                glued = dig_s + rest_w
+                for reg in regions:
+                    cat = str(reg.get("category") or "").lower()
+                    if cat in ("chart", "table", "image"):
+                        continue
+                    c = str(reg.get("content") or "")
+                    if glued not in c:
+                        continue
+                    rb = reg.get("bbox")
+                    if isinstance(rb, (list, tuple)) and len(rb) == 4:
+                        if not _box_contains_center((float(rb[0]), float(rb[1]), float(rb[2]), float(rb[3])), lbb, pad=30.0):
+                            continue
+                    c2 = re.sub(rf"(?m)(^|[\n\s]){re.escape(glued)}\b", rf"\1<sup>{dig_s}</sup> {rest_w}", c, count=1)
+                    if c2 != c:
+                        reg["content"] = c2
+                        fixed += 1
+                        break
+
     hits = _SUP_NUM_LET_RE.findall(all_txt)
     if len(hits) < 2:
         return fixed
@@ -965,10 +1057,15 @@ def ground_superscript_icon_hallucinations_a2(regions: list[dict[str, Any]], ir:
 
     bad_lets: set[str] = set()
     for nums, let in hits:
-        ascii_l = _SUP_LET_MAP.get(let, "")
+        ascii_l = "".join(_SUP_LET_MAP.get(ch, "") for ch in let)
         ascii_n = nums.translate(_SUP_DIG_MAP)
         parts = [p for p in ascii_n.split(",") if p]
-        if ascii_l and ascii_l not in end_lets and (ascii_n in num_sups or any(p in num_sups for p in parts)):
+        if (
+            len(ascii_l) == len(let)
+            and ascii_l
+            and (ascii_l[-1] not in end_lets and (len(ascii_l) == 1 or ascii_l[0] not in end_lets))
+            and (ascii_n in num_sups or any(p in num_sups for p in parts))
+        ):
             bad_lets.add(let)
     if not bad_lets:
         return fixed
@@ -1015,6 +1112,7 @@ _NS_PROSE_CATS: frozenset[str] = frozenset(
         "text",
         "paragraph_title",
         "doc_title",
+        "heading",
         "title",
         "header",
         "footer",
@@ -1093,11 +1191,27 @@ def _ns_char_script(ch: str) -> str:
     return "OTHER"
 
 
-def _ns_has_mixed_scripts(s: str) -> bool:
-    scripts = {_ns_char_script(c) for c in s if c.isalpha()}
-    scripts.discard("OTHER")
+def _ns_has_mixed_scripts(tok: str) -> bool:
+    scripts: set[str] = set()
+    for ch in tok:
+        o = ord(ch)
+        if 0x0041 <= o <= 0x024F:
+            scripts.add("lat")
+        elif 0x0370 <= o <= 0x03FF or 0x1F00 <= o <= 0x1FFF:
+            scripts.add("grk")
+        elif 0x0400 <= o <= 0x052F:
+            scripts.add("cyr")
+        elif 0x0590 <= o <= 0x06FF:
+            scripts.add("rtl")
+        elif 0x0900 <= o <= 0x0D7F:
+            scripts.add("ind")
+        elif 0x0E00 <= o <= 0x0E7F:
+            scripts.add("tha")
+        elif 0x4E00 <= o <= 0x9FFF or 0x3040 <= o <= 0x30FF:
+            scripts.add("cjk")
+        elif 0xAC00 <= o <= 0xD7AF:
+            scripts.add("kor")
     return len(scripts) >= 2
-
 
 def _ns_has_non_latin(s: str) -> bool:
     return any(ch.isalpha() and ord(ch) > 0x024F for ch in s)
@@ -1137,10 +1251,18 @@ def _ns_is_broken_ligature_pair(v: str, p: str) -> bool:
     return False
 
 
+_NS_SNAKE_IDENT_RE = re.compile(r"^[A-Za-z0-9.]+(?:_[A-Za-z0-9.]+)+$")
+_NS_PLAIN_IDENT_RE = re.compile(r"^[A-Za-z0-9.]+$")
+_HOMOGLYPH_TO_LATIN = str.maketrans(
+    "ΑΒΕΖΗΙΚΜΝΟΡΤΥΧαβγδεζηικμνορτυχαАВЕКМНОРСТХавекмнорстх",
+    "ABEZHIKMNOPTYXabgdezhikmnortyxaABEKMHOPCTXabekmhopctx",
+)
+
+
 def _ns_should_snap_1to1(v: str, p: str, strict_anchored: bool) -> bool:
     if not v or not p or v == p:
         return False
-    if any(ch in v for ch in "~<>"):
+    if "~" in v or "<" in v or (">" in v and not _ns_has_non_latin(v)):
         return False
     if not _ns_is_clean_pdf_tok(p):
         return False
@@ -1151,13 +1273,32 @@ def _ns_should_snap_1to1(v: str, p: str, strict_anchored: bool) -> bool:
         p_core = p
     if not _ns_is_clean_pdf_tok(p_core) or v == p_core:
         return False
+    # 100%-precision dotted/plain snake_case underscore recovery
+    if _NS_SNAKE_IDENT_RE.match(p_core) and _NS_PLAIN_IDENT_RE.match(v):
+        if v.lower() == p_core.replace("_", "").lower():
+            return True
+    # 100%-precision Latin->Greek/Cyrillic homoglyph acronym/word snap when anchored
+    if strict_anchored and _ns_has_non_latin(p_core) and not _ns_has_non_latin(v):
+        if v.translate(_HOMOGLYPH_TO_LATIN).lower() == p_core.translate(_HOMOGLYPH_TO_LATIN).lower():
+            return True
     # Reject broken PDF double-initial artifacts (e.g. `bBoard`) or mixed-case ToUnicode shift
     if len(p_core) >= 2 and p_core[0].islower() and p_core[1].isupper() and not (len(v) >= 2 and v[0].islower() and v[1].isupper()):
         return False
-    # Reject broken-ligature ASCII punctuation injected inside an alphabetic word (e.g. `ofers` -> `o!ers`)
-    if all(ch.isalpha() or ch in "-'" for ch in v) and any(
-        ch in "!?@#$%^&*_|\\/=+<>" for ch in p_core
-    ):
+    # Reject broken-ligature/glyph punctuation injected inside an alphabetic word (e.g. `ofers` -> `o!ers`, `word` -> `word.l`),
+    # while allowing legitimate all-caps period abbreviations (e.g. `LLM` -> `LL.M`)
+    if all(ch.isalpha() or ch in "-'" for ch in v):
+        if any(ch in "!?@#$%^&*_|\\/=+-<>’‘\"" for ch in p_core) and any(ch in "!?@#$%^&*_|\\/=+<>" + "’‘\"" for ch in p_core):
+            return False
+        if "." in p_core and not p_core.isupper():
+            return False
+    # Reject broken-font glyph noise corrupting a clean numeric token (e.g. `5.2` -> `’.2`, `6,576` -> `€!6,576`)
+    if all(ch.isdigit() or ch in "+-.,/%()$€£¥" for ch in v) and any(ch.isdigit() for ch in v):
+        if any(ch in "!?@#&*|\\/<>’‘\"'`" for ch in p_core):
+            return False
+        if not all(ch.isdigit() or ch in "+-.,/%()$€£¥" for ch in p_core):
+            return False
+    # Never strip a trailing line-break hyphen from a word (`establish-` -> `establish`)
+    if v.endswith(("-", "–")) and p_core.lower() == v[:-1].lower():
         return False
     # Reject broken `ff`/`fi`/`fl` ligature drops truncating an alphabetic word ending in `f` (`cooling-of` -> `cooling-o`)
     if all(ch.isalpha() or ch in "-'" for ch in v) and v.lower().endswith("f") and p_core.lower() == v.lower()[:-1]:
@@ -1166,6 +1307,23 @@ def _ns_should_snap_1to1(v: str, p: str, strict_anchored: bool) -> bool:
         return False
     if any(c in _NS_CURRENCY_CHARS for c in v) and not any(c in _NS_CURRENCY_CHARS for c in p_core):
         return False
+    # Clean dotted code/module path repair (e.g. truncated class suffix on same dotted prefix)
+    if (
+        strict_anchored
+        and "." in v
+        and "." in p_core
+        and v.count(".") >= 2
+        and v.count(".") == p_core.count(".")
+        and re.match(r"^[A-Za-z0-9_.]+$", v)
+        and re.match(r"^[A-Za-z0-9_.]+$", p_core)
+    ):
+        v_head, v_tail = v.rsplit(".", 1)
+        p_head, p_tail = p_core.rsplit(".", 1)
+        if v_head == p_head and len(v_tail) >= 3 and (
+            p_tail.lower().startswith(v_tail.lower())
+            or _edit_dist_max(v_tail.lower(), p_tail.lower(), 2) <= 2
+        ):
+            return True
     if "^" in v or "_" in v:
         return False
     if any(c in _SUPER_CHARS for c in v):
@@ -1187,11 +1345,37 @@ def _ns_should_snap_1to1(v: str, p: str, strict_anchored: bool) -> bool:
             return True
 
     if _ns_strip_accents_lower(v) == _ns_strip_accents_lower(p_core):
+        # Diacritic-preservation guard: never strip or corrupt existing Latin diacritics from VLM (e.g. `à->a` or `à->ä` from OCR layer)
+        n_ext_v = sum(1 for c in v if ord(c) > 127)
+        n_ext_p = sum(1 for c in p_core if ord(c) > 127)
+        if n_ext_v > 0 and n_ext_p <= n_ext_v and not _ns_has_non_latin(p_core):
+            return False
         if len(v) == len(p_core) or _ns_has_non_latin(p_core):
             return True
 
+    if "-" in v and "-" not in p_core and any(0x0180 <= ord(ch) <= 0x036F for ch in p_core):
+        return False
+
     if _NS_HAS_DIGIT_RE.search(v) and _NS_HAS_DIGIT_RE.search(p_core):
-        if _edit_dist_max(vl, pl, 2) <= 2 and difflib.SequenceMatcher(None, vl, pl).ratio() >= 0.60:
+        if not _has_invalid_alpha_digit_swap(v, p_core):
+            if _edit_dist_max(vl, pl, 2) <= 2 and difflib.SequenceMatcher(None, vl, pl).ratio() >= 0.60:
+                return True
+
+    # Clean non-Latin (Greek/Cyrillic) strictly-anchored OCR typo rescue (excludes Hangul & mixed-case/ligature noise)
+    if (
+        strict_anchored
+        and (_ns_has_non_latin(v) or _ns_has_non_latin(p_core))
+        and not _ns_has_hangul(v)
+        and not _ns_has_hangul(p_core)
+        and all(ch.isalpha() or ch in "-'.’" for ch in p_core)
+    ):
+        vl_na, pl_na = _ns_strip_accents_lower(v), _ns_strip_accents_lower(p_core)
+        nl_max_ed = 2 if len(vl_na) <= 5 else 3
+        nl_ed = _edit_dist_max(vl_na, pl_na, nl_max_ed)
+        nl_sim = difflib.SequenceMatcher(None, vl_na, pl_na).ratio()
+        if nl_ed <= nl_max_ed and nl_sim >= (0.38 if len(vl_na) <= 4 else 0.55):
+            return True
+        if _ns_has_non_latin(p_core) and len(pl_na) >= 4 and nl_ed <= 2:
             return True
 
     max_ed = 1 if len(vl) <= 4 else 2
@@ -1201,6 +1385,29 @@ def _ns_should_snap_1to1(v: str, p: str, strict_anchored: bool) -> bool:
         if strict_anchored and sim >= 0.60:
             return True
         if not strict_anchored and (_ns_has_non_latin(v) or _ns_has_non_latin(p_core)) and sim >= 0.72:
+            return True
+    # Cyrillic intra-script diacritic/variant fold (Kazakh/Ukrainian/etc. exact-length match, zero false positives)
+    if (
+        len(vl) == len(pl)
+        and len(vl) >= 3
+        and all(0x0400 <= ord(c) <= 0x052F for c in vl)
+        and all(0x0400 <= ord(c) <= 0x052F for c in pl)
+    ):
+        _cyr_fold = str.maketrans("ғқұүөіңәһєіїґщы", "гкууоинахеиигши")
+        if vl.translate(_cyr_fold) == pl.translate(_cyr_fold):
+            return True
+    if (
+        strict_anchored
+        and len(vl) >= 7
+        and len(pl) >= 7
+        and abs(len(vl) - len(pl)) <= 3
+        and not (pl in vl or vl in pl)
+        and v[0].isupper() == p_core[0].isupper()
+        and all(ch.isalpha() or ch in "-'" for ch in v)
+        and all(ch.isalpha() or ch in "-'" for ch in p_core)
+    ):
+        ed3 = _edit_dist_max(vl, pl, 3)
+        if ed3 <= 3 and difflib.SequenceMatcher(None, vl, pl).ratio() >= 0.64:
             return True
     return False
 
@@ -1213,11 +1420,61 @@ def ground_digital_prose_neuro_symbolic_a2(regions: list[dict[str, Any]], ir: Pd
     """
     if not ir.is_digital_pdf or ir.is_garbled_text or not ir.tounicode_clean or len(ir.words) < 15:
         return 0
-    if _ns_has_full_page_scan(ir, thresh=0.85):
-        return 0
+    has_bg_img = _ns_has_full_page_scan(ir, thresh=0.85)
     sample_txt = " ".join(w.text for w in ir.words[:400])
     if "\ufffd" in sample_txt or _has_broken_tounicode_prose(sample_txt):
         return 0
+    # Compact digital header/footer stamp grounder on hybrid scans (e.g. court-filing header stamped onto scan)
+    if has_bg_img and 6 <= len(ir.words) <= 35:
+        ys_st = [w.bbox[1] for w in ir.words]
+        y1s_st = [w.bbox[3] for w in ir.words]
+        y_lo, y_hi = min(ys_st), max(y1s_st)
+        if (y_hi - y_lo) <= 80.0 and (y_hi <= 145.0 or y_lo >= 855.0):
+            # Preserve native PDF content-stream order when overlaid stamps share the same y-band (avoid interleaving)
+            has_x_overlap = any(
+                abs(ir.words[i].bbox[1] - ir.words[j].bbox[1]) <= 6.0
+                and min(ir.words[i].bbox[2], ir.words[j].bbox[2]) - max(ir.words[i].bbox[0], ir.words[j].bbox[0]) > 4.0
+                for i in range(len(ir.words))
+                for j in range(i + 1, len(ir.words))
+            )
+            st_words = list(ir.words) if has_x_overlap else sorted(ir.words, key=lambda w: (round(w.bbox[1] / 6.0), w.bbox[0]))
+            st_text = " ".join(_clean_ligatures(w.text.strip()) for w in st_words if w.text.strip())
+            st_toks = [t.lower() for t in re.findall(r"[A-Za-z0-9]+", st_text)]
+            st_set = set(st_toks)
+            if len(st_toks) >= 6 and any(any(c.isdigit() for c in t) for t in st_toks):
+                stamp_fixed = 0
+                for reg in regions:
+                    cat_s = str(reg.get("category") or "").lower()
+                    if cat_s not in _NS_PROSE_CATS:
+                        continue
+                    bb_s = reg.get("bbox")
+                    txt_s = str(reg.get("content") or "").strip()
+                    if not (isinstance(bb_s, (list, tuple)) and len(bb_s) == 4 and txt_s):
+                        continue
+                    # Region must lie inside the same narrow header/footer stamp band
+                    if not (float(bb_s[1]) <= y_lo + 25.0 and float(bb_s[3]) >= y_hi - 25.0 and (float(bb_s[3]) - float(bb_s[1])) <= 110.0):
+                        continue
+                    v_toks_s = [t.lower() for t in re.findall(r"[A-Za-z0-9]+", txt_s)]
+                    if len(v_toks_s) < 4 or len(v_toks_s) > 45:
+                        continue
+                    shared = len(set(v_toks_s) & st_set)
+                    rec_st = sum(1 for t in st_toks if t in set(v_toks_s)) / max(1, len(st_toks))
+                    # Only replace when VLM clearly shares the stamp anchors (>=3) yet garbled its digits/tokens (rec < 0.80)
+                    if shared >= 3 and rec_st < 0.80 and abs(len(st_text) - len(txt_s)) <= max(90, len(txt_s)):
+                        reg["content"] = st_text
+                        stamp_fixed += 1
+                        break
+                if stamp_fixed:
+                    return stamp_fixed
+
+    bg_cyr_grk_only = False
+    if has_bg_img:
+        alphas_s = [c for c in sample_txt if c.isalpha()]
+        cyr_grk = sum(1 for c in alphas_s if (0x0370 <= ord(c) <= 0x052F))
+        if len(alphas_s) >= 40 and (cyr_grk / len(alphas_s)) >= 0.55:
+            bg_cyr_grk_only = True
+        else:
+            return 0
     pua = sum(1 for ch in sample_txt if 0xE000 <= ord(ch) <= 0xF8FF)
     if pua / max(1, len(sample_txt)) > 0.01:
         return 0
@@ -1233,41 +1490,316 @@ def ground_digital_prose_neuro_symbolic_a2(regions: list[dict[str, Any]], ir: Pd
             continue
         if "<table" in text.lower() or "$$" in text or "```" in text or "\\frac" in text:
             continue
+        # Never run LTR word-aligned SequenceMatcher on RTL (Hebrew/Arabic) prose where PDFium `ir.words` is visual-reversed!
+        # For clean born-digital Hebrew prose, apply order-independent unique edit-1 in-region word verification.
+        if sum(1 for ch in text if 0x0590 <= ord(ch) <= 0x06FF) >= 6:
+            if (not has_bg_img) and sum(1 for ch in text if 0x0590 <= ord(ch) <= 0x05FF) >= 6:
+                hx0, hy0, hx1, hy1 = (float(bb[0]) - 20.0, float(bb[1]) - 15.0, float(bb[2]) + 20.0, float(bb[3]) + 15.0)
+                h_pw = [
+                    w.text.strip(".,;:\"'()[]«»")
+                    for w in ir.words
+                    if hx0 <= 0.5 * (w.bbox[0] + w.bbox[2]) <= hx1 and hy0 <= 0.5 * (w.bbox[1] + w.bbox[3]) <= hy1
+                ]
+                h_pw_set = {w for w in h_pw if len(w) >= 3 and all(0x0590 <= ord(c) <= 0x05FF for c in w)}
+                if len(h_pw_set) >= 3:
+                    h_pcs = _NS_WS_TOKEN_RE.findall(text)
+                    h_ch = 0
+                    for hi_p, hpc in enumerate(h_pcs):
+                        if hpc.isspace() or "~" in hpc or "<" in hpc:
+                            continue
+                        hpre, hcore, hsuf = _ns_split_markup(hpc)
+                        if len(hcore) >= 4 and all(0x0590 <= ord(c) <= 0x05FF for c in hcore) and hcore not in h_pw_set:
+                            # Skip if hcore is a prefix/substring of an existing PDF word
+                            if any(hcore in pw for pw in h_pw_set):
+                                continue
+                            cands_h = [
+                                pw for pw in h_pw_set
+                                if abs(len(pw) - len(hcore)) <= 1
+                                and _edit_dist_max(hcore, pw, 1) == 1
+                                and (pw[0] == hcore[0] or len(hcore) >= 5)
+                            ]
+                            if len(cands_h) == 1:
+                                h_pcs[hi_p] = f"{hpre}{cands_h[0]}{hsuf}"
+                                h_ch += 1
+                    if h_ch > 0:
+                        reg["content"] = "".join(h_pcs)
+                        repaired += h_ch
+            continue
 
-        x0, y0, x1, y1 = (float(bb[0]) - 8.0, float(bb[1]) - 8.0, float(bb[2]) + 8.0, float(bb[3]) + 8.0)
+        reg_h = max(1.0, float(bb[3]) - float(bb[1]))
+        ypad = min(8.0, max(2.5, 0.35 * reg_h))
+        x0, y0, x1, y1 = (float(bb[0]) - 8.0, float(bb[1]) - ypad, float(bb[2]) + 8.0, float(bb[3]) + ypad)
         sel = [
-            (w.bbox[1], w.bbox[0], max(4.0, w.bbox[3] - w.bbox[1]), _clean_ligatures(w.text.strip()))
+            (w.bbox[1], w.bbox[0], max(4.0, w.bbox[3] - w.bbox[1]), _clean_ligatures(w.text.strip()), w.bbox[2])
             for w in ir.words
             if x0 <= 0.5 * (w.bbox[0] + w.bbox[2]) <= x1
             and y0 <= 0.5 * (w.bbox[1] + w.bbox[3]) <= y1
             and w.text.strip()
+            and not (len(w.text.strip()) == 1 and 0xF000 <= ord(w.text.strip()[0]) <= 0xF0FF)
         ]
-        if len(sel) < 3 or len(sel) > 2500:
+        if not sel or len(sel) > 2500:
             continue
         sel.sort(key=lambda z: (round(z[0] / 5.0), z[1]))
-        pdf_toks = [(z[3], z[0], z[2]) for z in sel]
-
+        # On Cyrillic/Greek bg-scan docs, pre-merge same-line kerning-split PDF subwords that match a VLM word
+        if bg_cyr_grk_only and len(sel) >= 4:
+            _cf_pre = str.maketrans("ғқұүөіңәһєіїґщы", "гкууоинахеиигши")
+            v_folded_set = {
+                re.sub(r"[^\w]", "", t.lower()).translate(_cf_pre)
+                for t in text.split()
+                if len(t) >= 4
+            }
+            merged_sel: list[tuple[float, float, float, str, float]] = []
+            si_m = 0
+            while si_m < len(sel):
+                if si_m + 1 < len(sel):
+                    a_s, b_s = sel[si_m], sel[si_m + 1]
+                    if (
+                        abs(a_s[0] - b_s[0]) <= max(4.0, a_s[2] * 0.55)
+                        and any(0x0400 <= ord(c) <= 0x052F for c in a_s[3])
+                        and any(0x0400 <= ord(c) <= 0x052F for c in b_s[3])
+                        and a_s[3][-1] not in ".,;:!?»)"
+                    ):
+                        comb_s = a_s[3] + b_s[3]
+                        comb_f = re.sub(r"[^\w]", "", comb_s.lower()).translate(_cf_pre)
+                        if len(comb_f) >= 4 and (
+                            comb_f in v_folded_set
+                            or (len(comb_f) >= 5 and any(len(vf) == len(comb_f) and _edit_dist_max(comb_f, vf, 1) <= 1 for vf in v_folded_set))
+                        ):
+                            merged_sel.append((a_s[0], a_s[1], max(a_s[2], b_s[2]), comb_s, b_s[4]))
+                            si_m += 2
+                            continue
+                merged_sel.append(sel[si_m])
+                si_m += 1
+            sel = merged_sel
+        # Exclude pure symbol/bullet tokens (e.g. `✓`, `•`, `▪`, `-`) so headings/lists align 1-to-1
+        pdf_toks = [(z[3], z[0], z[2], z[1], z[4]) for z in sel if any(ch.isalnum() for ch in z[3])]
         pieces = _NS_WS_TOKEN_RE.findall(text)
+
+        # Wrapped URL grounding (works even on 1-token URL footnotes where line-wraps split `ir.words`)
+        if not bg_cyr_grk_only and pdf_toks and (
+            "http" in text.lower()
+            or "www." in text.lower()
+            or ".com/" in text.lower()
+            or ".org/" in text.lower()
+            or ".edu/" in text.lower()
+            or ".gov/" in text.lower()
+        ):
+            url_changed = 0
+            p_raw_list = [z[3] for z in sel]
+            for pi_u, pc_u in enumerate(pieces):
+                if pc_u.isspace() or len(pc_u) < 16 or "~" in pc_u:
+                    continue
+                had_u_tag = "<u>" in pc_u.lower() or "</u>" in pc_u.lower()
+                if "<" in pc_u and not had_u_tag:
+                    continue
+                pc_u_clean = re.sub(r"</?u>", "", pc_u, flags=re.IGNORECASE) if had_u_tag else pc_u
+                pref_u, core_u, suf_u = _ns_split_markup(pc_u_clean)
+                cu_low = core_u.lower()
+                if not (
+                    cu_low.startswith(("http://", "https://", "www."))
+                    or re.search(r"\.(?:com|org|edu|gov|net|io|ca|uk|de|fr)/", cu_low)
+                ):
+                    continue
+                best_url: str | None = None
+                best_sim = 0.0
+                already_exact = False
+                for si_u in range(len(p_raw_list)):
+                    p0 = p_raw_list[si_u].lstrip("([{\"'")
+                    if len(p0) < 8 or p0[:8].lower() != core_u[:8].lower():
+                        continue
+                    for ei_u in range(si_u + 1, min(len(p_raw_list), si_u + 5) + 1):
+                        if ei_u > si_u + 1 and any(
+                            sel[k][0] <= sel[k - 1][0] + 2.0
+                            and not (
+                                len(core_u) >= 60
+                                and (sel[k - 1][3].endswith(("-", "/", "=", "&", "%")) or "&" in sel[k][3] or "%" in sel[k][3])
+                            )
+                            for k in range(si_u + 1, ei_u)
+                        ):
+                            break
+                        segs = []
+                        for k, s in enumerate(p_raw_list[si_u:ei_u], si_u):
+                            if k == si_u:
+                                s = s.lstrip("([{\"'")
+                            if k == ei_u - 1:
+                                s = s.rstrip(".,;:)]}\"'")
+                            segs.append(s)
+                        cands_j = ["".join(segs)]
+                        if len(segs) >= 2:
+                            j_hyph = segs[0]
+                            for sg in segs[1:]:
+                                if j_hyph.endswith(("/", "-", "_", "=", "&", "?", "%")) or sg.startswith(("/", "-", "_")):
+                                    j_hyph += sg
+                                else:
+                                    j_hyph += "-" + sg
+                            cands_j.append(j_hyph)
+                        for cand_u in cands_j:
+                            if cand_u == core_u:
+                                already_exact = True
+                                break
+                            if not _ns_is_clean_pdf_tok(cand_u):
+                                continue
+                            # Never truncate a URL to a strict prefix substring (e.g. `page_doc.html` -> `page`)
+                            if cand_u.lower() in core_u.lower() and len(cand_u) < len(core_u):
+                                continue
+                            long_pfx = len(core_u) >= 60 and len(cand_u) >= 60 and core_u[:40].lower() == cand_u[:40].lower()
+                            if len(cand_u) > len(core_u) + 20 and any(sel[k][4] > 995.0 for k in range(si_u, ei_u)):
+                                # Trim off-page clipped tail if PDFium text extends past right margin
+                                cand_u = cand_u[: len(core_u)]
+                            max_lr = 2.20 if long_pfx else 1.30
+                            if not (0.80 <= len(cand_u) / max(1, len(core_u)) <= max_lr):
+                                continue
+                            if core_u.count("_") > cand_u.count("_"):
+                                continue
+                            if core_u.count("-") > cand_u.count("-") and cand_u.lower() == core_u.lower().replace("-", ""):
+                                continue
+                            sm_u = difflib.SequenceMatcher(None, core_u.lower(), cand_u.lower()).ratio()
+                            min_req = 0.58 if long_pfx else (0.78 if (len(core_u) >= 60 and core_u[:30].lower() == cand_u[:30].lower()) else 0.88)
+                            if sm_u >= min_req and sm_u > best_sim:
+                                best_sim = sm_u
+                                best_url = cand_u
+                        if already_exact:
+                            break
+                    if already_exact:
+                        break
+                if (not already_exact) and best_url and best_url != core_u:
+                    if had_u_tag:
+                        pieces[pi_u] = f"{pref_u}<u>{best_url}</u>{suf_u}"
+                    else:
+                        pieces[pi_u] = f"{pref_u}{best_url}{suf_u}"
+                    url_changed += 1
+            if url_changed > 0:
+                text = "".join(pieces)
+                reg["content"] = text
+                repaired += url_changed
+                pieces = _NS_WS_TOKEN_RE.findall(text)
+
+        if not bg_cyr_grk_only and pdf_toks and ("." in text or "\\" in text):
+            # Dotted code-path & backslash-path confusable grounder (runs before short-region sm.ratio gate)
+            path_changed = 0
+            p_clean_toks = [z[3].strip(".,;:()[]{}'`" + '"') for z in sel]
+            for pi_c, pc_c in enumerate(pieces):
+                if pc_c.isspace() or len(pc_c) < 8 or "~" in pc_c or "<" in pc_c:
+                    continue
+                pref_c, core_c, suf_c = _ns_split_markup(pc_c)
+                if not core_c:
+                    continue
+                # (a) Dotted module/class code path (`a.b.c.ClassTrunc` -> `a.b.c.ClassFull`)
+                if (
+                    core_c.count(".") >= 2
+                    and re.match(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*){2,}$", core_c)
+                ):
+                    v_head, v_tail = core_c.rsplit(".", 1)
+                    if len(v_tail) >= 3:
+                        cands_dot: list[str] = []
+                        exact_dot = False
+                        for pt_c in p_clean_toks:
+                            if pt_c == core_c:
+                                exact_dot = True
+                                break
+                            if pt_c.count(".") == core_c.count(".") and pt_c.startswith(v_head + "."):
+                                p_tail = pt_c.rsplit(".", 1)[1]
+                                if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", p_tail) and (
+                                    (len(p_tail) > len(v_tail) and p_tail.lower().startswith(v_tail.lower()))
+                                    or (abs(len(p_tail) - len(v_tail)) <= 2 and _edit_dist_max(v_tail.lower(), p_tail.lower(), 2) <= 2)
+                                ):
+                                    cands_dot.append(pt_c)
+                        if (not exact_dot) and len(set(cands_dot)) == 1:
+                            pieces[pi_c] = f"{pref_c}{cands_dot[0]}{suf_c}"
+                            path_changed += 1
+                            continue
+                # (b) Backslash path confusable (`Dir\0123-[Tag]` -> `Dir\O123-[Tag]`)
+                if "\\" in core_c:
+                    if "\\n" in core_c:
+                        left_n, right_n = core_c.split("\\n", 1)
+                        if left_n and right_n and any(
+                            p_clean_toks[k].endswith(left_n + "\\")
+                            and k + 1 < len(p_clean_toks)
+                            and p_clean_toks[k + 1].lower() == right_n.lower()
+                            for k in range(len(p_clean_toks) - 1)
+                        ):
+                            pieces[pi_c] = f"{pref_c}{left_n}\\\n{right_n}{suf_c}"
+                            path_changed += 1
+                            continue
+                    exact_bs = core_c in p_clean_toks
+                    if not exact_bs:
+                        bs_cands = [
+                            pt_c for pt_c in p_clean_toks
+                            if "\\" in pt_c and len(pt_c) == len(core_c) and _ns_should_snap_1to1(core_c, pt_c, True)
+                        ]
+                        if len(set(bs_cands)) == 1:
+                            pieces[pi_c] = f"{pref_c}{bs_cands[0]}{suf_c}"
+                            path_changed += 1
+            if path_changed > 0:
+                text = "".join(pieces)
+                reg["content"] = text
+                repaired += path_changed
+                pieces = _NS_WS_TOKEN_RE.findall(text)
+
+        # Exact digital degree (`°` U+00B0) vs masculine ordinal (`º` U+00BA) glyph alignment
+        if not bg_cyr_grk_only and pdf_toks and ("º" in text or "°" in text):
+            p_all_s = " ".join(z[3] for z in sel)
+            has_p_deg = bool(re.search(r"\d+°", p_all_s))
+            has_p_ord = bool(re.search(r"\d+º", p_all_s))
+            new_t = text
+            if has_p_deg and not has_p_ord and re.search(r"\d+º", new_t):
+                new_t = re.sub(
+                    r"(\d+)º",
+                    lambda m, _pa=p_all_s: f"{m.group(1)}°" if f"{m.group(1)}°" in _pa else m.group(0),
+                    new_t,
+                )
+            elif has_p_ord and not has_p_deg and re.search(r"\d+°", new_t):
+                new_t = re.sub(
+                    r"(\d+)°",
+                    lambda m, _pa=p_all_s: f"{m.group(1)}º" if f"{m.group(1)}º" in _pa else m.group(0),
+                    new_t,
+                )
+            if new_t != text:
+                text = new_t
+                reg["content"] = text
+                repaired += 1
+                pieces = _NS_WS_TOKEN_RE.findall(text)
+
+
+        if len(pdf_toks) < 3:
+            continue
+
         v_meta: list[tuple[int, str, str, str]] = []
         for i, pc in enumerate(pieces):
-            if pc.isspace():
+            if pc.isspace() or not any(ch.isalnum() for ch in pc):
                 continue
             pref, core, suf = _ns_split_markup(pc)
-            if core:
+            if core and any(ch.isalnum() for ch in core):
                 v_meta.append((i, pref, core, suf))
         if len(v_meta) < 3 or len(v_meta) > 2500:
             continue
+        # If a short single-line non-Latin region bbox was clipped on the right edge, extend right margin within column
+        if (not bg_cyr_grk_only) and _ns_has_non_latin(text) and reg_h <= 22.0 and len(v_meta) <= 12 and len(pdf_toks) < len(v_meta):
+            x1_ext = min(495.0, float(bb[2]) + 160.0) if float(bb[2]) < 490.0 else min(990.0, float(bb[2]) + 160.0)
+            sel_ext = [
+                (w.bbox[1], w.bbox[0], max(4.0, w.bbox[3] - w.bbox[1]), _clean_ligatures(w.text.strip()), w.bbox[2])
+                for w in ir.words
+                if x0 <= 0.5 * (w.bbox[0] + w.bbox[2]) <= x1_ext
+                and y0 <= 0.5 * (w.bbox[1] + w.bbox[3]) <= y1
+                and w.text.strip()
+                and not (len(w.text.strip()) == 1 and 0xF000 <= ord(w.text.strip()[0]) <= 0xF0FF)
+            ]
+            if len(sel_ext) > len(sel):
+                sel_ext.sort(key=lambda z: (round(z[0] / 5.0), z[1]))
+                pdf_toks = [(z[3], z[0], z[2], z[1], z[4]) for z in sel_ext if any(ch.isalnum() for ch in z[3])]
 
-        v_norm = [_ns_strip_accents_lower(x[2]) for x in v_meta]
+        _cyr_align_fold = str.maketrans("ғқұүөіңәһєіїґщы", "гкууоинахеиигши")
+        v_norm = [_ns_strip_accents_lower(x[2]).translate(_cyr_align_fold) for x in v_meta]
         p_cores: list[str] = []
-        for raw_p, _, _ in pdf_toks:
+        for raw_p, _, _, _, _ in pdf_toks:
             _, pc, _ = _ns_split_markup(raw_p)
             p_cores.append(pc if pc else raw_p)
-        p_norm = [_ns_strip_accents_lower(x) for x in p_cores]
+        p_norm = [_ns_strip_accents_lower(x).translate(_cyr_align_fold) for x in p_cores]
 
         sm = difflib.SequenceMatcher(None, v_norm, p_norm, autojunk=False)
         is_nonlat = _ns_has_non_latin(text) or _ns_has_non_latin(" ".join(p_cores[:40]))
-        if sm.ratio() < (0.50 if is_nonlat else 0.78):
+        min_sm = 0.42 if (is_nonlat and len(v_meta) <= 12) else (0.50 if is_nonlat else 0.78)
+        if sm.ratio() < min_sm:
             continue
 
         ops = sm.get_opcodes()
@@ -1286,13 +1818,14 @@ def ground_digital_prose_neuro_symbolic_a2(regions: list[dict[str, Any]], ir: Pd
             if tag == "equal":
                 for k in range(i2 - i1):
                     p_idx, pref, v_core, suf = v_meta[i1 + k]
-                    if any(ch in pieces[p_idx] for ch in "~<>"):
+                    if ("~" in pieces[p_idx] or "<" in pieces[p_idx] or (">" in pieces[p_idx] and not _ns_has_non_latin(pieces[p_idx]))):
                         continue
                     p_core = p_cores[j1 + k]
                     if (
                         v_core != p_core
                         and not any(c in _SUPER_CHARS for c in v_core)
                         and any(ord(c) > 127 for c in p_core)
+                        and (not bg_cyr_grk_only or all((0x0370 <= ord(c) <= 0x052F) or c in "-'" for c in p_core))
                         and _ns_should_snap_1to1(v_core, p_core, True)
                     ):
                         out_pieces[p_idx] = f"{pref}{p_core}{suf}"
@@ -1300,25 +1833,118 @@ def ground_digital_prose_neuro_symbolic_a2(regions: list[dict[str, Any]], ir: Pd
                 continue
             if tag != "replace":
                 continue
-            left_ok = oi > 0 and ops[oi - 1][0] == "equal" and (ops[oi - 1][2] - ops[oi - 1][1]) >= 1
-            right_ok = oi + 1 < len(ops) and ops[oi + 1][0] == "equal" and (ops[oi + 1][2] - ops[oi + 1][1]) >= 1
-            strict_anchored = left_ok and right_ok
+            left_eq = (ops[oi - 1][2] - ops[oi - 1][1]) if (oi > 0 and ops[oi - 1][0] == "equal") else 0
+            right_eq = (ops[oi + 1][2] - ops[oi + 1][1]) if (oi + 1 < len(ops) and ops[oi + 1][0] == "equal") else 0
+            left_ok = left_eq >= 1
+            right_ok = right_eq >= 1
+            boundary_nl_ok = (
+                (is_nonlat and ((i1 == 0 and j1 == 0 and right_eq >= 1) or (i2 == len(v_meta) and j2 == len(p_cores) and left_eq >= 1)))
+                or ((not is_nonlat) and ((i1 == 0 and j1 == 0 and right_eq >= 2) or (i2 == len(v_meta) and j2 == len(p_cores) and left_eq >= 2)))
+            )
+            strict_anchored = (left_ok and right_ok) or boundary_nl_ok or (bg_cyr_grk_only and (left_eq >= 2 or right_eq >= 2))
             vn, pn = i2 - i1, j2 - j1
-            if vn == pn and vn <= 4:
+            if vn == pn and (vn <= 4 or (is_nonlat and vn <= 12)):
                 for k in range(vn):
                     p_idx, pref, v_core, suf = v_meta[i1 + k]
-                    if any(ch in pieces[p_idx] for ch in "~<>"):
+                    if ("~" in pieces[p_idx] or "<" in pieces[p_idx] or (">" in pieces[p_idx] and not _ns_has_non_latin(pieces[p_idx]))):
                         continue
                     p_core = p_cores[j1 + k]
-                    if _ns_should_snap_1to1(v_core, p_core, strict_anchored):
+                    if bg_cyr_grk_only:
+                        if not (
+                            len(v_core) >= 3
+                            and len(p_core) >= 3
+                            and abs(len(v_core) - len(p_core)) <= 1
+                            and all((0x0370 <= ord(c) <= 0x052F) or c in "-'" for c in p_core)
+                            and sum(1 for c in v_core if 0x0370 <= ord(c) <= 0x052F) * 2 >= len(v_core)
+                        ):
+                            continue
+                    if _ns_should_snap_1to1(v_core, p_core, strict_anchored or bg_cyr_grk_only):
                         out_pieces[p_idx] = f"{pref}{p_core}{suf}"
                         changed += 1
+            elif (not bg_cyr_grk_only) and strict_anchored and is_nonlat and 1 <= vn <= 3 and vn < pn <= vn + 2:
+                v_slice = [v_meta[i1 + k][2] for k in range(vn)]
+                p_slice = [p_cores[j1 + k] for k in range(pn)]
+                p_is_cyr_grk = all(
+                    _ns_is_clean_pdf_tok(pt)
+                    and any(0x0370 <= ord(c) <= 0x052F for c in pt)
+                    and not _ns_has_mixed_scripts(pt)
+                    for pt in p_slice
+                )
+                if (
+                    p_is_cyr_grk
+                    and any(_ns_has_mixed_scripts(vt) or any(0x4E00 <= ord(c) <= 0x9FFF for c in vt) for vt in v_slice)
+                    and not any("~" in pieces[v_meta[i1 + k][0]] or "<" in pieces[v_meta[i1 + k][0]] for k in range(vn))
+                ):
+                    p_idx0, pref0, _, _ = v_meta[i1]
+                    p_idx_last, _, _, suf_last = v_meta[i2 - 1]
+                    out_pieces[p_idx0] = f"{pref0}{' '.join(p_slice)}{suf_last}"
+                    for k_clr in range(p_idx0 + 1, p_idx_last + 1):
+                        out_pieces[k_clr] = ""
+                    changed += 1
+            elif (not bg_cyr_grk_only) and strict_anchored and is_nonlat and 2 <= vn <= 3 and pn == 1:
+                # Strictly-anchored non-Latin (Greek/Cyrillic) OCR split-word collapse (e.g. stray script char splitting 1 word)
+                v_slice = [v_meta[i1 + k][2] for k in range(vn)]
+                p_core = p_cores[j1]
+                v_join = "".join(v_slice)
+                p_is_cg = (
+                    _ns_is_clean_pdf_tok(p_core)
+                    and len(p_core) >= 4
+                    and all((0x0370 <= ord(c) <= 0x052F) or c in "-'" for c in p_core)
+                )
+                has_foreign_split = any(
+                    any((0x0E00 <= ord(c) <= 0x0E7F) or (0x4E00 <= ord(c) <= 0x9FFF) or (0x0041 <= ord(c) <= 0x007A) for c in vt)
+                    for vt in v_slice
+                )
+                if (
+                    p_is_cg
+                    and abs(len(v_join) - len(p_core)) <= 3
+                    and (
+                        difflib.SequenceMatcher(None, v_join.lower(), p_core.lower()).ratio() >= 0.55
+                        or (has_foreign_split and difflib.SequenceMatcher(None, v_join.lower(), p_core.lower()).ratio() >= 0.35)
+                    )
+                    and not any("~" in pieces[v_meta[i1 + k][0]] or "<" in pieces[v_meta[i1 + k][0]] for k in range(vn))
+                ):
+                    p_idx0, pref0, _, _ = v_meta[i1]
+                    p_idx_last, _, _, suf_last = v_meta[i2 - 1]
+                    out_pieces[p_idx0] = f"{pref0}{p_core}{suf_last}"
+                    for k_clr in range(p_idx0 + 1, p_idx_last + 1):
+                        out_pieces[k_clr] = ""
+                    changed += 1
             elif strict_anchored and vn == 1 and pn == 2:
                 p_idx, pref, v_core, suf = v_meta[i1]
-                if any(ch in pieces[p_idx] for ch in "~<>"):
+                if ("~" in pieces[p_idx] or "<" in pieces[p_idx] or (">" in pieces[p_idx] and not _ns_has_non_latin(pieces[p_idx]))):
                     continue
                 p1, p2 = p_cores[j1], p_cores[j1 + 1]
                 y1_p, h1_p, y2_p = pdf_toks[j1][1], max(6.0, pdf_toks[j1][2]), pdf_toks[j1 + 1][1]
+                x1_p1, x0_p2 = pdf_toks[j1][4], pdf_toks[j1 + 1][3]
+                p_cat = p1 + p2
+                # Physical-gap-verified exact-concatenation space-drop repair (`IDA-1234` -> `ID A-1234`, `ABXY` -> `AB XY`)
+                if (
+                    (not bg_cyr_grk_only)
+                    and abs(y1_p - y2_p) <= h1_p * 0.55
+                    and (x0_p2 - x1_p1) >= max(2.4, h1_p * 0.22)
+                    and len(p1) >= 2
+                    and len(p2) >= 2
+                    and _ns_is_clean_pdf_tok(p1)
+                    and _ns_is_clean_pdf_tok(p2)
+                    and v_core.lower() == p_cat.lower()
+                ):
+                    out_pieces[p_idx] = f"{pref}{p1} {p2}{suf}"
+                    changed += 1
+                    continue
+                if (
+                    bg_cyr_grk_only
+                    and abs(y1_p - y2_p) <= h1_p * 0.75
+                    and len(v_core) == len(p_cat)
+                    and len(v_core) >= 4
+                    and all(0x0400 <= ord(c) <= 0x052F for c in v_core)
+                    and all(0x0400 <= ord(c) <= 0x052F for c in p_cat)
+                    and v_core.lower().translate(str.maketrans("ғқұүөіңәһєіїґщы", "гкууоинахеиигши"))
+                    == p_cat.lower().translate(str.maketrans("ғқұүөіңәһєіїґщы", "гкууоинахеиигши"))
+                ):
+                    out_pieces[p_idx] = f"{pref}{p_cat}{suf}"
+                    changed += 1
+                    continue
                 if (
                     (_ns_has_mixed_scripts(v_core) or (_ns_has_non_latin(v_core) and len(v_core) >= 8))
                     and abs(y1_p - y2_p) <= h1_p * 0.5
@@ -1333,10 +1959,80 @@ def ground_digital_prose_neuro_symbolic_a2(regions: list[dict[str, Any]], ir: Pd
                 ):
                     out_pieces[p_idx] = f"{pref}{p1} {p2}{suf}"
                     changed += 1
+            elif strict_anchored and vn == 2 and pn == 1 and is_nonlat:
+                p_idx1, pref1, v1_c, suf1 = v_meta[i1]
+                p_idx2, pref2, v2_c, suf2 = v_meta[i1 + 1]
+                p_one = p_cores[j1]
+                if (
+                    _ns_has_non_latin(p_one)
+                    and not _ns_has_hangul(p_one)
+                    and _ns_is_clean_pdf_tok(p_one)
+                    and all(ch.isalpha() for ch in p_one)
+                    and len(p_one) >= 4
+                    and p_idx2 == p_idx1 + 2
+                    and pieces[p_idx1 + 1].isspace()
+                    and not any(ch in pieces[p_idx1] or ch in pieces[p_idx2] for ch in "~<")
+                ):
+                    joined_v = _ns_strip_accents_lower(v1_c + v2_c).translate(_HOMOGLYPH_TO_LATIN)
+                    norm_p = _ns_strip_accents_lower(p_one).translate(_HOMOGLYPH_TO_LATIN)
+                    if _edit_dist_max(joined_v, norm_p, 1) <= 1:
+                        out_pieces[p_idx1] = f"{pref1}{p_one}{suf2}"
+                        out_pieces[p_idx1 + 1] = ""
+                        out_pieces[p_idx2] = ""
+                        changed += 1
 
         if changed > 0:
             reg["content"] = "".join(out_pieces)
             repaired += changed
+
+    # Global region-bounded 100%-precision dotted/plain `snake_case` underscore recovery
+    for reg in regions:
+        cat = str(reg.get("category") or "").lower()
+        if cat not in _NS_PROSE_CATS:
+            continue
+        bb = reg.get("bbox")
+        text = reg.get("content")
+        if not (isinstance(bb, (list, tuple)) and len(bb) == 4 and isinstance(text, str) and len(text.strip()) >= 8):
+            continue
+        if "<table" in text.lower() or "$$" in text or "```" in text or "\\frac" in text:
+            continue
+        x0, y0, x1, y1 = (float(bb[0]) - 12.0, float(bb[1]) - 12.0, float(bb[2]) + 12.0, float(bb[3]) + 12.0)
+        reg_pdf_words = [
+            _clean_ligatures(w.text.strip())
+            for w in ir.words
+            if x0 <= 0.5 * (w.bbox[0] + w.bbox[2]) <= x1
+            and y0 <= 0.5 * (w.bbox[1] + w.bbox[3]) <= y1
+            and w.text.strip()
+        ]
+        if not reg_pdf_words:
+            continue
+        snake_map: dict[str, set[str]] = {}
+        for pw in reg_pdf_words:
+            _, pc, _ = _ns_split_markup(pw)
+            pc = (pc or pw).strip("(),;:[]")
+            if _NS_SNAKE_IDENT_RE.match(pc) and len(pc) >= 6:
+                snake_map.setdefault(pc.replace("_", "").lower(), set()).add(pc)
+        if not snake_map:
+            continue
+        pieces2 = _NS_WS_TOKEN_RE.findall(text)
+        chg2 = 0
+        for idx2, pc2 in enumerate(pieces2):
+            if pc2.isspace() or "~" in pc2 or "<" in pc2:
+                continue
+            pref2, core2, suf2 = _ns_split_markup(pc2)
+            if not core2:
+                continue
+            core_clean = core2.strip("(),;:[]")
+            if _NS_PLAIN_IDENT_RE.match(core_clean) and len(core_clean) >= 6:
+                cands_sn = snake_map.get(core_clean.lower())
+                if cands_sn and len(cands_sn) == 1:
+                    tgt_sn = next(iter(cands_sn))
+                    if tgt_sn != core_clean:
+                        pieces2[idx2] = pc2.replace(core_clean, tgt_sn, 1)
+                        chg2 += 1
+        if chg2 > 0:
+            reg["content"] = "".join(pieces2)
+            repaired += chg2
 
     return repaired
 
@@ -1384,12 +2080,21 @@ def _has_broken_tounicode_prose(text: str) -> bool:
             bad += 1
             continue
         if any(ch.isalpha() for ch in core) and _WEIRD_INLINE_SYM_RE.search(core):
-            bad += 1
-            continue
+            if (
+                (re.match(r"^[A-Za-z0-9_.\\/\-\[\]:]+$", core) and ("\\" in core or "[" in core))
+                or re.match(r"^<[A-Z][A-Za-z0-9_-]*>$", core)
+                or re.match(r"^[A-Za-z]+\+[A-Za-z]+$", core)
+            ):
+                pass
+            else:
+                bad += 1
+                continue
         if len(core) >= 5 and core.isalpha() and core.isascii():
             inner_caps = sum(1 for k in range(1, len(core)) if core[k].isupper() and core[k - 1].islower())
             if inner_caps >= 1 and any(c.islower() for c in core) and not core.isupper():
-                if inner_caps >= 2 or core[-1].isupper():
+                if re.match(r"^[a-z]*(?:[A-Z][a-z]{2,})+$", core):
+                    pass
+                elif inner_caps >= 2 or core[-1].isupper():
                     bad += 1
     return (bad / len(toks)) >= 0.06 or bad >= 3
 
@@ -1412,6 +2117,16 @@ def normalize_inline_chem_prose(regions: list[dict[str, Any]]) -> int:
             return f"\x00BLK{len(_blks) - 1}\x00"
 
         t = re.sub(r"\$\$.*?\$\$", _hide, text, flags=re.S)
+        t = re.sub(r"\$\s*\\underline\{\\text\{([^{}$]+)\}\}\s*\$", r"<u>\1</u>", t)
+        t = re.sub(r"\$\s*\\underline\{\\text\{([^{}$]+)\}\}\^\{([^{}$]+)\}\s*\$", r"<u>\1</u>$^" + "{" + r"\2" + "}$", t)
+        t = re.sub(r"\$\s*\\(?:sout|st)\{\\text\{([^{}$]+)\}\}\s*\$", r"~~\1~~", t)
+        t = re.sub(r"\b(\d+)\s*\$\^\{?(st|nd|rd|th)\}?\$", r"\1\2", t, flags=re.IGNORECASE)
+        t = re.sub(r"\b((?:1[5-9]|20)\d{2})(\d)\s+\$\^\{\2\}\$", r"\1 $^" + "{" + r"\2" + "}$", t)
+        t = re.sub(
+            r"\$\^\{(\d+(?:,\s*\d+)+(?:,\s*(?:\*|\\dagger|\\ddagger))?)\}\$",
+            lambda m: "<sup>" + re.sub(r",\s*", ", ", m.group(1).replace("\\dagger", "†").replace("\\ddagger", "‡")) + "</sup>",
+            t,
+        )
         t = _CHEM_HYPHEN_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}", t)
         t = _ISO_SUP_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}", t)
         t = _ISO_SUP_IN_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}", t)
@@ -1463,12 +2178,159 @@ def ground_clean_nonlatin_regions_a2(regions: list[dict[str, Any]], ir: PdfPageI
     alphas = [c for c in full_txt if c.isalpha()]
     if len(alphas) < 40:
         return 0
-    # Exclude RTL scripts (Arabic/Hebrew visual order can differ from logical order in PDF streams)
-    rtl_cnt = sum(
-        1 for c in alphas if (0x0590 <= ord(c) <= 0x06FF) or (0x0750 <= ord(c) <= 0x077F) or (0x08A0 <= ord(c) <= 0x08FF)
+    # Exclude Arabic/Farsi RTL scripts (presentation-form glyph splits / custom encodings in PDF streams),
+    # while supporting clean born-digital Unicode Hebrew (0x0590..0x05FF) via physical X-descending BiDi char reconstruction!
+    arab_cnt = sum(
+        1 for c in alphas if (0x0600 <= ord(c) <= 0x06FF) or (0x0750 <= ord(c) <= 0x077F) or (0x08A0 <= ord(c) <= 0x08FF)
     )
-    if (rtl_cnt / float(len(alphas))) >= 0.25:
+    if (arab_cnt / float(len(alphas))) >= 0.20:
         return 0
+
+    heb_cnt = sum(1 for c in alphas if 0x0590 <= ord(c) <= 0x05FF)
+    if (heb_cnt / float(len(alphas))) >= 0.45 and any(bool(ln.chars) for ln in ir.lines):
+        fixed_heb = 0
+
+        def _is_ltr_num_or_lat(ch: str) -> bool:
+            oc = ord(ch)
+            return oc < 128 and (ch.isalnum() or ch in ".,-:/%+")
+
+        def _reconstruct_hebrew_line(ln_chars: list[Any], x_lo: float, x_hi: float) -> str:
+            chs = [
+                c
+                for c in ln_chars
+                if c.ch
+                and not c.ch.isspace()
+                and (x_lo - 10.0) <= 0.5 * (c.bbox[0] + c.bbox[2]) <= (x_hi + 10.0)
+            ]
+            if not chs:
+                return ""
+            chs.sort(key=lambda c: -c.bbox[0])
+            groups: list[list[Any]] = [[chs[0]]]
+            for c in chs[1:]:
+                prev = groups[-1][-1]
+                fs = max(4.0, float(prev.font_size_norm or c.font_size_norm or 10.0))
+                gap = float(prev.bbox[0]) - float(c.bbox[2])
+                if gap > max(2.2, 0.24 * fs):
+                    groups.append([c])
+                else:
+                    groups[-1].append(c)
+            toks_out: list[str] = []
+            for grp in groups:
+                # Re-sort EVERY maximal LTR (ASCII/digit) sub-run ascending by x0 so embedded numbers like `60` or `04.2022` NEVER reverse!
+                parts_tok: list[str] = []
+                k_i = 0
+                while k_i < len(grp):
+                    if _is_ltr_num_or_lat(grp[k_i].ch):
+                        k_j = k_i + 1
+                        while k_j < len(grp) and _is_ltr_num_or_lat(grp[k_j].ch):
+                            k_j += 1
+                        sub_ltr = grp[k_i:k_j]
+                        if any(c.ch.isalnum() for c in sub_ltr):
+                            sub_ltr = sorted(sub_ltr, key=lambda c: c.bbox[0])
+                        parts_tok.append("".join(c.ch for c in sub_ltr))
+                        k_i = k_j
+                    else:
+                        parts_tok.append(grp[k_i].ch)
+                        k_i += 1
+                # Separate Hebrew letters directly adjacent to ASCII digits (no hyphen/slash) so critical numbers are never fused
+                tok_str = ""
+                for pt in parts_tok:
+                    if tok_str and pt:
+                        prev_h = 0x0590 <= ord(tok_str[-1]) <= 0x05FF
+                        cur_d = pt[0].isdigit()
+                        prev_d = tok_str[-1].isdigit()
+                        cur_h = 0x0590 <= ord(pt[0]) <= 0x05FF
+                        if (prev_h and cur_d) or (prev_d and cur_h):
+                            tok_str += " "
+                    tok_str += pt
+                toks_out.append(tok_str)
+            return " ".join(toks_out).strip()
+
+        prose_idxs = [
+            i
+            for i, r in enumerate(regions)
+            if str(r.get("category") or "").lower()
+            not in ("table", "chart", "image", "seal", "header_image", "footer_image", "display_formula")
+            and isinstance(r.get("bbox"), (list, tuple))
+            and len(r["bbox"]) == 4
+            and "<table" not in str(r.get("content") or "").lower()
+            and "$$" not in str(r.get("content") or "")
+        ]
+        lines_by_reg: dict[int, list[Any]] = {i: [] for i in prose_idxs}
+        for ln in ir.lines:
+            if not ln.chars:
+                continue
+            lcy = 0.5 * (ln.bbox[1] + ln.bbox[3])
+            lcx = 0.5 * (ln.bbox[0] + ln.bbox[2])
+            best_i: int | None = None
+            best_dist = 42.0
+            for i in prose_idxs:
+                rb = tuple(float(v) for v in regions[i]["bbox"])
+                x_ov = min(rb[2], ln.bbox[2]) - max(rb[0], ln.bbox[0])
+                if x_ov < -35.0:
+                    continue
+                if rb[1] - 4.0 <= lcy <= rb[3] + 4.0:
+                    dy = 0.0
+                else:
+                    dy = min(abs(lcy - rb[1]), abs(lcy - rb[3]))
+                dx_pen = 0.0 if (rb[0] - 12.0 <= lcx <= rb[2] + 12.0) else 5.0
+                d_tot = dy + dx_pen
+                if d_tot < best_dist:
+                    best_dist = d_tot
+                    best_i = i
+            if best_i is not None:
+                lines_by_reg[best_i].append(ln)
+
+        for i in prose_idxs:
+            reg = regions[i]
+            rlines = lines_by_reg.get(i) or []
+            if not rlines:
+                continue
+            rlines.sort(key=lambda ln: ln.bbox[1])
+            rb = tuple(float(v) for v in reg["bbox"])
+            same_y_other = any(
+                j != i
+                and min(float(regions[j]["bbox"][3]), rb[3]) - max(float(regions[j]["bbox"][1]), rb[1]) > 2.0
+                for j in prose_idxs
+            )
+            x_lo, x_hi = (rb[0], rb[2]) if same_y_other else (0.0, 1000.0)
+            rec_lines = [s for ln in rlines if (s := _reconstruct_hebrew_line(ln.chars, x_lo, x_hi))]
+            if not rec_lines:
+                continue
+            ptxt = "\n".join(rec_lines).strip()
+            p_alphas = [c for c in ptxt if c.isalpha()]
+            if len(p_alphas) < 3 or (sum(1 for c in p_alphas if 0x0590 <= ord(c) <= 0x05FF) / float(len(p_alphas))) < 0.50:
+                continue
+            vtxt = str(reg.get("content") or "")
+            m_hdr = re.match(r"^(#{1,6}\s+)", vtxt)
+            hdr = m_hdr.group(1) if m_hdr else ""
+            v_body = vtxt[len(hdr) :].strip()
+            if not v_body:
+                continue
+            is_bold = v_body.startswith("**") and v_body.endswith("**") and len(v_body) > 4
+            v_plain = v_body[2:-2].strip() if is_bold else v_body
+            if len(v_plain) >= 6 and not (0.40 <= (len(ptxt) / max(1, len(v_plain))) <= 2.8):
+                continue
+            v_acrs = set(re.findall(r"\b[A-Z]{2,6}\b", v_plain))
+            if v_acrs:
+                def _fix_rev_acr(m_a: re.Match[str], _va: set[str] = v_acrs) -> str:
+                    tk = m_a.group(0)
+                    if tk not in _va:
+                        if tk[::-1] in _va:
+                            return tk[::-1]
+                        cands_r = [va for va in _va if len(va) == len(tk) and _edit_dist_max(tk[::-1], va, 1) <= 1]
+                        if len(cands_r) == 1:
+                            return cands_r[0]
+                    return tk
+                ptxt = re.sub(r"\b[A-Z]{2,6}\b", _fix_rev_acr, ptxt)
+            vc = Counter(c for c in v_plain if 0x0590 <= ord(c) <= 0x05FF)
+            pc = Counter(c for c in ptxt if 0x0590 <= ord(c) <= 0x05FF)
+            ov = sum((vc & pc).values()) / max(1.0, float(sum(pc.values())))
+            sim = difflib.SequenceMatcher(None, v_plain, ptxt).ratio()
+            if ov >= 0.42 and (sim < 0.92 or (sim < 0.995 and vc != pc)):
+                reg["content"] = f"{hdr}**{ptxt}**" if is_bold else f"{hdr}{ptxt}"
+                fixed_heb += 1
+        return fixed_heb
     nl_share = sum(1 for c in alphas if _is_clean_nonlatin_script_char(c)) / float(len(alphas))
     if nl_share < 0.45:
         return 0

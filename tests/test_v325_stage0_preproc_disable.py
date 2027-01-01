@@ -58,7 +58,7 @@ def _make_tilted_shadowed_doc() -> Image.Image:
 
 
 def test_version_and_stage0_config_env_and_readiness(monkeypatch: Any) -> None:
-    assert __version__ == "3.2.5"
+    assert __version__ == "3.4.0"
 
     monkeypatch.delenv("UZHI_OCR_LUMA_ENABLE_OPTICAL_DESKEW", raising=False)
     monkeypatch.delenv("UZHI_OCR_LUMA_ENABLE_FLAT_FIELD_SHADOW_RESTORE", raising=False)

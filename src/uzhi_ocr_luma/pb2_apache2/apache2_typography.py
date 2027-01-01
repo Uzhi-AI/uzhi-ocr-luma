@@ -19,9 +19,10 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from .pdf_page_ir import PdfChar, PdfLine, PdfPageIR
+from .pdf_page_ir import PdfChar, PdfLine, PdfPageIR, split_pdf_line_by_column_gaps
 
 _SECNUM_RE = re.compile(r"^(\d+(?:\.\d+){0,3})(?:[.\s)\-:]+|\b)")
+_URL_HEADING_RE = re.compile(r"(?:https?://|www\.[A-Za-z0-9-]+\.)", re.IGNORECASE)
 _SUP_TEXT_RE = re.compile(r"^(?:\d{1,3}|[a-z*†‡§¶]|\[?\d{1,3}\]?)$")
 _ORDINAL_RE = re.compile(r"^(?:st|nd|rd|th)$", re.IGNORECASE)
 _BRACKET_CITE_RE = re.compile(r"^\[\d{1,3}\]$")
@@ -84,7 +85,8 @@ def calibrate_heading_hierarchy_ir(
     body_szs: list[float] = []
     tot_ch = 0
     bold_ch = 0
-    for ln in ir.lines:
+    col_lines = [sl for _raw_ln in ir.lines for sl in split_pdf_line_by_column_gaps(_raw_ln)]
+    for ln in col_lines:
         runs = _line_runs_from_ir(ln)
         if not runs:
             continue
@@ -127,7 +129,7 @@ def calibrate_heading_hierarchy_ir(
             if "~~" in s or "<u>" in s or len(s) > 120 or len(s.split()) > 16:
                 continue
             clean = re.sub(r"^\*\*(.+)\*\*$", r"\1", s).strip()
-            if not clean or clean.startswith(("#", "-", "*", "•")) or clean.endswith((".", ",", ";", ":")):
+            if not clean or clean.startswith(("#", "-", "*", "•")) or clean.endswith((".", ",", ";", ":")) or _URL_HEADING_RE.search(clean):
                 continue
             szs: list[float] = []
             b_c = t_c = 0
@@ -168,8 +170,14 @@ def calibrate_heading_hierarchy_ir(
         if big_lines:
             lines = cnt.splitlines()
             changed_any = False
+            in_fence = False
             for li, ln_s in enumerate(lines):
                 s = ln_s.strip()
+                if s.startswith("```"):
+                    in_fence = not in_fence
+                    continue
+                if in_fence:
+                    continue
                 if (
                     not s
                     or (s.startswith(("#", "-", "*", "•", "|", "<", ">")) and not (s.startswith("**") and s.endswith("**")))
@@ -178,12 +186,117 @@ def calibrate_heading_hierarchy_ir(
                 ):
                     continue
                 clean = re.sub(r"^\*\*(.+)\*\*$", r"\1", s).strip()
-                if re.sub(r"\s+", " ", clean) in big_lines:
+                if (not _URL_HEADING_RE.search(clean)) and re.sub(r"\s+", " ", clean) in big_lines:
                     lines[li] = f"## {clean}"
                     stats["headings_promoted"] += 1
                     changed_any = True
             if changed_any:
                 rg["content"] = "\n".join(lines)
+
+    # Step 1b: Demote unmistakable non-heading lines (bare URLs / bibliography links, long body-sized prose sentences)
+    for rg in regions:
+        cat_d = str(rg.get("category") or "").lower()
+        if cat_d in ("table", "image", "header_image", "footer_image", "chart", "figure", "algorithm"):
+            continue
+        cnt_d = str(rg.get("content") or "")
+        if "#" not in cnt_d:
+            continue
+        bb_d = rg.get("bbox")
+        rb_d = (float(bb_d[0]), float(bb_d[1]), float(bb_d[2]), float(bb_d[3])) if isinstance(bb_d, (list, tuple)) and len(bb_d) == 4 else None
+        lines_d = cnt_d.splitlines()
+        in_fence_d = False
+        changed_d = False
+        for li_d, ln_d in enumerate(lines_d):
+            sd = ln_d.strip()
+            if sd.startswith("```"):
+                in_fence_d = not in_fence_d
+                continue
+            if in_fence_d:
+                continue
+            md_h = re.match(r"^(#{1,6})\s+(.+)$", sd)
+            if not md_h:
+                continue
+            body_d = md_h.group(2).strip()
+            demote = False
+            body_plain_d = re.sub(r"</?u>|\*\*|~~", "", body_d).strip()
+            if _URL_HEADING_RE.search(body_d):
+                demote = True
+            elif not any(ch.isalpha() for ch in body_plain_d) and not re.match(r"^(?:19|20)\d{2}$", body_plain_d):
+                # Bare list numbers (`1.`, `2.`) or pure numeric KPI callouts (`13.5-14.0%`, `<60%`) are never headings
+                demote = True
+            elif (
+                len(body_plain_d) >= 4
+                and len(body_plain_d) <= 60
+                and body_plain_d.startswith("(")
+                and body_plain_d.endswith(")")
+                and rb_d is not None
+            ):
+                # Small parenthetical table-unit/status notes (`(In thousands of U.S. dollars)`, `(Unaudited)`)
+                szs_p = [
+                    sz
+                    for lbb, runs in lines_info
+                    if _box_center_in(rb_d, lbb, pad=8.0)
+                    for _, _, sz, t in runs
+                    for _ in range(len(t.strip()))
+                ]
+                if szs_p:
+                    szs_p.sort()
+                    if szs_p[len(szs_p) // 2] <= body_med * 1.15:
+                        demote = True
+            elif len(body_d.split()) >= 18 and body_d.endswith(".") and rb_d is not None:
+                szs_d = [
+                    sz
+                    for lbb, runs in lines_info
+                    if _box_center_in(rb_d, lbb, pad=8.0)
+                    for _, _, sz, t in runs
+                    for _ in range(len(t.strip()))
+                ]
+                if szs_d:
+                    szs_d.sort()
+                    if szs_d[len(szs_d) // 2] <= body_med * 1.15:
+                        demote = True
+            if demote:
+                lines_d[li_d] = body_d
+                changed_d = True
+        if changed_d:
+            rg["content"] = "\n".join(lines_d)
+
+    # Step 1c: Promote plain-text ASCII dashed-underline headings physically verified by `ir.lines`
+    # (a short line immediately followed by a pure `--- ---` dashed line 6..25 pt below it)
+    ascii_ul_titles: set[str] = set()
+    sorted_ir_lines = sorted(ir.lines, key=lambda ln: (ln.bbox[1], ln.bbox[0]))
+    for li_a in range(len(sorted_ir_lines) - 1):
+        t0 = sorted_ir_lines[li_a].text.strip()
+        t1 = sorted_ir_lines[li_a + 1].text.strip()
+        dy_a = sorted_ir_lines[li_a + 1].bbox[1] - sorted_ir_lines[li_a].bbox[1]
+        if (
+            4 <= len(t0) <= 75
+            and 4.0 <= dy_a <= 28.0
+            and "|" not in t0
+            and any(ch.isalpha() for ch in t0)
+            and re.match(r"^(?:[-=]{3,}(?:\s+[-=]{3,})*)$", t1)
+            and len(t1) >= int(len(t0) * 0.55)
+        ):
+            ascii_ul_titles.add(re.sub(r"\W+", "", t0.lower()))
+    if ascii_ul_titles:
+        for rg in regions:
+            if str(rg.get("category") or "").lower() in ("table", "image", "chart", "figure", "header", "footer"):
+                continue
+            cnt_a = str(rg.get("content") or "")
+            if not cnt_a or "<table" in cnt_a.lower():
+                continue
+            lines_a = cnt_a.splitlines()
+            ch_a = False
+            for idx_la, ln_a in enumerate(lines_a):
+                s_a = ln_a.strip()
+                if not s_a or s_a.startswith("#") or len(s_a) > 85:
+                    continue
+                if re.sub(r"\W+", "", s_a.lower()) in ascii_ul_titles:
+                    lines_a[idx_la] = f"## {s_a}"
+                    ch_a = True
+                    stats["headings_promoted"] += 1
+            if ch_a:
+                rg["content"] = "\n".join(lines_a)
 
     # Step 2: Cluster multi-level heading hierarchy (`#`..`####`) by font size, bold/italic weight, and section depth
     h_items: list[tuple[dict[str, Any], int | None, float, bool, bool, str]] = []
@@ -249,18 +362,26 @@ def calibrate_heading_hierarchy_ir(
         sec_depths = [_secnum_depth(x[5]) for x in h_items]
         valid_sd = [d for d in sec_depths if d is not None]
         has_multi_sec = len(set(valid_sd)) >= 2 and any(d >= 2 for d in valid_sd)
-        if len(clusters) >= 2 or has_multi_sec:
+        rom_flags = [bool(re.match(r"^(?:I|II|III|IV|V|VI|VII|VIII|IX|X)\.\s+[A-Z]", x[5].strip())) for x in h_items]
+        let_flags = [bool(re.match(r"^[A-H]\.\s+\S", x[5].strip())) for x in h_items]
+        has_rom_let = any(rom_flags) and sum(let_flags) >= 2
+        if len(clusters) >= 2 or has_multi_sec or has_rom_let:
             base_num_lvl = 1
             if has_multi_sec:
                 d1_lvls = [s2lvl[_hkey(x)] for x, d in zip(h_items, sec_depths, strict=True) if d == 1]
                 if d1_lvls:
                     base_num_lvl = min(d1_lvls)
             by_rg: dict[int, tuple[dict[str, Any], dict[int, str]]] = {}
-            for x, sd in zip(h_items, sec_depths, strict=True):
+            for idx_h, (x, sd) in enumerate(zip(h_items, sec_depths, strict=True)):
                 rg, li, _, _, _, body = x
                 lvl = s2lvl[_hkey(x)] if len(clusters) >= 2 else 2
                 if has_multi_sec and sd is not None:
                     lvl = min(base_num_lvl + sd - 1, 4)
+                elif has_rom_let and len(clusters) == 1:
+                    if rom_flags[idx_h]:
+                        lvl = 2
+                    elif let_flags[idx_h]:
+                        lvl = 3
                 if li is None:
                     new_cnt = ("#" * lvl) + " " + body
                     if new_cnt != str(rg.get("content") or "").strip():
@@ -302,8 +423,14 @@ def calibrate_heading_hierarchy_ir(
             if bold_norms:
                 lines = cnt.splitlines()
                 changed_b = False
+                in_fence_b = False
                 for li, ln_s in enumerate(lines):
                     s = ln_s.strip()
+                    if s.startswith("```"):
+                        in_fence_b = not in_fence_b
+                        continue
+                    if in_fence_b:
+                        continue
                     if not s or s.startswith(("#", "-", "*", "•", "|", "<", ">")) or "**" in s or "~~" in s or "<u>" in s:
                         continue
                     if re.sub(r"\s+", " ", s) in bold_norms and len(s.split()) <= 18:
@@ -340,7 +467,8 @@ def detect_rich_inline_styles_ir(
         if (is_bright_yellow or is_bright_cyan or is_bright_green) and 8.0 <= rh <= 38.0 and 18.0 <= rw <= 920.0:
             hl_rects.append((rc.x0, rc.y0, rc.x1, rc.y1))
 
-    for ln in ir.lines:
+    col_lines = [sl for _raw_ln in ir.lines for sl in split_pdf_line_by_column_gaps(_raw_ln)]
+    for ln in col_lines:
         lchars = ln.chars
         if not lchars:
             continue

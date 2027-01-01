@@ -2,6 +2,19 @@
 
 All notable changes to **Uzhi-OCR-Luma** (by **KingdomAI / 优智科技**) are documented in this file.
 
+## [3.4.0] - 2027-01-01
+
+### Added & Upgraded (ParseBench-2 Full-4,317 Cold-Start Dual-Track SOTA, 100% Pure Apache-2.0)
+- **Single-weight 0.85B `Uzhi-OCR-Luma-3.4` (`Uzhi-AI/Uzhi-OCR-Luma-3.4`, SHA-256 `225de6620428e4534e07f2744c1b7025d3e64b36464974d56f3820d842683d24`, 852,985,920 params, 0 LoRA) paired with upgraded `uzhi_ocr_luma.pb2_apache2` runtime** (`20/20` files audited by `compliance_gate.py`: `0` PyMuPDF/`fitz`, `0` AGPL, `0` subset routing):
+  - **260 DPI full-page rendering with clean 200-DPI single-pass length-truncation rescue (`single_weight_client.py`)**: prevents premature multi-band fragmentation when dense pages hit context limits at 260 DPI, while keeping Phase A-2 450-DPI + deterministic TTC dense-table refinement active (`stage1_only=False`) and Stage 3 cascades opt-in (`enable_stage3_physics_cascades=False` by default).
+  - **8-lens pure-vision & vector-grounded chart consensus (`single_weight_client.py`, `apache2_visual_ruler.py`, `vector_chart_context_a2.py`, `vector_chart_engine.py`)**: adds 450-DPI 16px Nyquist phase-shift view (`lens5_nyquist450_p16`), self-calibrated visual ruler support, and enhanced ISO-32000 vector chart grounding.
+  - **Digital PDF body decoration idempotency guard (`apache2_grounding.py`)**: unwraps partial VLM `~~...~~` / `<u>...</u>` spans in body regions on clean digital PDFs when exact PDFium vector strikeout/underline segments exist (eliminating `~~~~` collisions and false-positive rollback while preserving `#` heading underlines and scanned/image pages).
+  - **Out-of-the-box reproduction parity (`parsebench_provider.py`, `single_weight_client.py`)**: aligned canonical defaults (`DEFAULT_FULL_PAGE_DPI=260.0`, `DEFAULT_FULL_PAGE_MAX_SIDE=3200`, `DEFAULT_CROP_DPI=450.0`, `DEFAULT_CHART_CROP_DPI=450.0`, `enable_pure_vision_deco_zoom=True`, `enable_stage3_physics_cascades=False`).
+- **Verified Cold-Start Benchmark Results (Official `parse_bench==2.4.0`, `4,317/4,317`, 0 failed / 0 skipped, 5/5 Pre-Submission Gates PASS with `0.000000 pp` explode+replay diff)**:
+  - **ParseBench-2 `Open Weight` (`uzhi_ocr_luma_3_4`, strict `open_weight_layout_only`)**: **`82.11%`** (`#2/27` Open Weight, `+0.74 pp` vs `3.2.3`; Text `83.89%`, Formatting `84.84%`, Tables `82.49%`, Charts `67.37%`, Layout `88.10%`, Forms `85.94%`).
+  - **ParseBench-2 `Document Parsers` (`uzhi_ocr_luma_3_4_parser`, `document_parser_full`)**: **`84.95%`** (`#7/22` Document Parsers, `#10/71` overall, `+1.04 pp` vs `3.2.3 Parser`; Text `85.85%`, Formatting `91.28%`, Tables `84.06%`, Charts `73.81%`, Layout `89.06%`, Forms `85.65%`).
+  - **OmniDocBench v1.6.0 (`1,651/1,651`, 0 errors)**: **`96.71%`** (`overall_nb_page`, Text `97.35%`, Formula CDM `98.17%`, Table TEDS `94.61%`, Struct `96.95%`).
+
 ## [3.2.5] - 2026-12-31
 
 ### Added (Complete Stage-0 Pre-Processing Control & True Raw-Image Evaluation Parity)

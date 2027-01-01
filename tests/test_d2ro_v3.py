@@ -373,6 +373,6 @@ def test_postprocess_uzhi_layout_v1_d2ro_v3_deform_roll_certification(monkeypatc
 
 
 def test_v3112_version_and_top_level_d2ro_exports() -> None:
-    assert __version__ == "3.2.5"
+    assert __version__ == "3.4.0"
     assert decode_d2ro_v3 is dv3.decode_d2ro_v3
     assert callable(resolve_uzhi_ro_profile)

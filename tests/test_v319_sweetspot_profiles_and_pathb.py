@@ -289,4 +289,4 @@ def test_engine_stage3_decoupled_and_stage5_pathb() -> None:
 def test_v319_package_version() -> None:
     from uzhi_ocr_luma import __version__
 
-    assert __version__ == "3.2.5"
+    assert __version__ == "3.4.0"

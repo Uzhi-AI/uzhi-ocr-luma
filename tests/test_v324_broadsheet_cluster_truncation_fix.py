@@ -80,7 +80,7 @@ def test_v324_version_ssot_and_cluster_max_tokens_default() -> None:
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
     m = re.search(r'^version\s*=\s*"([^"]+)"', pyproject.read_text(encoding="utf-8"), flags=re.M)
     assert m is not None
-    assert m.group(1) == __version__ == "3.2.5"
+    assert m.group(1) == __version__ == "3.4.0"
     assert AdaptiveHybridConfig().cluster_max_tokens == 6144
 
 

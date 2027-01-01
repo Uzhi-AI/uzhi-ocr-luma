@@ -143,7 +143,7 @@ def _healthy_vm(
 
 
 def test_suppress_red_seal_rgb_v2_synthetic_black_under_red_and_pil_parity(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert __version__ == "3.2.5"
+    assert __version__ == "3.4.0"
     # Build synthetic image with:
     # - white paper (255, 255, 255)
     # - pure red stamp on white paper (236, 56, 56) -> should recover near white (255)

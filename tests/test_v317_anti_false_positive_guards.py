@@ -266,7 +266,7 @@ def _healthy_vm() -> dict[str, Any]:
 
 
 def test_v317_version_and_exports() -> None:
-    assert __version__ == "3.2.5"
+    assert __version__ == "3.4.0"
     assert 350.0 <= INK_BLUR_VAR_THRESH <= 900.0
     assert callable(detect_red_seal_in_crop)
     assert callable(compute_ink_laplacian_blur_var)

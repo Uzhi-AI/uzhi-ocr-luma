@@ -54,6 +54,9 @@ class UzhiCleanApache2Provider:
         chart_crop_dpi: float = DEFAULT_CHART_CROP_DPI,
         max_pages: int = 20,
         enable_dualmode_pdf_grounding: bool | None = None,
+        enable_pure_vision_chart_consensus: bool | None = None,
+        enable_pure_vision_deco_zoom: bool | None = None,
+        enable_stage3_physics_cascades: bool | None = None,
     ) -> None:
         self.endpoint_url = (endpoint_url or os.getenv("UZHI_ENDPOINT_URL") or "http://127.0.0.1:8000/v1").rstrip("/")
         self.model_name = model_name or os.getenv("UZHI_MODEL") or "uzhi-ocr-luma-clean"
@@ -67,10 +70,24 @@ class UzhiCleanApache2Provider:
             raise ValueError(f"Unsupported UZHI_GROUNDING_MODE: {self.grounding_mode!r}")
         if enable_dualmode_pdf_grounding is None:
             env_dm = (os.getenv("UZHI_DUALMODE_PDF_GROUNDING") or "").strip().lower()
-            enable_dualmode_pdf_grounding = env_dm in ("1", "true", "yes", "on")
+            if env_dm:
+                enable_dualmode_pdf_grounding = env_dm in ("1", "true", "yes", "on")
+            else:
+                enable_dualmode_pdf_grounding = self.grounding_mode == "document_parser_full"
         self.pipeline_name = pipeline_name
         self.max_pages = max(1, int(max_pages))
         allow_pdf_ir = self.grounding_mode in ("open_weight_grounding", "document_parser_full")
+        if enable_pure_vision_chart_consensus is None:
+            env_pv_cc = (os.getenv("UZHI_PURE_VISION_CHART_CONSENSUS") or "").strip().lower()
+            enable_pure_vision_chart_consensus = (
+                env_pv_cc in ("1", "true", "yes", "on") if env_pv_cc else (not allow_pdf_ir)
+            )
+        if enable_pure_vision_deco_zoom is None:
+            env_pv_dz = (os.getenv("UZHI_PURE_VISION_DECO_ZOOM") or "").strip().lower()
+            enable_pure_vision_deco_zoom = env_pv_dz in ("1", "true", "yes", "on") if env_pv_dz else True
+        if enable_stage3_physics_cascades is None:
+            env_s3 = (os.getenv("UZHI_STAGE3_PHYSICS_CASCADES") or "").strip().lower()
+            enable_stage3_physics_cascades = env_s3 in ("1", "true", "yes", "on") if env_s3 else False
         self.client = SingleWeightVllmParser(
             endpoint_url=self.endpoint_url,
             model_name=self.model_name,
@@ -79,8 +96,12 @@ class UzhiCleanApache2Provider:
             crop_dpi=crop_dpi,
             chart_crop_dpi=chart_crop_dpi,
             enable_dualmode_pdf_grounding=bool(enable_dualmode_pdf_grounding and allow_pdf_ir),
+            multiview_raster_charts=True,
             enable_pdf_ir_inspection=allow_pdf_ir,
             enable_selective_vecview_charts=(self.grounding_mode == "document_parser_full"),
+            enable_pure_vision_chart_consensus=bool(enable_pure_vision_chart_consensus),
+            enable_pure_vision_deco_zoom=bool(enable_pure_vision_deco_zoom),
+            enable_stage3_physics_cascades=bool(enable_stage3_physics_cascades),
         )
 
     def parse_file(self, source_path: str | Path, *, example_id: str | None = None) -> dict[str, Any]:

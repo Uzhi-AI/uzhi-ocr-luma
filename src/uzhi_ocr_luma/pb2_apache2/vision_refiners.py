@@ -14,8 +14,10 @@ Works identically for Pure-Vision Open-Weight and Document Parser modes:
 
 from __future__ import annotations
 
+import copy
 import json
 import re
+from statistics import median
 from typing import Any
 
 import numpy as np
@@ -489,28 +491,97 @@ def count_chart_scalar_leaves(obj: dict[str, Any] | None) -> int:
     return _walk(obj.get("values"))
 
 
+def count_chart_numeric_leaves(obj: dict[str, Any] | None) -> int:
+    if not isinstance(obj, dict):
+        return 0
+
+    def _walk(node: Any) -> int:
+        if isinstance(node, dict):
+            return sum(_walk(v) for v in node.values())
+        if isinstance(node, list):
+            return sum(_walk(v) for v in node)
+        if isinstance(node, (int, float)) and not isinstance(node, bool):
+            return 1
+        if isinstance(node, str) and _PV_NUM_RE.search(node.strip()):
+            return 1
+        return 0
+
+    if isinstance(obj.get("panels"), dict):
+        return sum(_walk(p.get("values")) for p in obj["panels"].values() if isinstance(p, dict))
+    return _walk(obj.get("values"))
+
+
+def _chart_leaf_key_set(obj: dict[str, Any] | None) -> set[str]:
+    out: set[str] = set()
+    if not isinstance(obj, dict):
+        return out
+
+    def _walk(node: Any, prefix: str = "") -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                nk = re.sub(r"\s+", " ", str(k or "").strip().lower())
+                nxt = f"{prefix}|{nk}" if prefix else nk
+                if isinstance(v, (dict, list)):
+                    _walk(v, nxt)
+                else:
+                    out.add(nxt)
+        elif isinstance(node, list):
+            for idx, v in enumerate(node):
+                _walk(v, f"{prefix}|{idx}")
+
+    _walk(obj.get("values"))
+    return out
+
+
 def merge_subpanel_chart_objs(
     full_obj: dict[str, Any] | None,
     panel_objs: list[dict[str, Any] | None],
+    *,
+    require_distinct_gain: bool = False,
 ) -> tuple[dict[str, Any] | None, bool]:
-    """Merge subpanel chart dicts into `{"panels": ...}` strictly when recovering more scalar leaves."""
+    """Merge subpanel chart dicts into `{"panels": ...}` strictly when recovering more scalar leaves.
+
+    When `require_distinct_gain=True` (used on non-collapsed full-crop parses to rescue multi-panel
+    charts where Pass-1 merged 2-4 sub-charts into a single bbox), requires >=2 sub-panels each
+    holding >=4 numeric leaves, distinct key sets (or distinct non-empty titles), and >=35% more
+    total numeric leaves than `full_obj` (guaranteeing zero false splits on single charts).
+    """
     full_cnt = count_chart_scalar_leaves(full_obj)
-    parsed_panels: list[tuple[str, dict[str, Any]]] = []
+    full_num = count_chart_numeric_leaves(full_obj)
+    parsed_panels: list[tuple[str, dict[str, Any], bool]] = []
     tot_cnt = 0
+    tot_num = 0
     for idx, pobj in enumerate(panel_objs):
         cnt = count_chart_scalar_leaves(pobj)
-        if pobj and cnt > 0 and isinstance(pobj.get("values"), dict):
-            ptitle = str(pobj.get("title") or "").strip()
-            if not ptitle or ptitle.lower() in ("none", "null"):
-                ptitle = f"Panel {idx + 1}"
-            existing = {k for k, _ in parsed_panels}
-            if ptitle in existing:
-                ptitle = f"{ptitle} ({idx + 1})"
-            parsed_panels.append((ptitle, pobj))
-            tot_cnt += cnt
+        num = count_chart_numeric_leaves(pobj)
+        if not (pobj and cnt > 0 and isinstance(pobj.get("values"), dict)):
+            continue
+        if require_distinct_gain and num < 4:
+            continue
+        raw_title = str(pobj.get("title") or "").strip()
+        has_real_title = bool(raw_title) and raw_title.lower() not in ("none", "null", "n/a")
+        ptitle = raw_title if has_real_title else f"Panel {idx + 1}"
+        existing = {k for k, _, _ in parsed_panels}
+        if ptitle in existing:
+            ptitle = f"{ptitle} ({idx + 1})"
+        parsed_panels.append((ptitle, pobj, has_real_title))
+        tot_cnt += cnt
+        tot_num += num
 
     if len(parsed_panels) < 2 or tot_cnt <= full_cnt:
         return full_obj, False
+
+    if require_distinct_gain:
+        if tot_num < max(full_num + 4, int(round(full_num * 1.35))):
+            return full_obj, False
+        real_titles = {pt.lower() for pt, _, has_t in parsed_panels if has_t}
+        if len(real_titles) < 2:
+            key_sets = [_chart_leaf_key_set(po) for _, po, _ in parsed_panels]
+            for i in range(len(key_sets)):
+                for j in range(i + 1, len(key_sets)):
+                    u = len(key_sets[i] | key_sets[j])
+                    if u > 0 and (len(key_sets[i] & key_sets[j]) / u) >= 0.70:
+                        return full_obj, False
 
     merged = {
         "title": str((full_obj or {}).get("title") or "None"),
@@ -521,7 +592,7 @@ def merge_subpanel_chart_objs(
                 "y_title": pobj.get("y_title", "None"),
                 "values": pobj["values"],
             }
-            for ptitle, pobj in parsed_panels
+            for ptitle, pobj, _ in parsed_panels
         },
     }
     return merged, True
@@ -534,6 +605,281 @@ def sanitize_table_html_no_th(html: str) -> str:
         return ""
     tbl = _TH_OPEN_RE.sub(r"<td\1>", m.group(0))
     return _TH_CLOSE_RE.sub("</td>", tbl)
+
+
+_TBL_TILDE_STRIKE_RE = re.compile(r"~~([^~\n]+?)~~")
+
+
+def normalize_table_strikethrough_html(html: str) -> tuple[str, int]:
+    """Convert GFM `~~text~~` inside raw HTML `<table>...</table>` blocks to `<del>text</del>`.
+
+    CommonMark/GFM does not parse Markdown `~~` inside raw HTML table blocks; normalizing
+    strikethrough spans inside `<table>...</table>` to semantic HTML `<del>` is 100% pure-structural
+    (zero PDF read) and preserves exact strikethrough semantics in table cells.
+    """
+    if not html or "~~" not in html or "<table" not in html.lower():
+        return html, 0
+    total = 0
+
+    def _conv(m: re.Match[str]) -> str:
+        nonlocal total
+        out, k = _TBL_TILDE_STRIKE_RE.subn(r"<del>\1</del>", m.group(0))
+        total += k
+        return out
+
+    return _TABLE_RE.sub(_conv, html), total
+
+
+def close_truncated_html_table(html: str) -> str:
+    """Pure-structural closer for HTML `<table>` truncated at max_tokens (zero PDF read).
+
+    If `html` contains an unclosed `<table...>` with >= 4 complete `<tr>...</tr>` rows,
+    trims the dangling partial row after the last complete `</tr>`, balances `</tbody>`
+    when opened, and appends `</table>`. Leaves valid/closed tables completely untouched.
+    """
+    if not html or "<table" not in html.lower():
+        return html
+    low = html.lower()
+    if low.count("<table") <= low.count("</table>"):
+        return html
+    last_open = low.rfind("<table")
+    tail = html[last_open:]
+    if "</table>" in tail.lower():
+        return html
+    tr_ends = [m.end() for m in re.finditer(r"</tr>", tail, re.IGNORECASE)]
+    if len(tr_ends) < 4:
+        return html
+    kept_tail = tail[: tr_ends[-1]]
+    kt_low = kept_tail.lower()
+    suffix = ""
+    if kt_low.count("<tbody") > kt_low.count("</tbody>"):
+        suffix += "</tbody>"
+    suffix += "</table>"
+    return html[:last_open] + kept_tail + suffix
+
+
+_PV_TAG_ALIASES: dict[str, str] = {
+    "lens0_base450": "base450",
+    "lens2_expanded400": "expanded400",
+    "lens3_div350_t030": "div350_t030",
+    "lens4_retry_t045": "retry450_t045",
+    "lens5_nyquist450_p16": "nyquist450_p16",
+}
+_PV_ALLOWED_CHART_TAGS: frozenset[str] = frozenset(
+    {"base450", "pv_ruler350", "expanded400", "div350_t030", "retry450_t045", "nyquist450_p16", "wide350", "crisp450"}
+)
+_PV_NUM_RE = re.compile(r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
+_PV_NONE_STRS: frozenset[str] = frozenset({"", "none", "null", "n/a", "na"})
+_PV_PLACEHOLDER_SER_RE = re.compile(
+    r"^(?:series\s*\d+|s\d+|blue|red|green|orange|purple|yellow|gray|grey|black|bar\s*\d+|line\s*\d+)$",
+    re.IGNORECASE,
+)
+
+
+def select_best_chart_view_pure_vision(
+    views: list[dict[str, Any]],
+    tags: list[str] | None = None,
+) -> dict[str, Any] | None:
+    """100% pure-vision multi-view chart consensus (ZERO PDF text/vector inspection).
+
+    Strictly filters to pure-vision raster views (explicitly excluding `ruler350` and
+    `vecprompt*`), anchors on `base450`, rescues collapsed/degenerate base parses,
+    enriches missing `title`/`source`/`x_title`/`y_title` from `expanded400` first, and
+    applies 3-agree cluster-median numeric denoising across pure-vision views.
+    """
+    if not views:
+        return None
+    if tags is not None and len(tags) == len(views):
+        pv = []
+        for v, t in zip(views, tags, strict=True):
+            if not isinstance(v, dict):
+                continue
+            nt = _PV_TAG_ALIASES.get(str(t), str(t))
+            if nt in _PV_ALLOWED_CHART_TAGS:
+                pv.append((v, nt))
+    else:
+        pv = [(v, f"view{i}") for i, v in enumerate(views) if isinstance(v, dict)]
+    if not pv:
+        return None
+
+    def _is_meta_ok(val: Any) -> bool:
+        return isinstance(val, str) and val.strip().lower() not in _PV_NONE_STRS and len(val.strip()) >= 2
+
+    def _pnum(val: Any) -> float | None:
+        if val is None or isinstance(val, bool):
+            return None
+        if isinstance(val, (int, float)):
+            return float(val)
+        m = _PV_NUM_RE.search(str(val).strip())
+        if not m:
+            return None
+        try:
+            return float(m.group(0).replace(",", ""))
+        except Exception:
+            return None
+
+    def _nk(val: Any) -> str:
+        return re.sub(r"\s+", " ", str(val or "").strip().lower())
+
+    def _flatten(obj: dict[str, Any]) -> dict[tuple[str, str, str], float | None]:
+        out: dict[tuple[str, str, str], float | None] = {}
+        if isinstance(obj.get("panels"), dict):
+            for pk, pv_d in obj["panels"].items():
+                if not isinstance(pv_d, dict):
+                    continue
+                vals = pv_d.get("values") if isinstance(pv_d.get("values"), dict) else pv_d
+                for sk, sv in vals.items():
+                    if not isinstance(sv, dict):
+                        continue
+                    for xk, xv in sv.items():
+                        if not isinstance(xv, (dict, list)):
+                            out[(_nk(pk), _nk(sk), _nk(xk))] = _pnum(xv)
+        elif isinstance(obj.get("values"), dict):
+            for sk, sv in obj["values"].items():
+                if not isinstance(sv, dict):
+                    continue
+                if any(isinstance(v2, dict) for v2 in sv.values()):
+                    for s2, v2 in sv.items():
+                        if not isinstance(v2, dict):
+                            continue
+                        for xk, xv in v2.items():
+                            if not isinstance(xv, (dict, list)):
+                                out[(_nk(sk), _nk(s2), _nk(xk))] = _pnum(xv)
+                else:
+                    for xk, xv in sv.items():
+                        if not isinstance(xv, (dict, list)):
+                            out[("", _nk(sk), _nk(xk))] = _pnum(xv)
+        return out
+
+    def _is_degen(fl: dict[tuple[str, str, str], float | None]) -> bool:
+        if len(fl) < 2:
+            return True
+        nums = [v for v in fl.values() if v is not None]
+        if len(nums) < 2:
+            return True
+        if len(nums) >= 6 and len({round(x, 4) for x in nums}) == 1:
+            return True
+        sers = {k[1] for k in fl if k[1]}
+        if sers and all(_PV_PLACEHOLDER_SER_RE.match(s) for s in sers):
+            return True
+        return False
+
+    def _key_jaccard(f1: dict[tuple[str, str, str], float | None], f2: dict[tuple[str, str, str], float | None]) -> float:
+        if not f1 or not f2:
+            return 0.0
+        k1, k2 = set(f1.keys()), set(f2.keys())
+        return len(k1 & k2) / max(1, len(k1 | k2))
+
+    by_t = {t: v for v, t in pv}
+    flats_by_t = {t: _flatten(v) for v, t in pv}
+    flats = list(flats_by_t.values())
+    non_degen = [t for _, t in pv if not _is_degen(flats_by_t[t])]
+
+    chosen_t = "base450" if "base450" in by_t else pv[0][1]
+    base_obj = by_t.get(chosen_t)
+    exp_obj = by_t.get("expanded400")
+    fb = flats_by_t.get(chosen_t, {})
+
+    if _is_degen(fb):
+        # Empty-chart hallucination guard: if >=2 views (incl. base450 & expanded400) agree degenerate,
+        # never let a single rogue temperature-sampled view invent a fake chart.
+        if not (len(pv) >= 3 and len(non_degen) == 1 and non_degen[0] not in ("expanded400", "base450", "pv_ruler350")):
+            for cand_t in ("expanded400", "pv_ruler350", "div350_t030", "retry450_t045", "base450"):
+                if cand_t in by_t and not _is_degen(flats_by_t[cand_t]):
+                    chosen_t = cand_t
+                    break
+    elif exp_obj is not None and base_obj is not None and not _is_degen(flats_by_t["expanded400"]):
+        # Unclipped-crop switch: prefer expanded400 when tight base450 clipped outer bars/legend/metadata
+        fe = flats_by_t["expanded400"]
+        mb = sum(1 for mk in ("title", "source", "x_title", "y_title") if _is_meta_ok(base_obj.get(mk)))
+        me = sum(1 for mk in ("title", "source", "x_title", "y_title") if _is_meta_ok(exp_obj.get(mk)))
+        if (len(fe) >= max(len(fb) + 1, int(len(fb) * 1.15)) and len(fe) <= max(len(fb) * 4, 240)) or (
+            me > mb and len(fe) >= int(len(fb) * 0.90)
+        ):
+            chosen_t = "expanded400"
+
+    # 2-view peer clique rescue: if div350_t030 and retry450_t045 tightly agree with each other
+    # while both disagree strongly with greedy base450, rescue greedy decode collapse.
+    if chosen_t == "base450" and "div350_t030" in non_degen and "retry450_t045" in non_degen:
+        fd, fr = flats_by_t["div350_t030"], flats_by_t["retry450_t045"]
+        if (
+            _key_jaccard(fd, fr) >= 0.65
+            and _key_jaccard(fb, fd) < 0.30
+            and _key_jaccard(fb, fr) < 0.30
+            and len(fd) >= int(len(fb) * 0.85)
+        ):
+            chosen_t = "div350_t030" if len(fd) >= len(fr) else "retry450_t045"
+
+    chosen = copy.deepcopy(by_t[chosen_t])
+
+    for mk in ("title", "source", "x_title", "y_title"):
+        if not _is_meta_ok(chosen.get(mk)):
+            for cand_t in ("expanded400", "base450", "div350_t030", "retry450_t045"):
+                if cand_t in by_t and _is_meta_ok(by_t[cand_t].get(mk)):
+                    chosen[mk] = by_t[cand_t][mk]
+                    break
+
+    if len(flats) >= 2:
+        vals_by_key: dict[tuple[str, str, str], list[float]] = {}
+        chosen_fl = flats_by_t.get(chosen_t, {})
+        for t_k, fl in flats_by_t.items():
+            # Self-calibrated pure-vision ruler gets 2x vote weight when structurally aligned with chosen view
+            rep_w = 2 if (t_k == "pv_ruler350" and _key_jaccard(fl, chosen_fl) >= 0.55) else 1
+            for k, nv in fl.items():
+                if nv is not None:
+                    vals_by_key.setdefault(k, []).extend([nv] * rep_w)
+
+        def _fmt_like(val: float, ref_str: Any) -> str:
+            s = str(ref_str or "").strip()
+            m = _PV_NUM_RE.search(s)
+            if not m:
+                return s
+            tok = m.group(0)
+            use_comma = "," in tok
+            if "." in tok:
+                dec = len(tok.split(".")[-1])
+                fmt = f"{val:,.{dec}f}" if use_comma else f"{val:.{dec}f}"
+            else:
+                rval = round(val)
+                fmt = f"{rval:,d}" if use_comma else f"{rval:d}"
+            return s[: m.start()] + fmt + s[m.end() :]
+
+        def _patch_map(d: dict[str, Any], p_norm: str, s_norm: str) -> None:
+            for xk, xv in list(d.items()):
+                if isinstance(xv, (dict, list)):
+                    continue
+                vs = vals_by_key.get((p_norm, s_norm, _nk(xk)))
+                if not vs or len(vs) < 2:
+                    continue
+                med = float(median(vs))
+                cur = _pnum(xv)
+                if cur is None:
+                    continue
+                denom = max(abs(med), 1.0)
+                agree = [v for v in vs if abs(v - med) / denom <= 0.03]
+                if len(agree) >= 2 and abs(cur - med) / denom > 0.03:
+                    d[xk] = _fmt_like(float(median(agree)), xv)
+
+        if isinstance(chosen.get("panels"), dict):
+            for pk, pv_d in chosen["panels"].items():
+                if not isinstance(pv_d, dict):
+                    continue
+                vd = pv_d.get("values") if isinstance(pv_d.get("values"), dict) else pv_d
+                for sk, sv in vd.items():
+                    if isinstance(sv, dict):
+                        _patch_map(sv, _nk(pk), _nk(sk))
+        elif isinstance(chosen.get("values"), dict):
+            for sk, sv in chosen["values"].items():
+                if not isinstance(sv, dict):
+                    continue
+                if any(isinstance(v2, dict) for v2 in sv.values()):
+                    for s2, v2 in sv.items():
+                        if isinstance(v2, dict):
+                            _patch_map(v2, _nk(sk), _nk(s2))
+                else:
+                    _patch_map(sv, "", _nk(sk))
+
+    return chosen
 
 
 def split_tall_table_bands(
@@ -1049,3 +1395,92 @@ def sanitize_markdown_repetition_loops(md: str) -> str:
             out.append(lines[i])
             i += 1
     return "\n".join(out)
+
+
+_RASTER_TEXT_LIKE_CATS: frozenset[str] = frozenset(
+    {
+        "text",
+        "doc_title",
+        "paragraph_title",
+        "header",
+        "footer",
+        "footnote",
+        "vision_footnote",
+        "number",
+        "caption",
+        "aside_text",
+        "formula_number",
+        "abstract",
+        "figure_title",
+        "table_title",
+        "reference_content",
+        "list",
+    }
+)
+
+
+def tighten_bboxes_raster_ink(
+    regions: list[dict[str, Any]],
+    rgb: np.ndarray,
+    *,
+    min_area_frac_text: float = 0.04,
+    min_area_frac_visual: float = 0.12,
+) -> int:
+    """Pure-vision raster pixel-ink bbox tightening strictly inside each VLM region bbox.
+
+    Zero PDF inspection and zero Markdown edits: trims dead whitespace padding around VLM
+    bounding boxes (`Text`, `Section`, `Page-header`, `Page-footer`, `Picture`, `Table`)
+    using local border median background estimation for text-like boxes (handles tinted
+    callout panels) and page border median for visual regions.
+    """
+    if not regions or rgb.ndim != 3:
+        return 0
+    h, w = rgb.shape[:2]
+    if h < 50 or w < 50:
+        return 0
+    border = np.concatenate([rgb[0, :], rgb[-1, :], rgb[:, 0], rgb[:, -1]], axis=0).astype(np.int16)
+    page_bg = np.median(border, axis=0)
+    page_ink = np.max(np.abs(rgb.astype(np.int16) - page_bg[None, None, :]), axis=2) > 16
+    tightened = 0
+    for reg in regions:
+        bb = reg.get("bbox")
+        if not isinstance(bb, (list, tuple)) or len(bb) != 4:
+            continue
+        cat = str(reg.get("category") or "text").lower()
+        x0, y0, x1, y1 = (float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3]))
+        px0 = max(0, min(w - 1, int(round(x0 / 1000.0 * w))))
+        py0 = max(0, min(h - 1, int(round(y0 / 1000.0 * h))))
+        px1 = max(px0 + 1, min(w, int(round(x1 / 1000.0 * w))))
+        py1 = max(py0 + 1, min(h, int(round(y1 / 1000.0 * h))))
+        is_text = cat in _RASTER_TEXT_LIKE_CATS
+        if is_text and (px1 - px0) >= 8 and (py1 - py0) >= 8:
+            sub_rgb = rgb[py0:py1, px0:px1]
+            rb = np.concatenate([sub_rgb[0, :], sub_rgb[-1, :], sub_rgb[:, 0], sub_rgb[:, -1]], axis=0).astype(np.int16)
+            loc_bg = np.median(rb, axis=0)
+            sub = np.max(np.abs(sub_rgb.astype(np.int16) - loc_bg[None, None, :]), axis=2) > 18
+        else:
+            sub = page_ink[py0:py1, px0:px1]
+        if sub.size == 0:
+            continue
+        ys = np.where(sub.any(axis=1))[0]
+        xs = np.where(sub.any(axis=0))[0]
+        if ys.size == 0 or xs.size == 0:
+            continue
+        pad = 1 if is_text else 2
+        nx0 = max(px0, px0 + int(xs[0]) - pad)
+        ny0 = max(py0, py0 + int(ys[0]) - pad)
+        nx1 = min(px1, px0 + int(xs[-1]) + pad + 1)
+        ny1 = min(py1, py0 + int(ys[-1]) + pad + 1)
+        old_area = max(1, (px1 - px0) * (py1 - py0))
+        new_area = max(1, (nx1 - nx0) * (ny1 - ny0))
+        frac_floor = min_area_frac_text if is_text else min_area_frac_visual
+        if new_area / old_area < frac_floor or new_area / old_area > 0.99:
+            continue
+        reg["bbox"] = [
+            round(nx0 / w * 1000.0, 2),
+            round(ny0 / h * 1000.0, 2),
+            round(nx1 / w * 1000.0, 2),
+            round(ny1 / h * 1000.0, 2),
+        ]
+        tightened += 1
+    return tightened

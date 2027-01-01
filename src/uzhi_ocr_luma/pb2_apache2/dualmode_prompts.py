@@ -2,7 +2,7 @@
 
 Extracts compact, deterministic ISO-32000 PDF text and vector-geometry grounding contexts
 from `PdfPageIR` (built solely on Apache-2.0 `pypdfium2`, ZERO `fitz`/PyMuPDF) to pair with
-dual-mode open-weight VLM checkpoints (`OW_V7_S2_SOUP_55_45`, `Uzhi-OCR-9B`, etc.):
+single-weight Uzhi-OCR-Luma 0.85B checkpoints:
 
   - Chart grounding (`[ISO-32000 PDF CHART GROUNDING]`):
     `AXES` (`Y_LEFT`, `Y_RIGHT`, `X_AXIS`), `PDF_TEXT_BY_ROW`, and `VECTOR_GEOMETRY`
@@ -569,6 +569,11 @@ def extract_pdf_chart_grounding_ir(
                 continue
             if h < 2.2 or w < 1.5 or h > 0.30 * rh or w > 0.92 * rw:
                 continue
+            # Exclude square legend swatches (e.g. top-margin color keys) from horizontal bars
+            if w <= 14.0 and h <= 14.0 and 0.60 <= (w / max(0.1, h)) <= 1.65:
+                continue
+            if max(x0, x1) < x_axis.min_pos - 15.0 or min(x0, x1) > x_axis.max_pos + 15.0:
+                continue
             v_r = x_axis.val_at(x1)
             v_l = x_axis.val_at(x0)
             lo_b = x_axis.min_val - 0.18 * x_axis.val_span
@@ -578,11 +583,18 @@ def extract_pdf_chart_grounding_ir(
             is_grounded = (abs(x0 - x_zero) <= 4.0) or (abs(x1 - x_zero) <= 4.0)
             if abs(x0 - x_zero) <= 4.0:
                 seg_val = v_r
+                end_val = v_r
             elif abs(x1 - x_zero) <= 4.0:
                 seg_val = v_l
+                end_val = v_l
+            elif v_l <= 0.0 and v_r <= 0.0:
+                # Negative-side stacked bar segment: preserve negative sign & outer left endpoint
+                seg_val = -abs(v_r - v_l)
+                end_val = v_l
             else:
                 seg_val = abs(v_r - v_l)
-            hbars_by_col[_color_bucket(rgb)].append((cy, seg_val, v_r, is_grounded, rgb))
+                end_val = v_r
+            hbars_by_col[_color_bucket(rgb)].append((cy, seg_val, end_val, is_grounded, rgb))
 
         for _bk, blist in sorted(hbars_by_col.items(), key=lambda kv: -len(kv[1]))[:max_series_lines]:
             blist.sort(key=lambda t: t[0])

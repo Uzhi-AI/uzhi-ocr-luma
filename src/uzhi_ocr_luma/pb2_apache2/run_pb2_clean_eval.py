@@ -84,17 +84,73 @@ def main() -> int:
     ap.add_argument("--chart-crop-dpi", type=float, default=DEFAULT_CHART_CROP_DPI)
     ap.add_argument("--max-pages", type=int, default=20, help="Max pages per PDF document")
     ap.add_argument("--dir-filter", type=str, default="", help="Optional comma-separated top-level directory filter")
-    ap.add_argument("--timeout-sec", type=float, default=360.0)
-    ap.add_argument("--enable-dualmode-pdf-grounding", action="store_true")
-    ap.add_argument("--multiview-raster-charts", action="store_true")
+    ap.add_argument("--timeout-sec", type=float, default=480.0)
+    ap.add_argument(
+        "--enable-dualmode-pdf-grounding",
+        dest="enable_dualmode_pdf_grounding",
+        action="store_true",
+        default=True,
+        help="Enable ISO-32000 PDF-grounded chart & table prompts (default ON; auto-disabled under --pure-vision-only)",
+    )
+    ap.add_argument(
+        "--no-dualmode-pdf-grounding",
+        dest="enable_dualmode_pdf_grounding",
+        action="store_false",
+        help="Disable ISO-32000 PDF-grounded chart & table prompts",
+    )
+    ap.add_argument(
+        "--multiview-raster-charts",
+        dest="multiview_raster_charts",
+        action="store_true",
+        default=True,
+        help="Enable pure-vision multi-view raster chart consensus for Track 1 (default ON)",
+    )
+    ap.add_argument(
+        "--no-multiview-raster-charts",
+        dest="multiview_raster_charts",
+        action="store_false",
+        help="Disable pure-vision multi-view raster chart consensus",
+    )
+    ap.add_argument(
+        "--enable-stage3-cascades",
+        dest="enable_stage3_cascades",
+        action="store_true",
+        default=False,
+        help="Enable unified Stage 3 pure-physics cascades for Charts, Tables, and Text/Formatting (opt-in; default OFF)",
+    )
+    ap.add_argument(
+        "--no-stage3-cascades",
+        dest="enable_stage3_cascades",
+        action="store_false",
+        help="Disable all Stage 3 pure-physics cascades",
+    )
+    ap.add_argument("--no-stage3-charts", action="store_true")
+    ap.add_argument("--no-stage3-tables", action="store_true")
+    ap.add_argument("--no-stage3-text-fmt", action="store_true")
+    ap.add_argument(
+        "--enable-pure-vision-chart-consensus",
+        action="store_true",
+        help="Run pure-vision 4-view chart crops (no PDF ruler) for pure-vision consensus denoising",
+    )
+    ap.add_argument(
+        "--enable-pure-vision-self-ruler",
+        action="store_true",
+        help="Run 100% pure-vision Self-Ruler TTC (VLM reads left-strip Y-ticks -> PIL ruler -> VLM re-read)",
+    )
+    ap.add_argument(
+        "--enable-pure-vision-deco-zoom",
+        action="store_true",
+        help="Run pure-vision 400-DPI zoomed re-read on text regions containing interior thin horizontal strokes",
+    )
     ap.add_argument(
         "--pure-vision-only",
         action="store_true",
-        help="Disable all PDF text/vector IR inspection beyond raster image rendering",
+        help="Track 1 pure-vision mode: disable all PDF text/vector IR inspection beyond raster image rendering",
     )
     ap.add_argument("--no-chart-refine", action="store_true")
     ap.add_argument("--no-table-refine", action="store_true")
-    ap.add_argument("--shard-index", type=int, default=0, help="0-indexed deterministic shard id")
+    ap.add_argument("--shard-index", "--shard-idx", dest="shard_index", type=int, default=0, help="0-indexed deterministic shard id")
+    ap.add_argument("--only-keys-file", type=Path, default=None, help="Optional newline-delimited subset/stem keys filter")
     ap.add_argument("--num-shards", type=int, default=1, help="Total deterministic shards (>= 1)")
     args = ap.parse_args()
 
@@ -120,6 +176,9 @@ def main() -> int:
 
     dir_filter = {s.strip() for s in args.dir_filter.split(",") if s.strip()} if args.dir_filter else None
     all_items = discover_dataset_pdfs(args.dataset_dir, max_per_subset=args.max_per_subset, dir_filter=dir_filter)
+    if args.only_keys_file is not None and args.only_keys_file.is_file():
+        want_keys = {ln.strip() for ln in args.only_keys_file.read_text(encoding="utf-8").splitlines() if ln.strip()}
+        all_items = [(sub, stem, pdf) for sub, stem, pdf in all_items if f"{sub}/{stem}" in want_keys]
     if args.num_shards > 1:
         if not (0 <= args.shard_index < args.num_shards):
             raise ValueError(f"Invalid shard {args.shard_index}/{args.num_shards}")
@@ -145,6 +204,13 @@ def main() -> int:
         multiview_raster_charts=args.multiview_raster_charts,
         enable_pdf_ir_inspection=not args.pure_vision_only,
         enable_selective_vecview_charts=not args.pure_vision_only,
+        enable_pure_vision_chart_consensus=args.enable_pure_vision_chart_consensus,
+        enable_pure_vision_self_ruler=args.enable_pure_vision_self_ruler,
+        enable_pure_vision_deco_zoom=args.enable_pure_vision_deco_zoom,
+        enable_stage3_physics_cascades=args.enable_stage3_cascades,
+        enable_stage3_charts=not args.no_stage3_charts,
+        enable_stage3_tables=not args.no_stage3_tables,
+        enable_stage3_text_fmt=not args.no_stage3_text_fmt,
     )
 
     lock = threading.Lock()
@@ -190,6 +256,10 @@ def main() -> int:
                                 "used_markdown_fallback": any(pr.used_markdown_fallback for pr in page_results),
                                 "refined_charts": sum(pr.refined_charts for pr in page_results),
                                 "refined_tables": sum(pr.refined_tables for pr in page_results),
+                                "diagnostics": {
+                                    k: sum(int((pr.diagnostics or {}).get(k, 0)) for pr in page_results)
+                                    for k in {kk for pr in page_results for kk in (pr.diagnostics or {})}
+                                },
                                 "regions": res0.regions,
                                 "markdown": full_md,
                                 "pages_raw": [
@@ -270,9 +340,22 @@ def main() -> int:
             for rec in recs:
                 wf.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
+    diag_totals: dict[str, int] = {}
+    total_docs_emitted = sum(len(v) for v in by_subset.values())
+    with raw_cache_path.open("r", encoding="utf-8") as df:
+        for line in df:
+            if not line.strip():
+                continue
+            dd = json.loads(line).get("diagnostics") or {}
+            for dk, dv in dd.items():
+                if isinstance(dv, (int, float)) and dv:
+                    diag_totals[dk] = diag_totals.get(dk, 0) + int(dv)
+    wall_s = max(0.001, time.perf_counter() - t0)
     print(
-        f"[clean_runner] DONE: emitted {sum(len(v) for v in by_subset.values())} docs across "
-        f"{len(by_subset)} subsets -> {results_dir} (errors={errors})",
+        f"[clean_runner] DONE: emitted {total_docs_emitted} docs across "
+        f"{len(by_subset)} subsets -> {results_dir} (errors={errors}, "
+        f"wall={wall_s:.1f}s, rate={completed / wall_s * 60.0:.1f} docs/min, "
+        f"stage3_diag={dict(sorted(diag_totals.items()))})",
         flush=True,
     )
     return 0 if errors == 0 else 2

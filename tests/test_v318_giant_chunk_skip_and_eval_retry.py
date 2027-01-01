@@ -125,7 +125,7 @@ def _load_eval_omnidocbench_module(mod_name: str) -> Any:
 
 
 def test_v318_version_constant() -> None:
-    assert __version__ == "3.2.5"
+    assert __version__ == "3.4.0"
 
 
 def test_giant_dense_fin_skipped_when_bo4_confirms_identical_grid_g1_churn() -> None:

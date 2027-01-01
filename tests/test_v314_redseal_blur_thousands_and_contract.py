@@ -465,7 +465,7 @@ def test_p9c_5h_financial_thousands_dot_and_space_fix_and_safety() -> None:
 
 
 def test_production_profile_and_backward_compat_config(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert __version__ == "3.2.5"
+    assert __version__ == "3.4.0"
     for key in (
         "UZHI_OCR_LUMA_PROFILE",
         "UZHI_OCR_LUMA_SERVE_PROFILE",

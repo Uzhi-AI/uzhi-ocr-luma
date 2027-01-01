@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import re
+import sys
 from pathlib import Path
 
 FORBIDDEN_IMPORTS = frozenset({"fitz", "pymupdf", "pdf2image"})
@@ -79,7 +80,7 @@ def audit_directory(pkg_dir: Path) -> list[str]:
 
 
 def main() -> int:
-    pkg_dir = Path(__file__).resolve().parent
+    pkg_dir = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parent
     violations = audit_directory(pkg_dir)
     if violations:
         print(f"[COMPLIANCE GATE FAILED] {len(violations)} violation(s):")
